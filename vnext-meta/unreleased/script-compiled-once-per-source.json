@@ -1,0 +1,7 @@
+{
+  "releaseNote": {
+    "summary": "A script compiled for two target types is emitted once; a SubFlow mapping no longer compiles again when its child completes.",
+    "breaking": false,
+    "docs": []
+  }
+}

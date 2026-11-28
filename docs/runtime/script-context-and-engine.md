@@ -119,6 +119,25 @@ A script that throws is diagnosable from its stack trace (vnext#1268):
   incident, never in the `Error`. The full table is in
   [Instance Incident Persistence § Stack traces](instance-incident-persistence.md#stack-traces).
 
+## Compile cache: one emit per source
+
+`CSharpEvaluator` caches at two levels:
+
+| Level | Key | Holds |
+|---|---|---|
+| Assembly | source + profile (sandbox flag, load context, grant, usings, references) | the emitted, loaded assembly |
+| Type | source + **target type** + profile | the class picked from that assembly for the target |
+
+The target type never changes what Roslyn emits; it only picks a class: the **first** concrete type
+assignable to it. So one source compiled for two targets is emitted once. A SubFlow state's mapping is
+the case that pays for it: it is compiled as `ISubFlowMapping` (or `ISubProcessMapping`) when the child
+starts and as `object` when it completes (`SubflowOutputMappingService`).
+
+Do not "fix" the completion side to `ISubFlowMapping`. For `object` the first concrete class wins, whatever
+it implements: a script that declares another class before its mapping class gets that class there today,
+so its `OutputHandler` does not run. Changing the target would change those flows. The shared assembly keeps
+both choices exactly as they were (`CSharpEvaluatorSharedAssemblyTests`).
+
 ## Change Safety
 
 - Keep script helper surface small and explicit.
