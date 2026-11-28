@@ -232,10 +232,13 @@ public sealed class EfCoreInstanceRepository(
     {
         using var activity = PipelineStepActivityHelper.StartOperationActivity("Instance.Query.Execute");
         var dbSet = await GetDbSetAsync();
+        // One statement, not three: both filtered includes resolve to at most one row (the latest data
+        // row; the correlation by its primary key), so joining them repeats nothing — no jsonb copy, no
+        // cartesian growth — and the split query's two extra round trips buy nothing here.
         var instance = await dbSet
             .Include(i => i.DataList.Where(d => d.IsLatest))
             .Include(i => i.ChildCorrelations.Where(c => c.Id == correlationId))
-            .AsSplitQuery()
+            .AsSingleQuery()
             .FirstOrDefaultAsync(i => i.Id == instanceId, cancellationToken);
         instance?.MarkDataPartiallyLoaded();
         return instance;
