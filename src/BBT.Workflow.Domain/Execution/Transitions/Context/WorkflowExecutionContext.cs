@@ -193,6 +193,15 @@ public sealed class WorkflowExecutionContext
     public bool IdentityOnlyResponse { get; set; }
 
     /// <summary>
+    /// Gets or sets whether the caller builds its response from its own re-read of the instance — a
+    /// client-facing sync start or transition, whose enrichment reloads the row unless the run hands it a
+    /// non-Busy instance. Server-only, set by <c>InstanceCommandAppService</c>; false for jobs, runtime
+    /// relays and async accepts. Read by <c>TransitionRunner.IsSettleFreeClientHandoff</c>: only such a
+    /// caller may take the status from that re-read instead of from a settlement.
+    /// </summary>
+    public bool ResponseRereadsInstance { get; set; }
+
+    /// <summary>
     /// Gets or sets whether this execution owns the instance's Busy lifecycle. Set by the
     /// pipeline admission (reserve/takeover/owner re-entry ⇒ true; subflow forward ⇒ false;
     /// updateData ⇒ opportunistic). Only status owners may resolve/settle the instance status —
