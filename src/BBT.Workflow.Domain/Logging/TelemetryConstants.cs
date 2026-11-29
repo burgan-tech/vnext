@@ -295,9 +295,17 @@ public static class TelemetryConstants
 
         /// <summary>
         /// How a <c>sub:state-changed</c> reached <c>SubflowStateService</c>: <c>relay</c> (post-commit,
-        /// in-process) or <c>inbox</c> (outbox → broker → Inbox handler).
+        /// in-process), <c>inbox</c> (outbox → broker → Inbox handler) or <c>start-response</c> (a
+        /// cross-domain child's creation state read off its start response by the parent).
         /// </summary>
         public const string SubflowDelivery = "vnext.subflow.delivery";
+
+        /// <summary>
+        /// Set on <c>SubFlow.Start</c> when the parent applies the creation state its cross-domain child
+        /// reported on the start response — the child published nothing after it, so nothing else reaches
+        /// this parent.
+        /// </summary>
+        public const string SubflowCreationStateFromResponse = "vnext.subflow.creation_state_from_response";
 
         /// <summary>
         /// When the child published the <c>sub:state-changed</c> (its <c>ChangedAt</c>, ISO 8601 UTC):

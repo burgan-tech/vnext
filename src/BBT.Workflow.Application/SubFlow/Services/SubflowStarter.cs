@@ -9,6 +9,7 @@ using BBT.Workflow.Execution;
 using BBT.Workflow.Gateway;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
+using BBT.Workflow.Runtime;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Scripting.Caller;
 using BBT.Workflow.Scripting.Declarative;
@@ -34,6 +35,10 @@ namespace BBT.Workflow.SubFlow;
 /// <param name="callerAccessorFactory">
 /// Resolves the parent hop's caller for the block's <c>user</c>; without it <c>user</c> is unavailable (fail-closed).
 /// </param>
+/// <param name="runtimeInfoProvider">
+/// Tells a cross-domain child from a local one, for the creation state a cross-domain child reports on its
+/// start response; without it that state is not applied (the behaviour before it existed).
+/// </param>
 /// <remarks>
 /// A SubFlow's start request comes from its <c>mapping</c> script (InputHandler) or — without one — its declarative
 /// <c>input</c> block (Phase C1), which builds the same <see cref="ScriptResponse"/>; a failing block fails the start with
@@ -47,7 +52,8 @@ public sealed class SubflowStarter(
     ILogger<SubflowStarter> logger,
     IExpressionCompiler? expressionCompiler = null,
     TimeProvider? clock = null,
-    ICallerAccessorFactory? callerAccessorFactory = null) : ISubflowStarter
+    ICallerAccessorFactory? callerAccessorFactory = null,
+    IRuntimeInfoProvider? runtimeInfoProvider = null) : ISubflowStarter
 {
     /// <summary>The <c>Script.Execute</c> span's script kind, shared by the input mapping script and the input block.</summary>
     internal const string SubFlowInputMappingScriptKind = "subflowInputMapping";
@@ -301,7 +307,72 @@ public sealed class SubflowStarter(
         SubFlowActivityHelper.SetSuccess(activity);
         logger.SubFlowStarted(subFlowReference.Key, parentInstance.Id);
 
+        await ApplyUnreachableCreationStateAsync(
+            workflow, parentInstance, correlation, subFlowReference.Domain, startResult.Value?.SubState, activity,
+            cancellationToken);
+
         return Result<string?>.Ok(startResult.Value?.FlowVersion);
+    }
+
+    /// <summary>
+    /// Records the state a cross-domain SubFlow child rests in when its only notification of it cannot
+    /// reach this parent (N1). A child's creation-time <c>sub:state-changed</c> travels the outbox alone —
+    /// it is never relayed — on the CHILD domain's topic, and that domain's Inbox drops it because the
+    /// parent lives elsewhere. Usually the child's start hop publishes again (its Busy → Active flip) and
+    /// that one is relayed across the boundary; a child that comes to rest in Busy publishes nothing more,
+    /// and the parent would project its own SubFlow state until the child next moves.
+    /// </summary>
+    /// <remarks>
+    /// Applied only when it is exactly that case, so a same-domain start or a child that published again
+    /// costs nothing: the snapshot is the creation notification (<c>NotificationSeq == 1</c>; every later
+    /// one came from a settlement, whose relay crosses domains) and the child's domain is not hosted here
+    /// (here its Inbox delivers it). It goes through the ordinary receiver, under the per-sub-item lock and
+    /// its ordering guard. Best effort: the child has already started, so a failure is logged, never
+    /// returned.
+    /// </remarks>
+    private async Task ApplyUnreachableCreationStateAsync(
+        Definitions.Workflow workflow,
+        Instance parentInstance,
+        InstanceCorrelation correlation,
+        string childDomain,
+        SubStateSnapshot? snapshot,
+        Activity? activity,
+        CancellationToken cancellationToken)
+    {
+        if (snapshot is not { NotificationSeq: 1 } || runtimeInfoProvider is null ||
+            runtimeInfoProvider.IsDomainMatch(childDomain))
+            return;
+
+        activity?.SetTag(TelemetryConstants.TagNames.SubflowCreationStateFromResponse, true);
+        try
+        {
+            var applied = await instanceCommandGateway.UpdateSubFlowStateAsync(new SubFlowStateChangedInput
+            {
+                ParentInstanceId = parentInstance.Id,
+                SubInstanceId = correlation.SubFlowInstanceId,
+                Domain = workflow.Domain,
+                Flow = workflow.Key,
+                Version = parentInstance.FlowVersion,
+                NewState = snapshot.State,
+                PreviousState = null,
+                NewStateType = snapshot.StateType,
+                NewStateSubType = snapshot.StateSubType,
+                ChangedAt = snapshot.ChangedAt,
+                NewStatus = snapshot.Status,
+                NotificationSeq = snapshot.NotificationSeq,
+                IsStartResponseDelivery = true
+            }, cancellationToken);
+
+            if (!applied.IsSuccess)
+            {
+                logger.SubFlowCreationStateFromResponseFailed(
+                    correlation.SubFlowInstanceId, parentInstance.Id, applied.Error.Message ?? applied.Error.Code);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.SubFlowCreationStateFromResponseFailed(correlation.SubFlowInstanceId, parentInstance.Id, ex.Message);
+        }
     }
 
     /// <summary>The <c>Headers</c> shapes a SubFlow input mapping may return, named in the start failure.</summary>

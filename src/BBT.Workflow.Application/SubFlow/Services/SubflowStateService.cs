@@ -42,7 +42,8 @@ public sealed class SubflowStateService(
             input.Flow,
             input.NewState);
         activity?.SetTag(TelemetryConstants.TagNames.SubflowNotificationSeq, input.NotificationSeq);
-        activity?.SetTag(TelemetryConstants.TagNames.SubflowDelivery, input.IsBackupDelivery ? "inbox" : "relay");
+        activity?.SetTag(TelemetryConstants.TagNames.SubflowDelivery,
+            input.IsStartResponseDelivery ? "start-response" : input.IsBackupDelivery ? "inbox" : "relay");
         activity?.SetTag(TelemetryConstants.TagNames.SubflowChangedAt, input.ChangedAt.ToUniversalTime().ToString("O"));
 
         using (logger.BeginScope(new Dictionary<string, object>
