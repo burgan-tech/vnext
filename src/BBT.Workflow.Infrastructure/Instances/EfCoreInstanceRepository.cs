@@ -1398,11 +1398,12 @@ public sealed class EfCoreInstanceRepository(
     /// fixed-shape single-row projections executed on every state/data poll.
     /// <para>
     /// The cache is keyed per <see cref="IModel"/> and never shared across models: a compiled
-    /// query binds to the model of the first context it executes against, and schema-per-flow
-    /// bakes the schema name into each compiled model (<see cref="Data.SchemaAwareModelCacheKeyFactory"/>).
-    /// One static delegate would therefore silently run every tenant's polls against the first
-    /// tenant's schema. Keyed weakly so an entry is dropped together with its model if EF evicts
-    /// the model from its own cache; the table is bounded by the live schema count.
+    /// query binds to the model of the first context it executes against. Runtime (unit-of-work)
+    /// contexts all share the one schema-placeholder model, so they share one entry; a migration,
+    /// design-time or directly resolved context still bakes its schema into its own model
+    /// (<see cref="Data.SchemaAwareModelCacheKeyFactory"/>), and one static delegate would run its
+    /// polls against whichever model compiled first. Keyed weakly so an entry is dropped together
+    /// with its model if EF evicts the model from its own cache.
     /// </para>
     /// <para>
     /// The projections below MUST mirror <see cref="ProjectStateFingerprint"/> /
