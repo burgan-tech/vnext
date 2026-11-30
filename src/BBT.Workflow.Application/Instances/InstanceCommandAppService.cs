@@ -603,7 +603,12 @@ public sealed class InstanceCommandAppService(
                 // already holds — the same snapshot Status came from, so the pair is consistent — and
                 // never off the database: this surface stays identity-only in cost.
                 if (context.Mode == ExecMode.Sync && input.SuppressResponseEnrichment)
+                {
                     ApplySyncState(startOutput, transitionOutput.PipelineInstance);
+                    // The child's latest sub:state-changed, for a parent in another domain whose copy
+                    // of it the child domain's Inbox drops (SubflowStarter applies it). Same snapshot.
+                    startOutput.SubState = SubStateSnapshot.From(transitionOutput.PipelineInstance);
+                }
 
                 return startOutput;
             })

@@ -1,0 +1,7 @@
+{
+  "releaseNote": {
+    "summary": "A parent whose cross-domain SubFlow child is born resting in a Busy state now shows the child's state instead of its own SubFlow state.",
+    "breaking": false,
+    "docs": []
+  }
+}

@@ -155,9 +155,10 @@ public sealed class SubflowStateServiceTests
     /// sub-item's notification seq, the delivery path and the child's publish time.
     /// </summary>
     [Theory]
-    [InlineData(false, "relay")]
-    [InlineData(true, "inbox")]
-    public async Task Tags_The_Span_With_Seq_Delivery_And_Publish_Time(bool backup, string delivery)
+    [InlineData(false, "relay", false)]
+    [InlineData(true, "inbox", false)]
+    [InlineData(false, "start-response", true)]
+    public async Task Tags_The_Span_With_Seq_Delivery_And_Publish_Time(bool backup, string delivery, bool startResponse)
     {
         var parent = CreateParent(out var subInstanceId);
         Loads(parent, subInstanceId);
@@ -165,7 +166,10 @@ public sealed class SubflowStateServiceTests
         var stopped = new List<System.Diagnostics.Activity>();
         using var listener = new System.Diagnostics.ActivityListener
         {
-            ShouldListenTo = s => s.Name == SubFlowActivityHelper.ActivitySource.Name,
+            // The constant, not SubFlowActivityHelper.ActivitySource.Name: when this test is the first to
+            // touch the helper, its static initializer creates the source, which asks this listener —
+            // reading the field there re-enters the initializer and throws TypeInitializationException.
+            ShouldListenTo = s => s.Name == TelemetryConstants.ActivitySources.SubFlow,
             Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
                 System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = a => { lock (stopped) stopped.Add(a); }
@@ -173,7 +177,10 @@ public sealed class SubflowStateServiceTests
         System.Diagnostics.ActivitySource.AddActivityListener(listener);
 
         await CreateSut().UpdateParentStateAsync(
-            Input(parent.Id, subInstanceId, changedAt) with { NotificationSeq = 1, IsBackupDelivery = backup });
+            Input(parent.Id, subInstanceId, changedAt) with
+            {
+                NotificationSeq = 1, IsBackupDelivery = backup, IsStartResponseDelivery = startResponse
+            });
 
         System.Diagnostics.Activity span;
         lock (stopped)

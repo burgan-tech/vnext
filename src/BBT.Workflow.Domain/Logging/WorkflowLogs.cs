@@ -2196,6 +2196,21 @@ public static partial class WorkflowLogs
         string reason);
 
     /// <summary>
+    /// Logs when the creation state a cross-domain SubFlow child reported on its start response could not
+    /// be applied to the parent. The child start itself succeeded; the parent keeps projecting its own
+    /// SubFlow state until the child next publishes.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40999,
+        Level = LogLevel.Warning,
+        Message = "SubFlow {SubInstanceId} creation state from the start response not applied to parent {ParentInstanceId}: {Reason}")]
+    public static partial void SubFlowCreationStateFromResponseFailed(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string reason);
+
+    /// <summary>
     /// Logs when a SubFlow start operation completes successfully.
     /// </summary>
     [LoggerMessage(
