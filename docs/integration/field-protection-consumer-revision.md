@@ -100,7 +100,8 @@ Forge should flag these before publish. The runtime rejects every one of them (`
 
 | Rule | Runtime message (abridged) |
 |---|---|
-| The keyword sits under nested `properties` only (not under `items`, `$defs`, combinators or conditionals) | not reachable through nested `properties` |
+| The keyword sits under nested `properties` or an object `items`, at any depth (since vnext#1261) — not under `$defs`/`$ref`, combinators, conditionals, `additionalProperties`, `patternProperties`, `prefixItems` or a tuple `items` | "only supported on properties reachable through nested 'properties' and object 'items'" |
+| Inside array items, the keyword sits below an ancestor (the array itself included) that declares `x-filterOperators`, `x-sortable` or `x-indexed` | "cannot sit below '…', which declares x-filterOperators, x-sortable or x-indexed" |
 | The property declares `type: "string"` (optionally `["string","null"]`) | must be a string property |
 | `x-masking` together with an active `x-encryption` (type other than `none`) | "declare one transform per field" |
 | `x-masking` keys other than `operator`, `params`, `roles` | "Allowed: operator, params, roles" |

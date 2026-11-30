@@ -89,11 +89,9 @@ public sealed class SchemaExposurePlan
             throw new InvalidOperationException($"An exposure plan with outcome {Outcome} cannot be queried.");
 
         var below = arrayPath + ".";
-        foreach (var guarded in _pathsWithRoles)
-        {
-            if (guarded.StartsWith(below, StringComparison.Ordinal) && !_visiblePaths.Contains(guarded))
-                return true;
-        }
+        if (_pathsWithRoles.Any(guarded =>
+                guarded.StartsWith(below, StringComparison.Ordinal) && !_visiblePaths.Contains(guarded)))
+            return true;
 
         foreach (var (rulePath, rule) in _activeMaskRules)
         {

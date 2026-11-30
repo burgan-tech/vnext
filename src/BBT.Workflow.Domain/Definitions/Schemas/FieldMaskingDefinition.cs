@@ -253,7 +253,7 @@ public static class FieldMaskingDefinition
 
         if (at.IsItemsSchema)
         {
-            Error($"x-roles cannot be declared on an array's 'items' schema. Declare it on the array property " +
+            Error("x-roles cannot be declared on an array's 'items' schema. Declare it on the array property " +
                   $"('{at.Display[..^2]}') to hide the array, or on an item property to hide that field in every element.");
             return;
         }

@@ -148,7 +148,7 @@ public class TransitionValidationService(
         CancellationToken cancellationToken)
     {
         // A start (root, or a SubFlow child's) has no stored data yet: the body creates the array, nothing is overwritten.
-        if (!IsDirectClientMerge(context) || context.Instance!.LatestData is null ||
+        if (!IsDirectClientMerge(context) || context.Instance.LatestData is null ||
             context.DataElement is not { ValueKind: JsonValueKind.Object } payload)
             return Result.Ok();
 
@@ -157,7 +157,7 @@ public class TransitionValidationService(
         if (arrays.Count == 0)
             return Result.Ok();
 
-        var schema = await componentCacheStore.GetSchemaAsync(context.Workflow!.Schema!, cancellationToken);
+        var schema = await componentCacheStore.GetSchemaAsync(context.Workflow.Schema!, cancellationToken);
         if (!schema.IsSuccess)
             return Result.Ok();
 
@@ -172,13 +172,8 @@ public class TransitionValidationService(
         if (plan.Outcome != SchemaExposureOutcome.Ready)
             return Result.Ok();
 
-        foreach (var array in candidates)
-        {
-            if (plan.ObscuresElementsOf(array))
-                return Result.Fail(WorkflowErrors.ProtectedArrayWriteRefused(array));
-        }
-
-        return Result.Ok();
+        var refused = candidates.Find(plan.ObscuresElementsOf);
+        return refused is null ? Result.Ok() : Result.Fail(WorkflowErrors.ProtectedArrayWriteRefused(refused));
     }
 
     /// <summary>True when a rule inside items sits at <paramref name="arrayPath"/> (scalar items) or below it.</summary>
@@ -188,13 +183,7 @@ public class TransitionValidationService(
             return true;
 
         var below = arrayPath + ".";
-        foreach (var path in itemPaths)
-        {
-            if (path.StartsWith(below, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
+        return itemPaths.Any(path => path.StartsWith(below, StringComparison.Ordinal));
     }
 
     /// <summary>The outermost arrays of the body, by dot path through objects (an array inside an array is part of it).</summary>
@@ -210,6 +199,9 @@ public class TransitionValidationService(
                     break;
                 case JsonValueKind.Object:
                     CollectArrayPaths(property.Value, childPath, arrays);
+                    break;
+                default:
+                    // A scalar or null holds no array.
                     break;
             }
         }

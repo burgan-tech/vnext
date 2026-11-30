@@ -50,30 +50,8 @@ public static class ExposurePath
            rulePath.StartsWith(field + ".", StringComparison.Ordinal);
 
     private static bool MayHoldPosition(string path)
-    {
-        if (path.Contains('['))
-            return true;
-
-        foreach (var segment in path.Split('.'))
-        {
-            if (IsAllDigits(segment))
-                return true;
-        }
-
-        return false;
-    }
+        => path.Contains('[') || path.Split('.').Any(IsAllDigits);
 
     private static bool IsAllDigits(string segment)
-    {
-        if (segment.Length == 0)
-            return false;
-
-        foreach (var c in segment)
-        {
-            if (c is < '0' or > '9')
-                return false;
-        }
-
-        return true;
-    }
+        => segment.Length > 0 && segment.All(char.IsAsciiDigit);
 }

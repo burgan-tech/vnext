@@ -136,6 +136,9 @@ public static class EncryptedValueFormat
                     var key = (ruleKey, node.GetString()!);
                     counts[key] = counts.GetValueOrDefault(key) + 1;
                     break;
+                default:
+                    // Any other value is no reserved value.
+                    break;
             }
         }
     }

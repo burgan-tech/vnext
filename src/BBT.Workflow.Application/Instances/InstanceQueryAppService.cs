@@ -571,7 +571,7 @@ public sealed class InstanceQueryAppService(
             if (schemaResult.IsSuccess)
             {
                 schemaContext = SchemaFilterMetadataResolver.Resolve(schemaResult.Value!.Schema);
-                exposure = SchemaRolesParser.ExposureOf(schemaResult.Value!);
+                exposure = SchemaRolesParser.ExposureOf(schemaResult.Value);
             }
         }
 

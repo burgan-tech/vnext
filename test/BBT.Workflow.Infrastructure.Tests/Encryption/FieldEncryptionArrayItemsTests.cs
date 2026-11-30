@@ -65,8 +65,9 @@ public sealed class FieldEncryptionArrayItemsTests
             At(stored, path)!.ShouldStartWith(EncryptedValueFormat.Prefix, customMessage: path);
 
         At(stored, "documents[0].title").ShouldBe("a");
+        // As a JSON string value, quotes included: a token is random base64url, so a bare "n0" or "s11" can occur in one.
         foreach (var raw in new[] { "11111111110", "22222222220", "n0", "s11", "id-0", "user@example.com" })
-            stored.Json.ShouldNotContain(raw);
+            stored.Json.ShouldNotContain($"\"{raw}\"");
     }
 
     [Fact]

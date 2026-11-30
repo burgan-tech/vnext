@@ -56,13 +56,8 @@ public sealed class SchemaFilterContext
         if ((EncryptedPaths.Count == 0 && ItemTransformPaths.Count == 0) || string.IsNullOrEmpty(fieldPath))
             return false;
 
-        foreach (var form in ExposurePath.Forms(fieldPath))
-        {
-            if (IsPathOrAncestorOf(form, EncryptedPaths) || IsPathOrAncestorOf(form, ItemTransformPaths))
-                return true;
-        }
-
-        return false;
+        return ExposurePath.Forms(fieldPath)
+            .Any(form => IsPathOrAncestorOf(form, EncryptedPaths) || IsPathOrAncestorOf(form, ItemTransformPaths));
     }
 
     private static bool IsPathOrAncestorOf(string fieldPath, IReadOnlySet<string> paths)
@@ -73,13 +68,7 @@ public sealed class SchemaFilterContext
             return true;
 
         var prefix = fieldPath + ".";
-        foreach (var path in paths)
-        {
-            if (path.StartsWith(prefix, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
+        return paths.Any(path => path.StartsWith(prefix, StringComparison.Ordinal));
     }
 
     /// <summary>

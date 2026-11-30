@@ -140,48 +140,14 @@ public sealed class InstanceDataProtector(
         if (hashPaths.Count == 0)
             return content;
 
-        var changed = false;
+        var walk = new HashWalk(hashPaths, secret);
         var buffer = new System.Buffers.ArrayBufferWriter<byte>(content.Json.Length * 2);
         using (var writer = new Utf8JsonWriter(buffer, WriterOptions))
         {
-            Write(content.JsonElement, string.Empty, writer);
+            WriteHashed(content.JsonElement, string.Empty, writer, walk);
         }
 
-        return changed ? new JsonData(System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan)) : content;
-
-        // ruleKey: the hash paths carry no array positions, so an element is looked up under its array's path.
-        void Write(JsonElement node, string ruleKey, Utf8JsonWriter writer)
-        {
-            switch (node.ValueKind)
-            {
-                case JsonValueKind.Object:
-                    writer.WriteStartObject();
-                    foreach (var property in node.EnumerateObject())
-                    {
-                        writer.WritePropertyName(property.Name);
-                        Write(property.Value, InstanceDataPath.Property(ruleKey, property.Name), writer);
-                    }
-                    writer.WriteEndObject();
-                    return;
-
-                case JsonValueKind.Array:
-                    writer.WriteStartArray();
-                    foreach (var item in node.EnumerateArray())
-                        Write(item, ruleKey, writer);
-                    writer.WriteEndArray();
-                    return;
-
-                case JsonValueKind.String when hashPaths.TryGetValue(ruleKey, out var algorithm) &&
-                                               !EncryptedValueFormat.IsHashed(node.GetString()):
-                    writer.WriteStringValue(AesGcmFieldCipher.Hash(secret.HashSalt, node.GetString()!, algorithm));
-                    changed = true;
-                    return;
-
-                default:
-                    node.WriteTo(writer);
-                    return;
-            }
-        }
+        return walk.Changed ? new JsonData(System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan)) : content;
     }
 
     /// <summary>
@@ -198,79 +164,18 @@ public sealed class InstanceDataProtector(
         if (encryptPaths.Count == 0)
             return (plain, InstanceDataView.Of(plain));
 
-        var tokens = new Dictionary<string, string>(StringComparer.Ordinal);
-
+        var walk = new ProtectWalk(instanceId, encryptPaths, head, secret, new Dictionary<string, string>(StringComparer.Ordinal));
         var buffer = new System.Buffers.ArrayBufferWriter<byte>(plain.Json.Length * 2);
         using (var writer = new Utf8JsonWriter(buffer, WriterOptions))
         {
-            WriteProtected(plain.JsonElement, string.Empty, string.Empty, inArray: false, writer);
+            WriteProtected(plain.JsonElement, string.Empty, string.Empty, inArray: false, writer, walk);
         }
 
-        if (tokens.Count == 0)
+        if (walk.Tokens.Count == 0)
             return (plain, InstanceDataView.Of(plain));
 
         var stored = new JsonData(System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan));
-        return (stored, new InstanceDataView(plain, tokens));
-
-        void WriteProtected(JsonElement node, string path, string ruleKey, bool inArray, Utf8JsonWriter writer)
-        {
-            switch (node.ValueKind)
-            {
-                case JsonValueKind.Object:
-                    writer.WriteStartObject();
-                    foreach (var property in node.EnumerateObject())
-                    {
-                        writer.WritePropertyName(property.Name);
-                        WriteProtected(property.Value, InstanceDataPath.Property(path, property.Name),
-                            InstanceDataPath.Property(ruleKey, property.Name), inArray, writer);
-                    }
-                    writer.WriteEndObject();
-                    return;
-
-                case JsonValueKind.Array:
-                    writer.WriteStartArray();
-                    var index = 0;
-                    foreach (var item in node.EnumerateArray())
-                        WriteProtected(item, InstanceDataPath.Element(path, index++), ruleKey, inArray: true, writer);
-                    writer.WriteEndArray();
-                    return;
-
-                case JsonValueKind.String when encryptPaths.Contains(ruleKey):
-                    var token = TokenFor(path, inArray, node.GetString()!);
-                    tokens[path] = token;
-                    writer.WriteStringValue(token);
-                    return;
-
-                default:
-                    node.WriteTo(writer);
-                    return;
-            }
-        }
-
-        string TokenFor(string path, bool inArray, string value)
-        {
-            if (head is not null)
-            {
-                var headValue = EncryptedValueFormat.StringAt(head.Plain.JsonElement, path);
-                if (headValue is not null && string.Equals(headValue, value, StringComparison.Ordinal))
-                {
-                    if (head.Tokens.TryGetValue(path, out var carried))
-                        return carried;
-
-                    // The head holds this very string as an unopenable token: it is not a value.
-                    if (head.Undecryptable.Contains(path))
-                        throw new EncryptionKeyUnavailableException(instanceId, path);
-                }
-            }
-
-            // Never seal a token. A token string here is one the head could not open, echoed at another position of its
-            // array (the sanitizer keeps an unopenable echo as it is): its key is the missing piece, as above. Sealing it
-            // would store the token string as the value.
-            if (EncryptedValueFormat.IsToken(value))
-                throw new EncryptionKeyUnavailableException(instanceId, path);
-
-            return AesGcmFieldCipher.Encrypt(secret.EncryptionKey, instanceId, BindingOf(path, inArray), value);
-        }
+        return (stored, new InstanceDataView(plain, walk.Tokens));
     }
 
     /// <summary><c>DataHash</c> for a row that carries tokens: a keyed digest under the instance key.</summary>
@@ -281,6 +186,112 @@ public sealed class InstanceDataProtector(
 
     /// <summary>The cipher's binding of a value: its concrete path outside every array, the position-free form below one.</summary>
     private static string BindingOf(string path, bool inArray) => inArray ? InstanceDataPath.Binding(path) : path;
+
+    /// <summary>What one <see cref="ApplyHashes"/> pass reads, and whether it replaced a value.</summary>
+    private sealed record HashWalk(IReadOnlyDictionary<string, string> HashPaths, InstanceSecretMaterial Secret)
+    {
+        public bool Changed { get; set; }
+    }
+
+    /// <summary>What one <see cref="Protect"/> pass reads, and the tokens it wrote, by concrete path.</summary>
+    private sealed record ProtectWalk(
+        Guid InstanceId, IReadOnlySet<string> EncryptPaths, InstanceDataView? Head, InstanceSecretMaterial Secret,
+        Dictionary<string, string> Tokens);
+
+    // ruleKey: the hash paths carry no array positions, so an element is looked up under its array's path.
+    private static void WriteHashed(JsonElement node, string ruleKey, Utf8JsonWriter writer, HashWalk walk)
+    {
+        switch (node.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var property in node.EnumerateObject())
+                {
+                    writer.WritePropertyName(property.Name);
+                    WriteHashed(property.Value, InstanceDataPath.Property(ruleKey, property.Name), writer, walk);
+                }
+                writer.WriteEndObject();
+                return;
+
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in node.EnumerateArray())
+                    WriteHashed(item, ruleKey, writer, walk);
+                writer.WriteEndArray();
+                return;
+
+            case JsonValueKind.String when walk.HashPaths.TryGetValue(ruleKey, out var algorithm) &&
+                                           !EncryptedValueFormat.IsHashed(node.GetString()):
+                writer.WriteStringValue(AesGcmFieldCipher.Hash(walk.Secret.HashSalt, node.GetString()!, algorithm));
+                walk.Changed = true;
+                return;
+
+            default:
+                node.WriteTo(writer);
+                return;
+        }
+    }
+
+    private static void WriteProtected(
+        JsonElement node, string path, string ruleKey, bool inArray, Utf8JsonWriter writer, ProtectWalk walk)
+    {
+        switch (node.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var property in node.EnumerateObject())
+                {
+                    writer.WritePropertyName(property.Name);
+                    WriteProtected(property.Value, InstanceDataPath.Property(path, property.Name),
+                        InstanceDataPath.Property(ruleKey, property.Name), inArray, writer, walk);
+                }
+                writer.WriteEndObject();
+                return;
+
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                var index = 0;
+                foreach (var item in node.EnumerateArray())
+                    WriteProtected(item, InstanceDataPath.Element(path, index++), ruleKey, inArray: true, writer, walk);
+                writer.WriteEndArray();
+                return;
+
+            case JsonValueKind.String when walk.EncryptPaths.Contains(ruleKey):
+                var token = TokenFor(walk, path, inArray, node.GetString()!);
+                walk.Tokens[path] = token;
+                writer.WriteStringValue(token);
+                return;
+
+            default:
+                node.WriteTo(writer);
+                return;
+        }
+    }
+
+    private static string TokenFor(ProtectWalk walk, string path, bool inArray, string value)
+    {
+        if (walk.Head is { } head)
+        {
+            var headValue = EncryptedValueFormat.StringAt(head.Plain.JsonElement, path);
+            if (headValue is not null && string.Equals(headValue, value, StringComparison.Ordinal))
+            {
+                if (head.Tokens.TryGetValue(path, out var carried))
+                    return carried;
+
+                // The head holds this very string as an unopenable token: it is not a value.
+                if (head.Undecryptable.Contains(path))
+                    throw new EncryptionKeyUnavailableException(walk.InstanceId, path);
+            }
+        }
+
+        // Never seal a token. A token string here is one the head could not open, echoed at another position of its
+        // array (the sanitizer keeps an unopenable echo as it is): its key is the missing piece, as above. Sealing it
+        // would store the token string as the value.
+        if (EncryptedValueFormat.IsToken(value))
+            throw new EncryptionKeyUnavailableException(walk.InstanceId, path);
+
+        return AesGcmFieldCipher.Encrypt(walk.Secret.EncryptionKey, walk.InstanceId, BindingOf(path, inArray), value);
+    }
 
     /// <summary>What one <see cref="Open"/> pass collects.</summary>
     private sealed record OpenWalk(
