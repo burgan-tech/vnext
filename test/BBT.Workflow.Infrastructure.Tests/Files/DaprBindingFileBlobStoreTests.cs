@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using BBT.Workflow.Files;
 using Dapr;
 using Dapr.Client;
+using Grpc.Core;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -53,5 +54,63 @@ public sealed class DaprBindingFileBlobStoreTests
         _dapr.InvokeBindingAsync(Arg.Is<BindingRequest>(r => r.Operation == "get" && r.Metadata["key"] == "f"), Arg.Any<CancellationToken>())
             .Returns(new BindingResponse(new BindingRequest("c", "get"), new byte[] { 9 }, new Dictionary<string, string>()));
         (await Store(prefix: "").GetAsync("c", "f", default)).Value.ShouldBe(new byte[] { 9 });
+    }
+
+    // ── vnext#1264: an object that is gone is not an outage ─────────────────────────────────────────────────────
+    // The texts are what daprd 1.16.19 and 1.18.0 answer over gRPC (status Internal) for each binding type.
+
+    private void GetFails(string detail) =>
+        _dapr.InvokeBindingAsync(Arg.Any<BindingRequest>(), Arg.Any<CancellationToken>()).ThrowsAsync(
+            new DaprException(
+                "Binding operation failed: the Dapr endpoint indicated a failure. See InnerException for details.",
+                new RpcException(new Status(StatusCode.Internal, detail))));
+
+    [Theory]
+    [InlineData("error invoking output binding c: object not found")]
+    [InlineData("error invoking output binding c: file not found: /blobs/vnext-runtime/f")]
+    public async Task Get_ObjectGoneFromTheStore_IsFileObjectMissing(string detail)
+    {
+        GetFails(detail);
+
+        var result = await Store().GetAsync("c", "f", default);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FileObjectMissing);
+        result.Error.Target.ShouldBe("f");
+    }
+
+    [Theory]
+    // A missing bucket, a missing component and a timeout are the store failing, not the object being gone.
+    [InlineData("error invoking output binding c: s3 binding error: error downloading S3 object: operation error S3: GetObject, https response error StatusCode: 404, api error NoSuchBucket: The specified bucket does not exist")]
+    [InlineData("error invoking output binding c: couldn't find output binding c")]
+    [InlineData("error invoking output binding c: context deadline exceeded")]
+    // The text must be the component's whole answer for THIS binding, not a phrase somewhere in another error.
+    [InlineData("error invoking output binding other: object not found")]
+    [InlineData("error invoking output binding c: s3 binding error: object not found")]
+    [InlineData("object not found")]
+    [InlineData("")]
+    public async Task Get_AnyOtherBindingFailure_StaysFileStoreUnavailable(string detail)
+    {
+        GetFails(detail);
+
+        (await Store().GetAsync("c", "f", default)).Error.Code.ShouldBe(WorkflowErrorCodes.FileStoreUnavailable);
+    }
+
+    [Fact]
+    public async Task Get_FailureWithoutAGrpcStatus_StaysFileStoreUnavailable()
+    {
+        _dapr.InvokeBindingAsync(Arg.Any<BindingRequest>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new DaprException("object not found"));
+
+        (await Store().GetAsync("c", "f", default)).Error.Code.ShouldBe(WorkflowErrorCodes.FileStoreUnavailable);
+    }
+
+    [Fact]
+    public async Task Put_IsNeverClassifiedAsAMissingObject()
+    {
+        GetFails("error invoking output binding c: object not found");
+
+        (await Store().PutAsync("c", "f", new byte[] { 1 }, null, default))
+            .Error.Code.ShouldBe(WorkflowErrorCodes.FileStoreUnavailable);
     }
 }

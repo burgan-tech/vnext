@@ -163,8 +163,9 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
   Dapr output binding; instance data, records and reads carry a handle (`component/file/name/mimeType/size/eTag/owner`).
   Swap runs after schema validation, before persist/enqueue; a forwarded request is swapped at the leaf; External
   bodies are reference-checked against `LatestData`, Trusted (runtime-produced) ones are not. Codes
-  `Instance:100047` (503) / `100048` (400) / `100049` (404). Reads: `functions/file` (`queryRoles` + `x-roles`),
-  `internal/file` has no auth; every read is verified against `size`+`eTag` (never serve unverified bytes).
+  `Instance:100047` (503) / `100048` (400) / `100049` (404) / `100056` (404: store says no such object; no auto-retry). Reads:
+  `functions/file` (`queryRoles` + `x-roles`, `private, no-cache`, `HEAD` never reads the store), `internal/file`
+  has no auth; every read is verified against `size`+`eTag` (never serve unverified bytes).
 - Swap keeps the node's non-handle members. Every store is its Dapr binding, never a store SDK; reads recover
   chunked frames a Dapr binding wrote. `x-storage.transport` `inline|stream|any` gates `POST …/workflows/{flow}/files`
   (staged, claimed once). Scripts: stream carve-outs + member bans live in `BannedApiAnalyzer` only.

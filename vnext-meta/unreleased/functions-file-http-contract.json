@@ -1,0 +1,69 @@
+{
+  "releaseNote": {
+    "summary": "functions/file: revalidated on every use, 405 for write verbs on all built-in functions (breaking), 404 Instance:100056 when the store has no such object, HEAD without a store read.",
+    "breaking": true,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "functions-file-cache-no-cache",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "GET|HEAD {domain}/workflows/{workflow}/instances/{instance}/functions/file",
+      "since": "next",
+      "severity": "info",
+      "title": "functions/file is no longer cached for a year",
+      "description": "The response carries Cache-Control: private, no-cache (it was private, max-age=31536000, immutable) and a Last-Modified header, with the same strong ETag. A browser may keep the bytes but revalidates before every use; the revalidation runs queryRoles and x-roles again, so on its next request a caller whose role was revoked gets 403 or 404 and no bytes. This says nothing about the copy that stays on the device or about what a browser shows from its history without making a request. An unchanged file answers 304 without a store read. Last-Modified is when the data version carrying the handle was written (it moves forward when a newer version carries the same file), so a dated If-Range can match; If-Modified-Since is honoured only without If-None-Match, and a failed If-Unmodified-Since or If-Match answers 412. HEAD is answered from the stored handle (Content-Length is the handle's size) and does not read the store, so it does not prove the object still exists.",
+      "action": "Send If-None-Match with the handle's eTag in double quotes; an unquoted value never matches. Copies cached before this release keep their one-year lifetime in the browsers that hold them: clear them client-side if a revoke must take effect at once."
+    },
+    {
+      "id": "system-function-write-verbs-405",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "POST|PATCH|DELETE {domain}/workflows/{workflow}/instances/{instance}/functions/{system function} | {domain}/functions/human-task",
+      "since": "next",
+      "severity": "warning",
+      "title": "Write verbs on built-in system functions answer 405",
+      "description": "POST, PATCH and DELETE on a built-in system function (state, view, data, schema, extensions, authorize, permissions, instance-correlation, master, catalog, tasks, actions, agent-runs, file, and the domain-level human-task) answer 405 Function:800003 with an Allow header (GET; GET, HEAD for file) and never reach the handler. Before, they were answered like a GET: DELETE functions/file returned 200 with the bytes and deleted nothing. Custom (sys-functions) functions are unchanged; their declared verbs decide. This is the breaking part of the change: which clients send such verbs was not established.",
+      "action": "Call built-in system functions with GET (HEAD for file). A client that used another verb on one of them was getting the GET answer and must switch."
+    },
+    {
+      "id": "file-object-missing-404",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "functions/file | internal/file | ScriptBase.GetFileAsync",
+      "since": "next",
+      "severity": "warning",
+      "title": "A file the store says does not exist answers 404 Instance:100056, not 503",
+      "description": "When the instance still references a file but the store answers that its object does not exist (typically a bucket lifecycle rule or a manual delete), a read answers 404 Instance:100056 FileObjectMissing instead of 503 Instance:100047. It is the store's answer, not proof of deletion: a wrong FileStorage:KeyPrefix, bucket or mount answers the same for every file. The answer is recognised from the binding's own error for bindings.aws.s3 (object not found) and bindings.localstorage (file not found); every other binding failure, and any other binding type, stays 503. 404 Instance:100049 keeps its meaning (the instance does not reference the file, or the caller may not see it). The access log 20493 now carries an Operation (read, stat, not-modified, missing, failed); its text starts with 'File <operation>:' instead of 'File read:'.",
+      "action": "Tell the two 404s apart by the error code, not the status. Do not auto-retry on Instance:100056 and show the document as unavailable; keep retrying on 503 Instance:100047. ScriptBase.GetFileAsync gives a script no error code: it throws InvalidOperationException whose message contains the code, so a script that must tell the two apart has to look for 'Instance:100056' in the message. Alert on a burst of log 20524 across many files: that is a configuration problem, not many deleted documents."
+    }
+  ],
+  "knownIssues": [
+    {
+      "id": "file-missing-object-unknown-binding-503",
+      "affectedVersions": ">=next",
+      "severity": "low",
+      "component": "runtime",
+      "path": "DaprBindingFileBlobStore.GetAsync",
+      "title": "A missing x-storage object is recognised only for bindings.aws.s3 and bindings.localstorage. Dapr reports every binding failure as an invocation error, so for any other binding type (Azure Blob, GCS, ...) a get of a missing object still answers 503 Instance:100047, like an outage. On S3 the same happens when the identity lacks s3:ListBucket: S3 then answers AccessDenied instead of NoSuchKey (general S3 behaviour, not measured). bindings.localstorage cannot tell a deleted file from a rootPath whose volume is not mounted: both answer 404 Instance:100056.",
+      "workaround": "Use an S3 or local storage binding where clients must tell a missing document from an outage, and grant s3:ListBucket on the bucket; for another binding type, check the store for the object key (FileStorage:KeyPrefix + file) when a 503 persists for one file only.",
+      "fixedIn": null
+    },
+    {
+      "id": "file-copies-cached-under-immutable",
+      "affectedVersions": ">=next",
+      "severity": "low",
+      "component": "runtime",
+      "path": "GET {domain}/workflows/{workflow}/instances/{instance}/functions/file",
+      "title": "A browser that fetched a file before this release stored it under Cache-Control: private, max-age=31536000, immutable and keeps reusing that copy for up to a year without asking the server. The new header applies only to responses served from this release on, so a role revoked later does not reach those copies.",
+      "workaround": "Clear the client's cache (or the site data) where a revoke must take effect on files fetched before the upgrade. The server cannot recall a stored response.",
+      "fixedIn": null
+    }
+  ],
+  "fixes": {
+    "knownIssues": [
+      "file-missing-object-503"
+    ]
+  }
+}

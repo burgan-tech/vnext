@@ -24,7 +24,15 @@ public sealed record InstanceFileRequest(
     string Instance,
     string File,
     string? IfNoneMatch,
-    AuthorizationRequestContext? Authorization);
+    AuthorizationRequestContext? Authorization)
+{
+    /// <summary>
+    /// The request's <c>If-Modified-Since</c>. Looked at only when <see cref="IfNoneMatch"/> is absent (RFC 9110
+    /// §13.1.3): a date at or after the file's <see cref="InstanceFileStream.LastModified"/> (whole seconds) answers
+    /// not-modified without touching the store.
+    /// </summary>
+    public DateTimeOffset? IfModifiedSince { get; init; }
+}
 
 /// <summary>The result of an x-storage file read.</summary>
 /// <param name="Handle">The handle as stored in the instance's latest data.</param>
@@ -38,10 +46,19 @@ public sealed record InstanceFileContent(FileHandle Handle, string Path, byte[]?
 /// <param name="Path">The concrete data path the handle was found at (e.g. <c>files[1]</c>).</param>
 /// <param name="Content">
 /// A seekable stream of exactly <see cref="FileHandle.Size"/> bytes that the caller disposes; <c>null</c> when
-/// <paramref name="NotModified"/>.
+/// <paramref name="NotModified"/>, and always <c>null</c> from <see cref="IInstanceFileAppService.StatAsync"/>.
 /// </param>
-/// <param name="NotModified">The caller's <c>If-None-Match</c> matched; the store was not opened.</param>
-public sealed record InstanceFileStream(FileHandle Handle, string Path, Stream? Content, bool NotModified);
+/// <param name="NotModified">
+/// The caller's <c>If-None-Match</c> (or, without one, its <c>If-Modified-Since</c>) matched; the store was not opened.
+/// </param>
+public sealed record InstanceFileStream(FileHandle Handle, string Path, Stream? Content, bool NotModified)
+{
+    /// <summary>
+    /// When the data version that carries the handle was written. The handle records no time of its own, so this is
+    /// the latest moment the file can have been stored; the <c>eTag</c> stays the validator that identifies the bytes.
+    /// </summary>
+    public DateTimeOffset? LastModified { get; init; }
+}
 
 /// <summary>
 /// Reads an x-storage file of ONE instance. The handle is looked up only in that instance's latest data at
@@ -60,4 +77,11 @@ public interface IInstanceFileAppService
     /// stream (Range is served from it). Same lookup and authorization.
     /// </summary>
     Task<Result<InstanceFileStream>> OpenAsync(InstanceFileRequest request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Describes the file from its stored handle without touching the store: the same lookup, authorization and
+    /// <c>If-None-Match</c> answer as <see cref="OpenAsync"/>, and never any content. For a response that has no body
+    /// (<c>HEAD</c>). It does not prove the object is still in the store.
+    /// </summary>
+    Task<Result<InstanceFileStream>> StatAsync(InstanceFileRequest request, CancellationToken cancellationToken);
 }

@@ -18,6 +18,13 @@ public interface IInstanceFunctionHandler
     string FunctionType { get; }
 
     /// <summary>
+    /// The HTTP verbs this system function answers. Every system function is a read today, so the default is
+    /// <c>GET</c>. The controller compares the request's verb with this list and rejects any other with 405 before the
+    /// handler runs (a handler never looks at the verb, and would otherwise answer a <c>DELETE</c> like a read).
+    /// </summary>
+    IReadOnlyList<string> AllowedVerbs => SystemFunctionVerbs.Get;
+
+    /// <summary>
     /// Handles the function request and returns the full HTTP response.
     /// </summary>
     Task<IActionResult> HandleAsync(InstanceFunctionRequest request, CancellationToken cancellationToken);

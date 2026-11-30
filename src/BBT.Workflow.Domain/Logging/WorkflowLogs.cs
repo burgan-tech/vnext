@@ -5648,13 +5648,19 @@ public static partial class WorkflowLogs
         string path,
         string reason);
 
-    /// <summary>Logs a file read through the file function.</summary>
+    /// <summary>
+    /// Logs an authorized access to an instance's file, with its outcome: <c>read</c> (the bytes were returned to the
+    /// HTTP layer), <c>stat</c> (the handle only, a <c>HEAD</c>), <c>not-modified</c> (a 304: the caller's copy is
+    /// current), <c>missing</c> (the store answered that the object does not exist) or <c>failed</c> (the store read
+    /// failed or the bytes did not verify). Only <c>read</c> means bytes left the store.
+    /// </summary>
     [LoggerMessage(
         EventId = 20493,
         Level = LogLevel.Information,
-        Message = "File read: domain {Domain}, flow {Flow}, instance {InstanceId}, file {File}, authorized {Authorized}")]
+        Message = "File {Operation}: domain {Domain}, flow {Flow}, instance {InstanceId}, file {File}, authorized {Authorized}")]
     public static partial void FileRead(
         this ILogger logger,
+        string operation,
         string domain,
         string flow,
         string instanceId,
@@ -5713,6 +5719,21 @@ public static partial class WorkflowLogs
         long storedLength,
         long size,
         string eTag);
+
+    /// <summary>
+    /// Logs that the binding answered "not found" for an object a handle still points at. Usually the object was
+    /// removed from the store (lifecycle rule, manual delete); a wrong key prefix, bucket or mount answers the same,
+    /// so a burst of these for many files is a configuration problem, not many deleted documents.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20524,
+        Level = LogLevel.Warning,
+        Message = "File store {Component} answered that file {File} does not exist: {Reason}")]
+    public static partial void FileObjectMissing(
+        this ILogger logger,
+        string component,
+        string file,
+        string reason);
 
     /// <summary>Logs a streamed upload stored and staged for a start or transition. Content is never logged.</summary>
     [LoggerMessage(

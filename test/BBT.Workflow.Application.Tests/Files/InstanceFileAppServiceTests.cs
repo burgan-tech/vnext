@@ -89,13 +89,13 @@ public sealed class InstanceFileAppServiceTests
         _sut = CreateSut();
     }
 
-    private InstanceFileAppService CreateSut()
+    private InstanceFileAppService CreateSut(Microsoft.Extensions.Logging.ILogger<InstanceFileAppService>? logger = null)
     {
         _runtime.When(r => r.Check(Arg.Is<string>(d => d != Domain)))
             .Do(ci => throw new BBT.Workflow.ExceptionHandling.NotFoundDomainException(ci.Arg<string>(), Domain));
         return new InstanceFileAppService(
             _repository, _cache, _offload, _store, _roles, _authz, _runtime,
-            Microsoft.Extensions.Options.Options.Create(_options), NullLogger<InstanceFileAppService>.Instance);
+            Microsoft.Extensions.Options.Options.Create(_options), logger ?? NullLogger<InstanceFileAppService>.Instance);
     }
 
     private void UseSchema(string masterSchema)
@@ -543,5 +543,288 @@ public sealed class InstanceFileAppServiceTests
 
         result.Value!.NotModified.ShouldBeTrue();
         await _store.DidNotReceiveWithAnyArgs().GetAsync(default!, default!, default);
+    }
+
+    // ── vnext#1264: a missing object is not an outage; revalidation re-authorizes; HEAD never reads the store ────
+
+    [Fact]
+    public async Task Open_ObjectGoneFromTheStore_IsFileObjectMissing_NotAnOutage()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        _store.GetAsync(Binding, F1, Arg.Any<CancellationToken>())
+            .Returns(Result<byte[]>.Fail(WorkflowErrors.FileObjectMissing(Binding, F1)));
+
+        var result = await _sut.OpenAsync(Request(F1), CancellationToken.None);
+
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FileObjectMissing);
+        result.Error.Code.ShouldNotBe(WorkflowErrorCodes.FileNotFound);
+    }
+
+    [Fact]
+    public async Task Open_RevokedQueryRoleWithACurrentETag_IsForbidden_NotA304()
+    {
+        // The browser kept a copy and revalidates it with the file's ETag. The role was revoked since: the answer is
+        // the denial, never "not modified" (which would let the browser open its copy).
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        _authz.IsQueryAllowedAsync(default!, default!, default, default, default).ReturnsForAnyArgs(false);
+
+        var result = await _sut.OpenAsync(Request(F1, ifNoneMatch: $"\"{ETag}\"", auth: Caller), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.AuthorizationRoleDenied);
+        await _store.DidNotReceiveWithAnyArgs().GetAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Open_RevokedXRoleWithACurrentETag_HidesTheFile_NotA304()
+    {
+        var sut = WithRoles("""
+            { "type": "object", "properties": {
+            "passport": { "type": "object", "x-roles": [ { "role": "officer", "grant": "allow" } ],
+                          "x-storage": { "binding": "vnext-blob-local" } } } }
+            """);
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        _evaluator.IsAnyRoleAllowed(default, default!, default).ReturnsForAnyArgs(false);
+
+        var result = await sut.OpenAsync(Request(F1, ifNoneMatch: $"\"{ETag}\"", auth: Caller), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FileNotFound);
+        await _store.DidNotReceiveWithAnyArgs().GetAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Stat_ReturnsTheHandle_WithoutReadingTheStore()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+
+        var result = await _sut.StatAsync(Request(F1), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.Handle.Size.ShouldBe(3);
+        result.Value.Handle.ETag.ShouldBe(ETag);
+        result.Value.Path.ShouldBe("passport");
+        result.Value.Content.ShouldBeNull();
+        result.Value.NotModified.ShouldBeFalse();
+        await _store.DidNotReceiveWithAnyArgs().GetAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Stat_IfNoneMatchOnTheETag_IsNotModified()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+
+        var result = await _sut.StatAsync(Request(F1, ifNoneMatch: $"\"{ETag}\""), CancellationToken.None);
+
+        result.Value!.NotModified.ShouldBeTrue();
+        await _store.DidNotReceiveWithAnyArgs().GetAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Stat_AppliesTheSameLookupAndAuthorizationAsARead()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+
+        (await _sut.StatAsync(Request(FA), CancellationToken.None)).Error.Code.ShouldBe(WorkflowErrorCodes.FileNotFound);
+
+        _authz.IsQueryAllowedAsync(default!, default!, default, default, default).ReturnsForAnyArgs(false);
+        (await _sut.StatAsync(Request(F1, auth: Caller), CancellationToken.None))
+            .Error.Code.ShouldBe(WorkflowErrorCodes.AuthorizationRoleDenied);
+    }
+
+    [Fact]
+    public async Task LastModified_IsWhenTheVersionCarryingTheHandleWasWritten()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        var written = new DateTimeOffset(DateTime.SpecifyKind(_instance.LatestData!.EnteredAt, DateTimeKind.Utc));
+
+        (await _sut.OpenAsync(Request(F1), CancellationToken.None)).Value!.LastModified.ShouldBe(written);
+        (await _sut.StatAsync(Request(F1), CancellationToken.None)).Value!.LastModified.ShouldBe(written);
+        (await _sut.OpenAsync(Request(F1, ifNoneMatch: $"\"{ETag}\""), CancellationToken.None)).Value!.LastModified.ShouldBe(written);
+    }
+
+    private DateTimeOffset Written() =>
+        new(DateTime.SpecifyKind(_instance.LatestData!.EnteredAt, DateTimeKind.Utc));
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(60)]
+    public async Task Open_IfModifiedSinceAtOrAfterTheVersion_IsNotModified_WithoutReadingTheStore(int secondsAfter)
+    {
+        // A date-only revalidation used to download and verify the whole object before the framework answered 304.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        // An HTTP date has whole seconds: the request carries the truncated time the response gave.
+        var since = DateTimeOffset.FromUnixTimeSeconds(Written().ToUnixTimeSeconds() + secondsAfter);
+
+        var result = await _sut.OpenAsync(Request(F1) with { IfModifiedSince = since }, CancellationToken.None);
+
+        result.Value!.NotModified.ShouldBeTrue();
+        result.Value.Content.ShouldBeNull();
+        await _store.DidNotReceiveWithAnyArgs().GetAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Open_IfModifiedSinceBeforeTheVersion_ReadsTheFile()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+
+        var result = await _sut.OpenAsync(
+            Request(F1) with { IfModifiedSince = Written().AddSeconds(-2) }, CancellationToken.None);
+
+        result.Value!.NotModified.ShouldBeFalse();
+        result.Value.Content.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task Open_IfNoneMatchThatDoesNotMatch_DecidesAlone_AndTheDateIsIgnored()
+    {
+        // RFC 9110 §13.1.3: a recipient ignores If-Modified-Since when the request has If-None-Match.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+
+        var result = await _sut.OpenAsync(
+            Request(F1, ifNoneMatch: "\"another\"") with { IfModifiedSince = Written().AddDays(1) }, CancellationToken.None);
+
+        result.Value!.NotModified.ShouldBeFalse();
+        result.Value.Content.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task Stat_IfModifiedSinceAtTheVersion_IsNotModified()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+
+        var result = await _sut.StatAsync(Request(F1) with { IfModifiedSince = Written() }, CancellationToken.None);
+
+        result.Value!.NotModified.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task IfModifiedSince_DoesNotBypassAuthorization()
+    {
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        _authz.IsQueryAllowedAsync(default!, default!, default, default, default).ReturnsForAnyArgs(false);
+
+        var result = await _sut.OpenAsync(
+            Request(F1, auth: Caller) with { IfModifiedSince = Written() }, CancellationToken.None);
+
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.AuthorizationRoleDenied);
+    }
+
+    [Fact]
+    public async Task AccessLog_SaysWhatTheCallerWasGiven_OnlyAReadMeansBytes()
+    {
+        // The line used to say "File read" for a HEAD and a 304 too, so a count of it overstated the downloads.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        var logger = new RecordingLogger();
+        var sut = CreateSut(logger);
+
+        await sut.OpenAsync(Request(F1), CancellationToken.None);
+        await sut.ReadAsync(Request(F1), CancellationToken.None);
+        await sut.StatAsync(Request(F1), CancellationToken.None);
+        await sut.OpenAsync(Request(F1, ifNoneMatch: $"\"{ETag}\""), CancellationToken.None);
+        await sut.StatAsync(Request(F1, ifNoneMatch: $"\"{ETag}\""), CancellationToken.None);
+
+        logger.FileAccesses.ShouldBe(["read", "read", "stat", "not-modified", "not-modified"]);
+    }
+
+    [Fact]
+    public async Task AccessLog_KeepsAFailedAuthorizedRead_SoTheStoreFailureCanBeTiedToItsInstance()
+    {
+        // The store's own failure line carries no instance; without this one a lost document could not be traced
+        // to whose it was. Master logged every authorized attempt.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        var logger = new RecordingLogger();
+        var sut = CreateSut(logger);
+
+        _store.GetAsync(Binding, F1, Arg.Any<CancellationToken>())
+            .Returns(Result<byte[]>.Fail(WorkflowErrors.FileObjectMissing(Binding, F1)));
+        await sut.OpenAsync(Request(F1), CancellationToken.None);
+        await sut.ReadAsync(Request(F1), CancellationToken.None);
+
+        _store.GetAsync(Binding, F1, Arg.Any<CancellationToken>())
+            .Returns(Result<byte[]>.Fail(WorkflowErrors.FileStoreUnavailable(Binding)));
+        await sut.OpenAsync(Request(F1), CancellationToken.None);
+
+        // Bytes that do not match the handle are a failed read too, never a "read".
+        _store.GetAsync(Binding, F1, Arg.Any<CancellationToken>()).Returns(Result<byte[]>.Ok([9, 9, 9, 9]));
+        await sut.OpenAsync(Request(F1), CancellationToken.None);
+
+        logger.FileAccesses.ShouldBe(["missing", "missing", "failed", "failed"]);
+    }
+
+    [Fact]
+    public async Task AccessLog_IsNotWritten_WhenTheCallerWasNotGivenTheFile()
+    {
+        // Not referenced, or denied: there was no authorized access to log.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        var logger = new RecordingLogger();
+        var sut = CreateSut(logger);
+
+        await sut.OpenAsync(Request(FA), CancellationToken.None);
+        _authz.IsQueryAllowedAsync(default!, default!, default, default, default).ReturnsForAnyArgs(false);
+        await sut.OpenAsync(Request(F1, auth: Caller), CancellationToken.None);
+
+        logger.FileAccesses.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task LastModified_MovesForward_WhenANewerVersionCarriesTheSameFile()
+    {
+        // The handle has no time of its own: Last-Modified is the version's, so it is not the file's modification time.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        var first = Written();
+        SetEnteredAt(_instance.LatestData!, first.UtcDateTime.AddMinutes(-10));
+        var firstVersion = Written();
+
+        Seed("1.0.1", $$"""{ "passport": {{Handle(F1)}}, "other": 2 }""");
+        var secondVersion = Written();
+
+        secondVersion.ShouldBeGreaterThan(firstVersion);
+        var opened = await _sut.OpenAsync(Request(F1), CancellationToken.None);
+        opened.Value!.LastModified.ShouldBe(secondVersion);
+        opened.Value.Handle.ETag.ShouldBe(ETag);
+    }
+
+    [Fact]
+    public async Task IfModifiedSince_FromBeforeTheNewerVersion_ReadsTheUnchangedFileAgain_WhileTheETagStillAnswers304()
+    {
+        // The documented cost of a date validator on this endpoint: an unchanged file is served again once a newer
+        // version carries it. The ETag is the validator that identifies the bytes.
+        Seed("1.0.0", $$"""{ "passport": {{Handle(F1)}} }""");
+        SetEnteredAt(_instance.LatestData!, Written().UtcDateTime.AddMinutes(-10));
+        var dateTheClientHolds = Written();
+        Seed("1.0.1", $$"""{ "passport": {{Handle(F1)}}, "other": 2 }""");
+
+        var byDate = await _sut.OpenAsync(Request(F1) with { IfModifiedSince = dateTheClientHolds }, CancellationToken.None);
+        var byETag = await _sut.OpenAsync(Request(F1, ifNoneMatch: $"\"{ETag}\""), CancellationToken.None);
+
+        byDate.Value!.NotModified.ShouldBeFalse();
+        byETag.Value!.NotModified.ShouldBeTrue();
+    }
+
+    private static void SetEnteredAt(InstanceData data, DateTime value) =>
+        typeof(InstanceData).GetProperty(nameof(InstanceData.EnteredAt))!
+            .GetSetMethod(nonPublic: true)!.Invoke(data, [value]);
+
+    /// <summary>Keeps the <c>Operation</c> of every <c>FileRead</c> (20493) line.</summary>
+    private sealed class RecordingLogger : Microsoft.Extensions.Logging.ILogger<InstanceFileAppService>
+    {
+        public List<string> FileAccesses { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Id != 20493 || state is not IEnumerable<KeyValuePair<string, object?>> values)
+                return;
+            FileAccesses.Add((string)values.Single(v => v.Key == "Operation").Value!);
+        }
     }
 }

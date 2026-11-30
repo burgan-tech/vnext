@@ -34,6 +34,9 @@ public sealed class FunctionController(
     /// <summary>The workflow-scoped <c>authorize</c> type that asks whether the caller may start an instance.</summary>
     private const string AuthorizeTypeInstance = "instance";
 
+    /// <summary>The documented media type of a file download; the response carries the file's stored type.</summary>
+    private const string BinaryContentType = "application/octet-stream";
+
     /// <summary>
     /// Workflow-scoped <c>authorize</c>: answers whether the caller may START an instance of the
     /// workflow, from the workflow's own <c>startTransition.roles</c>. There is no instance to address
@@ -169,6 +172,9 @@ public sealed class FunctionController(
             HttpContext);
 
         var handler = domainHandlerFactory.Get(function.ToLowerInvariant());
+        if (IsVerbRejected(handler.AllowedVerbs))
+            return VerbNotAllowed(handler.FunctionType, handler.AllowedVerbs!);
+
         return await handler.HandleAsync(request, cancellationToken);
     }
 
@@ -320,6 +326,9 @@ public sealed class FunctionController(
         var handler = handlerFactory.Get(functionType);
         if (handler != null)
         {
+            if (IsVerbRejected(handler.AllowedVerbs))
+                return VerbNotAllowed(handler.FunctionType, handler.AllowedVerbs);
+
             var request = new InstanceFunctionRequest(
                 domain,
                 workflow,
@@ -341,18 +350,60 @@ public sealed class FunctionController(
         return FunctionResponseActionResultMapper.ToActionResult(result, HttpContext);
     }
 
-    /// <summary>HEAD for the <c>file</c> system function: same headers (incl. Content-Length) as GET, no body.</summary>
-    [ApiExplorerSettings(IgnoreApi = true)]
+    /// <summary>
+    /// The <c>file</c> system function: the raw bytes of an x-storage file of this instance. Declared on its own
+    /// (the literal route wins over <c>functions/{function}</c>) so the API description shows a binary download
+    /// and <c>HEAD</c>, which answers the same headers (incl. <c>Content-Length</c>) from the stored handle, without
+    /// a body and without reading the store.
+    /// </summary>
+    /// <param name="domain">Domain of the workflow.</param>
+    /// <param name="workflow">Workflow key.</param>
+    /// <param name="instance">Instance id or key.</param>
+    /// <param name="file">The handle's <c>file</c> id (a GUID), as stored in the instance's data. Required.</param>
+    /// <param name="parameters">Common function query parameters.</param>
+    /// <param name="ifNoneMatch">The quoted <c>eTag</c> of the handle; a match answers 304 without a store read.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <response code="200">The file's bytes (<c>GET</c>) or its headers (<c>HEAD</c>).</response>
+    /// <response code="206">The requested byte range.</response>
+    /// <response code="304">The caller's copy is current; authorization was checked again.</response>
+    /// <response code="400">The <c>file</c> parameter is missing (<c>Instance:100048</c>).</response>
+    /// <response code="403">The state's <c>queryRoles</c> deny the caller.</response>
+    /// <response code="404">
+    /// The instance does not reference the file, or its path is hidden from the caller (<c>Instance:100049</c>);
+    /// or the file is referenced but the store answered that its object does not exist (<c>Instance:100056</c>,
+    /// <c>GET</c> only; do not auto-retry).
+    /// </response>
+    /// <response code="412">
+    /// An <c>If-Match</c> or <c>If-Unmodified-Since</c> precondition failed. <c>Last-Modified</c> moves forward when a
+    /// newer data version carries the same file, so prefer the <c>ETag</c> for a precondition.
+    /// </response>
+    /// <response code="416">The requested range is outside the file.</response>
+    /// <response code="503">The file store or the master schema is unavailable; retry.</response>
+    [HttpGet("{domain}/workflows/{workflow}/instances/{instance}/functions/file")]
     [HttpHead("{domain}/workflows/{workflow}/instances/{instance}/functions/file")]
-    public Task<IActionResult> HeadFileFunctionAsync(
+    [ProducesResponseType(typeof(FileStreamResult), StatusCodes.Status200OK, BinaryContentType)]
+    [ProducesResponseType(typeof(FileStreamResult), StatusCodes.Status206PartialContent, BinaryContentType)]
+    [ProducesResponseType(StatusCodes.Status304NotModified)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status412PreconditionFailed)]
+    [ProducesResponseType(StatusCodes.Status416RangeNotSatisfiable)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
+    public Task<IActionResult> FileFunctionAsync(
         [FromRoute] string domain,
         [FromRoute] string workflow,
         [FromRoute] string instance,
+        [FromQuery] string? file,
         [FromQuery] FunctionQueryParameters parameters,
         [FromHeader(Name = "If-None-Match")] string? ifNoneMatch,
         CancellationToken cancellationToken = default)
-        => GetFunctionWithInstanceAsync(
+    {
+        // Bound for the API description only: the handler reads it from the request's query parameters.
+        _ = file;
+        return GetFunctionWithInstanceAsync(
             domain, FunctionTypeConst.File, workflow, instance, parameters, ifNoneMatch, cancellationToken);
+    }
 
     [HttpPost("{domain}/functions/{function}")]
     [HttpPatch("{domain}/functions/{function}")]
@@ -376,6 +427,9 @@ public sealed class FunctionController(
             body);
 
         var handler = domainHandlerFactory.Get(function.ToLowerInvariant());
+        if (IsVerbRejected(handler.AllowedVerbs))
+            return VerbNotAllowed(handler.FunctionType, handler.AllowedVerbs!);
+
         return await handler.HandleAsync(request, cancellationToken);
     }
 
@@ -394,9 +448,15 @@ public sealed class FunctionController(
         var requestContext = HttpContext.GetRequestBindingContext();
         var functionType = function.ToLowerInvariant();
 
+        // A system function answers only the verbs it declares (today each one is a read). Its handler never looks at
+        // the verb, so an undeclared one that reached it would be answered like a GET (a "DELETE functions/file" used
+        // to return 200 with the bytes).
         var handler = handlerFactory.Get(functionType);
         if (handler != null)
         {
+            if (IsVerbRejected(handler.AllowedVerbs))
+                return VerbNotAllowed(handler.FunctionType, handler.AllowedVerbs);
+
             var request = new InstanceFunctionRequest(
                 domain,
                 workflow,
@@ -418,4 +478,19 @@ public sealed class FunctionController(
 
         return FunctionResponseActionResultMapper.ToActionResult(result, HttpContext);
     }
+
+    /// <summary>
+    /// Whether a built-in function's declared verbs exclude this request's verb. <c>null</c> declares nothing (a custom
+    /// function decides from its definition), so nothing is rejected here.
+    /// </summary>
+    private bool IsVerbRejected(IReadOnlyList<string>? allowedVerbs)
+        => allowedVerbs is not null
+           && !allowedVerbs.Contains(HttpContext.Request.Method, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>405 with an <c>Allow</c> header, through the mapping a custom function's rejected verb already uses.</summary>
+    private IActionResult VerbNotAllowed(string function, IReadOnlyList<string> allowedVerbs)
+        => FunctionResponseActionResultMapper.ToActionResult(
+            Result<FunctionResponseOutput>.Fail(
+                WorkflowErrors.FunctionVerbNotAllowed(function, HttpContext.Request.Method, allowedVerbs)),
+            HttpContext);
 }

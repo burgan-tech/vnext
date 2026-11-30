@@ -620,7 +620,10 @@ public sealed class InstanceController(
     /// the instance's latest data, so the binding and object key never come from the caller.
     /// </summary>
     /// <response code="200">The raw bytes; <c>ETag</c> and <c>X-File-Handle</c> (base64 UTF-8 JSON of the handle) set.</response>
-    /// <response code="404">The file is not referenced by the instance's latest data, or the instance does not exist.</response>
+    /// <response code="404">
+    /// The file is not referenced by the instance's latest data, or the instance does not exist (<c>Instance:100049</c>);
+    /// or it is referenced but the store answered that its object does not exist (<c>Instance:100056</c>).
+    /// </response>
     /// <response code="503">The file store is unavailable.</response>
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpGet("{domain}/workflows/{workflow}/instances/{instance}/internal/file")]

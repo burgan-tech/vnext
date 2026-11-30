@@ -48,6 +48,13 @@ public sealed class DaprBindingFileBlobStore(
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The binding has no "not found" status: "the object does not exist" is told apart by the component's own error.
+            if (BindingMissingObject.ReasonOf(ex, component) is { } reason)
+            {
+                logger.FileObjectMissing(component, file, reason);
+                return Result<byte[]>.Fail(WorkflowErrors.FileObjectMissing(component, file));
+            }
+
             logger.FileStoreFailed(ex, component, "get", Guid.Empty);
             return Result<byte[]>.Fail(WorkflowErrors.FileStoreUnavailable(component));
         }

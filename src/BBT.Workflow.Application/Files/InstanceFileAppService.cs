@@ -40,15 +40,23 @@ public sealed class InstanceFileAppService(
         var resolved = await ResolveAsync(request, cancellationToken);
         if (!resolved.IsSuccess)
             return Result<InstanceFileContent>.Fail(resolved.Error);
-        var (instanceId, handle, path) = resolved.Value;
+        var (instanceId, handle, path, lastModified) = resolved.Value!;
 
-        if (MatchesIfNoneMatch(request.IfNoneMatch, handle.ETag))
+        if (IsNotModified(request, handle.ETag, lastModified))
+        {
+            LogAccess(AccessNotModified, request, instanceId, handle);
             return Result<InstanceFileContent>.Ok(new InstanceFileContent(handle, path, null, NotModified: true));
+        }
 
         var bytes = await ReadVerifiedAsync(instanceId, handle, cancellationToken);
-        return bytes.IsSuccess
-            ? Result<InstanceFileContent>.Ok(new InstanceFileContent(handle, path, bytes.Value, NotModified: false))
-            : Result<InstanceFileContent>.Fail(bytes.Error);
+        if (!bytes.IsSuccess)
+        {
+            LogAccess(FailedAccess(bytes.Error), request, instanceId, handle);
+            return Result<InstanceFileContent>.Fail(bytes.Error);
+        }
+
+        LogAccess(AccessRead, request, instanceId, handle);
+        return Result<InstanceFileContent>.Ok(new InstanceFileContent(handle, path, bytes.Value, NotModified: false));
     }
 
     /// <inheritdoc />
@@ -57,25 +65,68 @@ public sealed class InstanceFileAppService(
         var resolved = await ResolveAsync(request, cancellationToken);
         if (!resolved.IsSuccess)
             return Result<InstanceFileStream>.Fail(resolved.Error);
-        var (instanceId, handle, path) = resolved.Value;
+        var (instanceId, handle, path, lastModified) = resolved.Value!;
 
-        if (MatchesIfNoneMatch(request.IfNoneMatch, handle.ETag))
-            return Result<InstanceFileStream>.Ok(new InstanceFileStream(handle, path, null, NotModified: true));
+        if (IsNotModified(request, handle.ETag, lastModified))
+        {
+            LogAccess(AccessNotModified, request, instanceId, handle);
+            return Result<InstanceFileStream>.Ok(
+                new InstanceFileStream(handle, path, null, NotModified: true) { LastModified = lastModified });
+        }
 
         // A Dapr binding answers the whole object: it is verified (and recovered from a chunked frame) before a
         // byte is served, then streamed to the response from memory.
         var bytes = await ReadVerifiedAsync(instanceId, handle, cancellationToken);
-        return bytes.IsSuccess
-            ? Result<InstanceFileStream>.Ok(new InstanceFileStream(
-                handle, path, new MemoryStream(bytes.Value!, writable: false), NotModified: false))
-            : Result<InstanceFileStream>.Fail(bytes.Error);
+        if (!bytes.IsSuccess)
+        {
+            LogAccess(FailedAccess(bytes.Error), request, instanceId, handle);
+            return Result<InstanceFileStream>.Fail(bytes.Error);
+        }
+
+        LogAccess(AccessRead, request, instanceId, handle);
+        return Result<InstanceFileStream>.Ok(new InstanceFileStream(
+            handle, path, new MemoryStream(bytes.Value!, writable: false), NotModified: false) { LastModified = lastModified });
     }
+
+    /// <inheritdoc />
+    public async Task<Result<InstanceFileStream>> StatAsync(InstanceFileRequest request, CancellationToken cancellationToken)
+    {
+        var resolved = await ResolveAsync(request, cancellationToken);
+        if (!resolved.IsSuccess)
+            return Result<InstanceFileStream>.Fail(resolved.Error);
+        var (instanceId, handle, path, lastModified) = resolved.Value!;
+
+        // Everything a body-less answer needs is in the handle; the store is not asked.
+        var notModified = IsNotModified(request, handle.ETag, lastModified);
+        LogAccess(notModified ? AccessNotModified : AccessStat, request, instanceId, handle);
+        return Result<InstanceFileStream>.Ok(
+            new InstanceFileStream(handle, path, null, notModified) { LastModified = lastModified });
+    }
+
+    private const string AccessRead = "read";
+    private const string AccessStat = "stat";
+    private const string AccessNotModified = "not-modified";
+    private const string AccessMissing = "missing";
+    private const string AccessFailed = "failed";
+
+    /// <summary><c>missing</c> when the store answered that the object does not exist, <c>failed</c> for any other failed read.</summary>
+    private static string FailedAccess(Error error)
+        => error.Code == WorkflowErrorCodes.FileObjectMissing ? AccessMissing : AccessFailed;
+
+    /// <summary>
+    /// One line per authorized access, saying what the caller was given: only <c>read</c> means bytes were returned.
+    /// A read the store did not serve is logged too (<c>missing</c> / <c>failed</c>): the store's own line names the
+    /// component, this one names the instance. The route's flow is the instance's flow (the lookup refuses any other).
+    /// </summary>
+    private void LogAccess(string operation, InstanceFileRequest request, Guid instanceId, FileHandle handle)
+        => logger.FileRead(
+            operation, request.Domain, request.Flow, instanceId.ToString(), handle.File, request.Authorization is not null);
 
     /// <summary>
     /// The lookup and authorization both reads share: the handle at one of the flow's x-storage paths in the latest
     /// data, after the state's queryRoles (403) and the path's x-roles (404) when the caller is public.
     /// </summary>
-    private async Task<Result<(Guid InstanceId, FileHandle Handle, string Path)>> ResolveAsync(
+    private async Task<Result<ResolvedFile>> ResolveAsync(
         InstanceFileRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -85,11 +136,11 @@ public sealed class InstanceFileAppService(
         var instance = await instanceRepository.FindByIdentifierAsReadOnlyAsync(request.Instance, cancellationToken);
         // A different flow sharing the schema must not serve this route's files.
         if (instance is null || !string.Equals(instance.Flow, request.Flow, StringComparison.Ordinal))
-            return Result<(Guid, FileHandle, string)>.Fail(WorkflowErrors.FileNotFound(request.File));
+            return Result<ResolvedFile>.Fail(WorkflowErrors.FileNotFound(request.File));
 
         var flow = await componentCacheStore.GetFlowAsync(request.Domain, instance.Flow, instance.FlowVersion, cancellationToken);
         if (!flow.IsSuccess)
-            return Result<(Guid, FileHandle, string)>.Fail(flow.Error);
+            return Result<ResolvedFile>.Fail(flow.Error);
         var workflow = flow.Value!;
 
         // The state's queryRoles are decided BEFORE the file is located: a denied caller gets 403 whether or not the
@@ -99,25 +150,33 @@ public sealed class InstanceFileAppService(
         {
             var allowed = await AuthorizeQueryAsync(workflow, instance, authorization, cancellationToken);
             if (!allowed.IsSuccess)
-                return Result<(Guid, FileHandle, string)>.Fail(allowed.Error);
+                return Result<ResolvedFile>.Fail(allowed.Error);
             callerRoles = allowed.Value!;
         }
 
         var located = await LocateAsync(workflow, instance, request.File, cancellationToken);
         if (!located.IsSuccess)
-            return Result<(Guid, FileHandle, string)>.Fail(located.Error);
+            return Result<ResolvedFile>.Fail(located.Error);
         if (located.Value is not { } found)
-            return Result<(Guid, FileHandle, string)>.Fail(WorkflowErrors.FileNotFound(request.File));
-        var (handle, path, field) = found;
+            return Result<ResolvedFile>.Fail(WorkflowErrors.FileNotFound(request.File));
 
         if (request.Authorization is { } pathAuthorization
-            && !await IsPathVisibleAsync(workflow, instance, field, callerRoles!, pathAuthorization, cancellationToken))
-            return Result<(Guid, FileHandle, string)>.Fail(WorkflowErrors.FileNotFound(request.File));
+            && !await IsPathVisibleAsync(workflow, instance, found.Field, callerRoles!, pathAuthorization, cancellationToken))
+            return Result<ResolvedFile>.Fail(WorkflowErrors.FileNotFound(request.File));
 
-        logger.FileRead(request.Domain, instance.Flow, instance.Id.ToString(), handle.File, request.Authorization is not null);
-        return Result<(Guid, FileHandle, string)>.Ok((instance.Id, handle, path));
+        return Result<ResolvedFile>.Ok(new ResolvedFile(instance.Id, found.Handle, found.Path, found.LastModified));
     }
 
+    /// <summary>A file the caller may read: its handle, where it sits in the data, and its <c>Last-Modified</c>.</summary>
+    private sealed record ResolvedFile(Guid InstanceId, FileHandle Handle, string Path, DateTimeOffset LastModified);
+
+    /// <summary>A handle found in the latest data, before the path's <c>x-roles</c> are applied.</summary>
+    private sealed record LocatedFile(FileHandle Handle, string Path, FileStorageField Field, DateTimeOffset LastModified);
+
+    /// <summary>
+    /// A store failure is passed on as the store reported it: <c>FileObjectMissing</c> (404) when the object is gone,
+    /// <c>FileStoreUnavailable</c> (503) when the store did not answer.
+    /// </summary>
     private async Task<Result<byte[]>> ReadVerifiedAsync(Guid instanceId, FileHandle handle, CancellationToken cancellationToken)
     {
         var bytes = await blobStore.GetAsync(handle.Component, handle.File, cancellationToken);
@@ -152,21 +211,23 @@ public sealed class InstanceFileAppService(
     /// treated as absent (404) and the store is never called with it. A master schema that cannot be loaded is
     /// <c>FileSchemaUnavailable</c> (503).
     /// </summary>
-    private async Task<Result<(FileHandle Handle, string Path, FileStorageField Field)?>> LocateAsync(
+    private async Task<Result<LocatedFile?>> LocateAsync(
         Definitions.Workflow workflow, Instance instance, string file, CancellationToken cancellationToken)
     {
         var latest = instance.LatestData;
         if (latest is null || !FileHandle.IsFileId(file))
-            return Result<(FileHandle, string, FileStorageField)?>.Ok(null);
+            return Result<LocatedFile?>.Ok(null);
 
         var resolved = await offloadService.GetFieldsAsync(workflow, cancellationToken);
         if (!resolved.IsSuccess)
-            return Result<(FileHandle, string, FileStorageField)?>.Fail(resolved.Error);
+            return Result<LocatedFile?>.Fail(resolved.Error);
         var fields = resolved.Value!;
         if (fields.Count == 0)
-            return Result<(FileHandle, string, FileStorageField)?>.Ok(null);
+            return Result<LocatedFile?>.Ok(null);
 
         var allowed = options.Value.AllowedComponents(fields);
+        // The handle carries no timestamp: the version that holds it is the latest moment the file can have been stored.
+        var lastModified = new DateTimeOffset(DateTime.SpecifyKind(latest.EnteredAt, DateTimeKind.Utc));
         var root = JsonNode.Parse(latest.Data.Json);
         foreach (var field in fields)
         {
@@ -177,13 +238,13 @@ public sealed class InstanceFileAppService(
                 if (!handle.IsAllowed(allowed))
                 {
                     logger.FileHandleRejectedOnRead(instance.Id, path, handle.Component);
-                    return Result<(FileHandle, string, FileStorageField)?>.Ok(null);
+                    return Result<LocatedFile?>.Ok(null);
                 }
-                return Result<(FileHandle, string, FileStorageField)?>.Ok((handle, path, field));
+                return Result<LocatedFile?>.Ok(new LocatedFile(handle, path, field, lastModified));
             }
         }
 
-        return Result<(FileHandle, string, FileStorageField)?>.Ok(null);
+        return Result<LocatedFile?>.Ok(null);
     }
 
     /// <summary>The caller's roles when the state's queryRoles allow the read; the denial otherwise.</summary>
@@ -247,6 +308,16 @@ public sealed class InstanceFileAppService(
             instance, workflow, authorization, guarded.SelectMany(g => g).ToList(), cancellationToken);
         return guarded.All(g => SchemaFieldVisibilityService.IsPathVisibleForCaller(g, callerRoles, evaluator));
     }
+
+    /// <summary>
+    /// Whether the caller's copy is current, decided before the store is read. <c>If-None-Match</c> decides alone when
+    /// it is sent; <c>If-Modified-Since</c> is looked at only without it (RFC 9110 §13.1.3) and compares whole seconds,
+    /// the precision of an HTTP date.
+    /// </summary>
+    internal static bool IsNotModified(InstanceFileRequest request, string eTag, DateTimeOffset lastModified)
+        => !string.IsNullOrWhiteSpace(request.IfNoneMatch)
+            ? MatchesIfNoneMatch(request.IfNoneMatch, eTag)
+            : request.IfModifiedSince is { } since && lastModified.ToUnixTimeSeconds() <= since.ToUnixTimeSeconds();
 
     /// <summary>
     /// <c>If-None-Match</c> weak comparison (RFC 9110 §13.1.2): <c>*</c>, or any listed entity tag whose opaque value
