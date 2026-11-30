@@ -113,4 +113,51 @@ public sealed class DaprBindingFileBlobStoreTests
         (await Store().PutAsync("c", "f", new byte[] { 1 }, null, default))
             .Error.Code.ShouldBe(WorkflowErrorCodes.FileStoreUnavailable);
     }
+
+    // ── A cancellation the caller did not ask for is a store failure, not an unhandled exception ────────────────
+
+    [Fact]
+    public async Task Get_CancelledByTheCaller_PassesTheCancellationOn()
+    {
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        _dapr.InvokeBindingAsync(Arg.Any<BindingRequest>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new OperationCanceledException(cts.Token));
+
+        await Should.ThrowAsync<OperationCanceledException>(() => Store().GetAsync("c", "f", cts.Token));
+    }
+
+    [Fact]
+    public async Task Get_CancelledWithoutTheCallerAskingForIt_IsFileStoreUnavailable()
+    {
+        // A timeout inside the client surfaces as a cancellation; it used to escape as an unhandled exception (500).
+        _dapr.InvokeBindingAsync(Arg.Any<BindingRequest>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new TaskCanceledException("the client gave up"));
+
+        var result = await Store().GetAsync("c", "f", CancellationToken.None);
+
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FileStoreUnavailable);
+    }
+
+    [Fact]
+    public async Task Put_CancelledWithoutTheCallerAskingForIt_IsFileStoreUnavailable()
+    {
+        _dapr.InvokeBindingAsync(Arg.Any<BindingRequest>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new TaskCanceledException("the client gave up"));
+
+        var result = await Store().PutAsync("c", "f", new byte[] { 1 }, null, CancellationToken.None);
+
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FileStoreUnavailable);
+    }
+
+    [Fact]
+    public async Task Put_CancelledByTheCaller_PassesTheCancellationOn()
+    {
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        _dapr.InvokeBindingAsync(Arg.Any<BindingRequest>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new OperationCanceledException(cts.Token));
+
+        await Should.ThrowAsync<OperationCanceledException>(() => Store().PutAsync("c", "f", new byte[] { 1 }, null, cts.Token));
+    }
 }

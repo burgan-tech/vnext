@@ -37,6 +37,17 @@
       "title": "A file the store says does not exist answers 404 Instance:100056, not 503",
       "description": "When the instance still references a file but the store answers that its object does not exist (typically a bucket lifecycle rule or a manual delete), a read answers 404 Instance:100056 FileObjectMissing instead of 503 Instance:100047. It is the store's answer, not proof of deletion: a wrong FileStorage:KeyPrefix, bucket or mount answers the same for every file. The answer is recognised from the binding's own error for bindings.aws.s3 (object not found) and bindings.localstorage (file not found); every other binding failure, and any other binding type, stays 503. 404 Instance:100049 keeps its meaning (the instance does not reference the file, or the caller may not see it). The access log 20493 now carries an Operation (read, stat, not-modified, missing, failed); its text starts with 'File <operation>:' instead of 'File read:'.",
       "action": "Tell the two 404s apart by the error code, not the status. Do not auto-retry on Instance:100056 and show the document as unavailable; keep retrying on 503 Instance:100047. ScriptBase.GetFileAsync gives a script no error code: it throws InvalidOperationException whose message contains the code, so a script that must tell the two apart has to look for 'Instance:100056' in the message. Alert on a burst of log 20524 across many files: that is a configuration problem, not many deleted documents."
+    },
+    {
+      "id": "file-store-internal-cancellation-503",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "DaprBindingFileBlobStore.GetAsync | PutAsync",
+      "since": "next",
+      "severity": "info",
+      "title": "A file store call cancelled without the caller asking for it is a 503, not an unhandled error",
+      "description": "A cancellation the caller did not request (a timeout inside the Dapr client) during a file read or a file write/offload is now logged and returned as 503 Instance:100047 FileStoreUnavailable. Before, it escaped as an unhandled exception. The caller's own cancellation is still passed on.",
+      "action": "None. A retry policy that already covers 503 Instance:100047 now also covers this case."
     }
   ],
   "knownIssues": [

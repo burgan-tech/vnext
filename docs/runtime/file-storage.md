@@ -347,6 +347,9 @@ measured on daprd 1.16.19 and 1.18.0:
   object still answers `503`. Grant `s3:ListBucket` on the bucket where clients must tell the two apart.
 - **Any other binding type** (Azure Blob, GCS, …) is not recognised: a missing object there still answers
   `503`. Add its text to `BindingMissingObject` together with a measurement and a case in the contract test.
+- **A cancellation the caller did not ask for** (a timeout inside the Dapr client) is a store that did not
+  answer: `503` `FileStoreUnavailable` with the store's log line, not an unhandled exception. Only the caller's
+  own cancellation is passed on.
 - **Local storage cannot tell a deleted file from a volume that is not mounted**: both are a file that is not
   there, so an unmounted `rootPath` answers `404` for every file. This is why the status is `404` and not
   `410`: the runtime cannot prove the object is gone for good.
