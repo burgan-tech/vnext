@@ -1,5 +1,5 @@
 {
-  "runtimeVersion": "0.0.106",
+  "runtimeVersion": "0.0.107",
   "engine": {
     "historyMode": {
       "since": "0.0.100",
@@ -710,6 +710,109 @@
     "resourceLockPostgresProvider": {
       "since": "0.0.106",
       "status": "stable"
+    },
+    "aiAgentState": {
+      "since": "0.0.107",
+      "status": "experimental",
+      "description": "stateType 6 (AiAgent) with an 'agent' block: agent (sys-agents ref), prompt (template with {{ data.* }} or IAgentPromptMapping), output.path, memory override, tools.exclude, decision {mode model|rules|script, fallback (required), exclude, hints, hintsMapping, mapping, onExhausted}, policy (narrows only). Runs at pipeline order 65 (not on updateData); the decision is consumed by the automatic-transition step of the same hop. Rule-less automatic transitions of the state are the candidates; without an in-hop decision they never fire. The structured output and a $agent summary are merged under output.path in one data write. sys-agents component: provider (AiAgent:Providers profile name), instructions, inline tools (kind 1 task, 2 script dynamicExpresso|C#, 3 mcp), memory {mode none|state|flow|key, storage local|provider, maxMessages, retentionDays, resetOn}, output.schema, policy, audit. Journal tables InstanceAgentRuns, InstanceAgentToolCalls, InstanceAgentDecisions, AgentSessions (encrypted)."
+    },
+    "mcpTask": {
+      "since": "0.0.107",
+      "status": "experimental",
+      "description": "Task type 24 (Mcp): calls an MCP server over streamable HTTP from the orchestration host. config: endpoint (host must be in Mcp:AllowedHosts), operation callTool|listTools|readResource|listResources|getPrompt|listPrompts, tool|uri|prompt, arguments, auth {header, scheme, secretRef}, headers {name: {secretRef}} (plain-text values rejected), timeoutSeconds (1..120). Input/output follow IMapping."
+    },
+    "agentRunsFunction": {
+      "since": "0.0.107",
+      "status": "experimental",
+      "description": "Instance system function 'agent-runs': agent runs newest first with the decision (metadata only; prompts, outputs, tool payloads, transcripts and sessions are never served). ?runId= returns one run with its tool calls; ?state=, ?skip=, ?take= page the list. POST {domain}/definitions/agents/{key}/dry-run runs an agent once with stub tools for the roles in AiAgent:DryRun:Roles."
+    },
+    "componentVersionDiagnostics": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Read-only component discovery view of one component's versions: the published versions (newest publish first: version, publishedAt, latestRow = the row the store flags latest, i.e. the highest version written so far; no body), totalVersions, the sys-version-registry pointer (defaultVersion, workflows only, omitted = Automatic) and latest {version, outcome resolved|notFound|pointerInvalid, source automatic|default} decided from the database by DefaultVersionResolver over the same candidate list version resolution reads. Comparing latest with GET {domain}/components/{type}/{key} (the cached answer new instances start on) shows a stale cache entry; POST utilities/invalidate re-resolves. One item per version (as totalVersions counts them). 404 when nothing is published; a registry read failure answers Instance:100053 and a malformed pointer Instance:100052, as resolution does. Same exposure as the other discovery reads; metadata only. The component lists read version metadata only, never the stored bodies.",
+      "apiEndpoints": [
+        "GET {domain}/components/{type}/{key}/versions"
+      ]
+    },
+    "declarativeTaskMappings": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Optional input and output blocks on a task binding (onExecuteTask) with select, into and set over JSON paths; values are Dynamic Expresso expressions over data, input, instance, now, user, context, task (the task's config), config (host configuration, same reach as GetConfigValue) and (output phase) result, with a urlEncode function. Input targets are fields of the task's own config ($.url, $.body.x, $.headers.x, ...) re-read through the task type's Configure parser, so an environment-driven URL needs no .csx. One instance-data append per mapping, no Roslyn compile, publish-time validation. Mutually exclusive with a mapping script on the same binding."
+    },
+    "resourceLockKeyExpression": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "A transition resourceLock.keyExpression with location \"dynamicExpresso\" is a Dynamic Expresso expression over the standard slot variables (data, input, instance, now, user, context) whose string result is the lock key (the cache-key evaluator); no .csx needed. A dynamicExpresso-labelled C# key from before (the label used to be ignored) that does not evaluate as an expression still runs as a script, with the warning ResourceLockKeyExpressionRanAsScript (10283)."
+    },
+    "valueSlotDynamicExpresso": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Transition timer, workflow attributes.timeout.mapping, SubFlow overrides.timeout.mapping, agent prompt and agent decision.mapping (mode script) honour location \"dynamicExpresso\": an inline expression over data, input, instance, now, user, context (the decision adds outcome and candidates). Timer value: TimeSpan (duration), DateTime/DateTimeOffset (instant), ISO-8601 duration or date-time string, null (immediate); numbers are rejected. A dynamicExpresso-labelled C# script that does not evaluate as an expression still runs as C#, with the warning ScriptLabelledDynamicExpressoRanAsScript (10274); publish reports a non-compiling one as a warning, never an error. Agent hintsMapping stays C#."
+    },
+    "nestedTaskDeclarativeBlocks": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Declarative input/output blocks for tasks run outside a binding: CacheAside config sourceInput / sourceOutput (beside sourceMapping) and agent tool kind 1 binding.input / binding.output (beside binding.mapping). Same runner and variables as a task binding; publish validates them and rejects a script and blocks together; a stored definition with both runs the script."
+    },
+    "dynamicExpressoSlotStandardVariables": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "One variable standard for every Dynamic Expresso slot: condition rules (auto-transition, view, transition/function schemas[] and contract, long-poll, state-notification rule) and string keys (CacheAside key, function cache keyExpression / generationKeyExpression, resourceLock.keyExpression) bind data, input, instance (camelCase), now and user beside the unchanged legacy context, lazily (a context-only rule resolves nothing extra). Every existing context.* expression compiles and returns the same value; assignment operators are disabled in these slots. A failing rule does not select; a key fails as before; user.roles on a hop with no caller fails (never an empty set) and a role-provider failure keeps each site's Authorization:110006 outcome. sha256 and varyKey stay available in keys. Agent tool binding.code keeps args/data(ExpandoObject)/now."
+    },
+    "headersExpressionVariable": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Every Dynamic Expresso slot that binds the standard variables (task mapping input/output set expressions, condition rules, string keys, timer / timeout / agent prompt / agent decision value slots) has a headers variable: the incoming request's headers, read-only, headers[\"x-channel\"] (the value or null, case-insensitive name) and headers.has(\"x-channel\"). A view over the same dictionary as context.Headers, bound only when used, never copied: Workflow:HeaderExposure:Deny removes a name from both alike, and the runtime's transport headers are never reachable. Hyphenated names need the indexer. Not a select root (use a set expression). In a task mapping, task.headers is the task's configured outgoing headers, headers the incoming ones. context.Headers is unchanged; agent tool binding.code has no headers."
+    },
+    "uniformHopInput": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "The expression variable input is one value per hop in every Dynamic Expresso slot: the raw request payload that triggered the hop (start attributes, transition / updateData body, the payload an event delivery hands the pipeline; a function's request body). It no longer depends on which step built the hop's context first: a resource-lock key and an automatic rule now see the request body on a transition without tasks (before: null), and a timer armed by the hop sees it too. Hops without a request payload (automatic continuation, fired timer, SubFlow resume) and read paths (view, state/data functions, long-poll, notification, schema read) see null. Transition schemas[] rules see the transition request body. Task mappings keep the transition record body exactly as before; context.Body is unchanged everywhere."
+    },
+    "declarativeTransitionAndSubFlowBlocks": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Declarative blocks beside the C# mapping on three more sites: a transition output (transitions, startTransition, shared, cancel/updateData/exit; not automatic or scheduled), a SubFlow input (start document attributes, headers, key, tags) and a SubFlow output (result = { data, status }, runs on completion and fault; status is \"completed\" or \"faulted\"). Delta starts empty, select reads result where the site has one; exclusive with mapping at publish, a stored definition with both runs the script. Failures keep the scripts' error codes and add log events 10277, 10278, 10279."
+    },
+    "declarativeEventAndOutputBlocks": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Declarative blocks beside the C# script on three more sites: an event input (document { key, attributes }; variables input, now, context, headers; Selector stays C#), a workflow output and a function output (document { data, statusCode, headers }; a function block also reads result and has no caller, so reading user is a publish error). select and into must pair; an event with both mapping and input, or an output holding script and block members, is rejected at publish; a stored definition with both runs the script. Binary function responses stay script-only. A failing workflow output block falls back to the standard envelope; a function output failure is logged once as FunctionOutputMappingFailed (10280, script failures included)."
+    },
+    "httpTaskMultipartBody": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "An HTTP task (type 6, and the deprecated 22) can send a multipart/form-data body built by its mapping script: HttpTask.AddMultipartFile (bytes, sent unchanged), AddMultipartField (UTF-8 text), ClearMultipart. With a part present, Body, RawBody and the content type are ignored. Run-time only; no component schema change. Before, a body string was sent as UTF-8, so no task type could deliver a file to an upload API. With http routed Remote, upgrade Execution before or with Orchestration: an older Execution host sends the request with no body.",
+      "schemaPath": "task.type=6|22",
+      "documentation": "docs/runtime/task-executors-and-invokers.md"
+    },
+    "subEndpointGate": {
+      "since": "0.0.107",
+      "status": "experimental",
+      "configFlag": "Workflow:SubEndpointGate:Mode",
+      "description": "An optional, domain-configured gate on the two runtime-internal endpoints one runtime calls on another: POST {domain}/workflows/{workflow}/sub/instances/start (a parent starting a cross-domain SubFlow or SubProcess child) and POST {domain}/workflows/{workflow}/instances/{instance}/complete (a child's runtime settling its parent, or the parent domain's own Inbox backup). Off by default, and then the endpoints behave exactly as before. In Enforce a call is refused with 403 Authorization:110001 before its body is bound or anything is written, unless it carries a valid runtime-caller token (header x-vnext-runtime-token: HMAC-SHA256 over key id, timestamp, caller domain and class, the operation and the target route values - domain, workflow and, for complete, the parent instance - accepted while its timestamp is within +/-MaxClockSkewSeconds (60-900, default 300) of the receiver's clock) or its caller's roles satisfy Workflow:SubEndpointGate:Grants under the shared role-grant rule (static roles and $Everyone only; runtime-only = [{ role: $Everyone, grant: deny }]). An invalid or expired token counts as no token. Observe decides and logs would-refuse but admits; CompleteMode can keep complete in Observe while sub-start enforces. In Enforce, when the grants name a static role and the role provider fails for a caller without a valid token, the answer is 503 Authorization:110006. The token is minted per send by the four runtime callers only (cross-domain SubFlow start, cross-domain SubProcess start, cross-domain completion relay, same-domain Inbox completion backup) from a key ring read from a mounted file (Workflow:RuntimeCaller:KeyFile); a key- or secret-named entry under Workflow:RuntimeCaller other than its four known keys fails startup, and a key ring on the Orchestration host requires the script sandbox unless Workflow:RuntimeCaller:AllowWithoutScriptSandbox=true, which logs Critical at every start. The Orchestration host strips the header from every request, in every mode, before anything logs or copies headers. An Inbox forward refused by the gate is re-delivered instead of dropped. The sibling runtime-internal endpoints (sub/state, sub/fault, sub/cancel, internal/*, ...) are not gated.",
+      "apiEndpoints": [
+        "POST {domain}/workflows/{workflow}/sub/instances/start",
+        "POST {domain}/workflows/{workflow}/instances/{instance}/complete"
+      ],
+      "relatedConfig": [
+        "Workflow:SubEndpointGate:Mode",
+        "Workflow:SubEndpointGate:CompleteMode",
+        "Workflow:SubEndpointGate:Grants",
+        "Workflow:RuntimeCaller:KeyFile",
+        "Workflow:RuntimeCaller:Required",
+        "Workflow:RuntimeCaller:MaxClockSkewSeconds",
+        "Workflow:RuntimeCaller:AllowWithoutScriptSandbox"
+      ],
+      "documentation": "docs/runtime/sub-endpoint-gate.md"
+    },
+    "headerExposureDenyList": {
+      "since": "0.0.107",
+      "status": "stable",
+      "description": "Workflow:HeaderExposure:Deny: request header names (exact, case-insensitive) that are never written to the transition record, are removed from every row's header in GET {domain}/workflows/{flow}/instances/{instance}/transitions (older rows included; stored rows are not rewritten), are absent from context.Headers in every script and mapping, and are not carried from a settling SubFlow child to its parent. Deny only; empty (the default) changes nothing, and the runtime ships no default list. The runtime's own reads (caller roles, current user, the instance-call credential it forwards, the identity it propagates, parent/root ids, tracing) keep the request as it arrived.",
+      "apiEndpoints": [
+        "GET {domain}/workflows/{flow}/instances/{instance}/transitions"
+      ]
     }
   }
 }
