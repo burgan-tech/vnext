@@ -29,7 +29,7 @@ public sealed class TransitionContextFactory(
             "Transition.LoadContext", input.TransitionKey);
         activity?.SetTag("vnext.context.source", "storage");
         var result = await ValidateDomain(input.Domain)
-            .BindAsync(_ => RehydrateInstanceAsync(input, cancellationToken))
+            .BindAsync(_ => RehydrateInstanceAsync(input, activity, cancellationToken))
             .ThenAsync(data => Task.FromResult(ResolveStateAndTransition(data, input)))
             .MapAsync(data => BuildExecutionContext(data, input));
 
@@ -63,13 +63,51 @@ public sealed class TransitionContextFactory(
     /// </summary>
     private Task<Result<(Definitions.Workflow Workflow, Instance Instance)>> RehydrateInstanceAsync(
         WorkflowExecutionContext input,
+        Activity? activity,
         CancellationToken cancellationToken)
     {
         return ResolveWorkflowAsync(input, cancellationToken)
             .BindAsync(workflow =>
-                LoadInstanceAsync(input.InstanceId, cancellationToken)
+                UseCreatedOrLoadInstanceAsync(input, workflow, activity, cancellationToken)
                     .MapAsync(instance => (workflow, instance)));
     }
+
+    /// <summary>
+    /// The start hop of a request that has just created the instance takes that instance instead of
+    /// reading the row back (<see cref="WorkflowExecutionContext.CreatedInstance"/>): it is attached
+    /// Unchanged to this unit of work, then goes through the same post-load steps a loaded one does.
+    /// The carrier is cleared first, so it serves exactly one context; anything that keeps it from being
+    /// attached falls back to the load.
+    /// </summary>
+    private async Task<Result<Instance>> UseCreatedOrLoadInstanceAsync(
+        WorkflowExecutionContext input,
+        Definitions.Workflow workflow,
+        Activity? activity,
+        CancellationToken cancellationToken)
+    {
+        var created = input.CreatedInstance;
+        input.CreatedInstance = null;
+
+        if (created is not null
+            && created.Id.ToString() == input.InstanceId
+            && await instanceRepository.TryAttachCreatedAsync(created, cancellationToken))
+        {
+            activity?.SetTag("vnext.context.source", "created");
+            return await CompleteLoadAsync(created, cancellationToken);
+        }
+
+        return await LoadInstanceAsync(input.InstanceId, AdmitsFaulted(workflow, input), cancellationToken);
+    }
+
+    /// <summary>
+    /// A Faulted instance admits the reserved cancel only, and only to run inline (vnext#1252). The intake forces
+    /// such a cancel to sync from its snapshot; an async request still reaching a Faulted row here faulted after
+    /// that snapshot, and admitting it would queue a job the fault's own cleanup cancels — it is refused as before,
+    /// and sent again it runs inline. A transition job re-enters with <c>sync: true</c>, so a queued cancel is
+    /// still taken over in the pipeline.
+    /// </summary>
+    private static bool AdmitsFaulted(Definitions.Workflow workflow, WorkflowExecutionContext input)
+        => workflow.IsCancelKey(input.TransitionKey) && input.Mode != ExecMode.Async;
 
     /// <summary>
     /// Uses the definition the caller already resolved for these coordinates when it supplied one,
@@ -92,27 +130,43 @@ public sealed class TransitionContextFactory(
     /// Loads the active instance by identifier, wrapped in its own span so instance-load
     /// latency is attributable independent of the flow-cache lookup that precedes it.
     /// </summary>
-    private async Task<Result<Instance>> LoadInstanceAsync(string instanceId, CancellationToken cancellationToken)
+    /// <param name="instanceId">The instance identifier.</param>
+    /// <param name="admitsFaulted">True for the reserved cancel, the one request a Faulted instance
+    /// admits (vnext#1252); the pipeline takes such an instance over before the cancel runs.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    private async Task<Result<Instance>> LoadInstanceAsync(
+        string instanceId, bool admitsFaulted, CancellationToken cancellationToken)
     {
         using var activity = PipelineStepActivityHelper.StartOperationActivity("Instance.Load");
-        var result = await instanceRepository.GetActiveAsync(instanceId, cancellationToken);
+        var result = admitsFaulted
+            ? await instanceRepository.GetActiveOrFaultedAsync(instanceId, cancellationToken)
+            : await instanceRepository.GetActiveAsync(instanceId, cancellationToken);
         if (!result.IsSuccess)
         {
             activity?.SetStatus(ActivityStatusCode.Error, result.Error.Message);
             return result;
         }
 
+        return await CompleteLoadAsync(result.Value!, cancellationToken);
+    }
+
+    /// <summary>
+    /// What every instance the pipeline starts from goes through after it is tracked, whether it was
+    /// loaded or handed over by the start path.
+    /// </summary>
+    private async Task<Result<Instance>> CompleteLoadAsync(Instance instance, CancellationToken cancellationToken)
+    {
         // Incidents are never included with the aggregate; bring in the unresolved ones so the
         // pipeline (FinalizeTransitionStep resolve, Fault's upward payload, the script context's
         // Incident block) sees them. No query when the flag is false.
-        await instanceRepository.LoadActiveIncidentsAsync(result.Value, cancellationToken);
+        await instanceRepository.LoadActiveIncidentsAsync(instance, cancellationToken);
 
         // Cache the row's x-encryption secret in one query, so a script's DecryptAsync (and the write funnel) open
         // values without another round trip. The row itself is never decrypted here.
-        if (secretPreloader is not null && EncryptedValueFormat.MayContainToken(result.Value.LatestData?.Data.Json))
-            await secretPreloader.PreloadAsync([result.Value.Id], cancellationToken);
+        if (secretPreloader is not null && EncryptedValueFormat.MayContainToken(instance.LatestData?.Data.Json))
+            await secretPreloader.PreloadAsync([instance.Id], cancellationToken);
 
-        return result;
+        return Result<Instance>.Ok(instance);
     }
 
     /// <summary>
@@ -173,6 +227,9 @@ public sealed class TransitionContextFactory(
             // Instance state
             Instance = data.Instance,
             Data = input.Data?.Attributes,
+            // The hop's `input`: this request's attributes. A continuation, a fired timer and a SubFlow resume
+            // carry none (their WorkflowExecutionContext has no Data), so it is null there.
+            HopInput = input.Data?.Attributes,
             InstanceKey = input.Data?.Key,
             Tags = input.Data?.Tags,
             Stage = input.Data?.Stage,

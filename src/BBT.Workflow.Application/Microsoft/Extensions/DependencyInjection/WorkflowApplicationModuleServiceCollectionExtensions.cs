@@ -135,6 +135,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
         services.TryAddScoped<IFileUploadAppService, FileUploadAppService>();
         services.AddScoped<IDefinitionAppService, DefinitionAppService>();
         services.AddScoped<RowSecurityPublishCheck>();
+        services.AddScoped<MappingBlockValidator>();
         services.AddScoped<BBT.Workflow.Authorization.RowSecurity.IRowSecurityService, BBT.Workflow.Authorization.RowSecurity.RowSecurityService>();
         services.AddScoped<IPublishCompletedAppService, PublishCompletedAppService>();
         services.AddScoped<IInstanceCommandAppService, InstanceCommandAppService>();
@@ -155,6 +156,13 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
                 "Workflow:SubFlow:CarriedHeaders requires a non-null AdditionalDenied and positive MaxEntries and MaxValueLength.")
             .ValidateOnStart();
         services.AddSingleton<BBT.Workflow.SubFlow.Headers.ICarriedHeaderPolicy, BBT.Workflow.SubFlow.Headers.CarriedHeaderPolicy>();
+        // Header exposure deny list (Workflow:HeaderExposure:Deny): kept out of transition history and every script
+        // context; the runtime's own role/identity/credential reads still see the request as it arrived. Empty = no change.
+        services.AddOptions<BBT.Workflow.Headers.HeaderExposureOptions>()
+            .BindConfiguration(BBT.Workflow.Headers.HeaderExposureOptions.SectionName)
+            .Validate(o => o.Deny is not null, "Workflow:HeaderExposure requires a non-null Deny list.")
+            .ValidateOnStart();
+        services.AddSingleton<BBT.Workflow.Headers.IHeaderExposureDenyList, BBT.Workflow.Headers.HeaderExposureDenyList>();
         // Journal tunables (Workflow:FunctionExecutionJournal): QueueCapacity + BatchSize.
         services.AddOptions<FunctionExecutionJournalOptions>()
             .BindConfiguration(FunctionExecutionJournalOptions.SectionName);
@@ -224,6 +232,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
         services.AddSingleton<ICacheBackend<View>, RuntimeCacheBackend<View>>();
         services.AddSingleton<ICacheBackend<Extension>, RuntimeCacheBackend<Extension>>();
         services.AddSingleton<ICacheBackend<Mapping>, RuntimeCacheBackend<Mapping>>();
+        services.AddSingleton<ICacheBackend<Agent>, RuntimeCacheBackend<Agent>>();
 
         // Registered here rather than with the other application options so read-only hosts, which wire
         // only the cache module, still bind configuration instead of silently falling back to defaults.
@@ -261,6 +270,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
         services.AddSingleton<IWorkflowCastHandler, SchemaWorkflowCastHandler>();
         services.AddSingleton<IWorkflowCastHandler, ExtensionWorkflowCastHandler>();
         services.AddSingleton<IWorkflowCastHandler, MappingWorkflowCastHandler>();
+        services.AddSingleton<IWorkflowCastHandler, AgentWorkflowCastHandler>();
         services.AddSingleton<WorkflowCastProcessor>();
     }
 
@@ -276,6 +286,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
         services.AddSingleton<IComponentValidator, SchemaComponentValidator>();
         services.AddSingleton<IComponentValidator, ExtensionComponentValidator>();
         services.AddSingleton<IComponentValidator, MappingComponentValidator>();
+        services.AddSingleton<IComponentValidator, AgentComponentValidator>();
         // Publish-time allowedAssemblies check. Factory + GetService because read-only hosts
         // (AddApplicationCacheModule) register validators without AddTaskHandlers, i.e. without
         // ScriptSandboxOptions; they never publish, so the defaults are enough there.

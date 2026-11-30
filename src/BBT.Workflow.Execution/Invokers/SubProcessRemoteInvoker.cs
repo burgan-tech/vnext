@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using BBT.Workflow.Execution.Bindings;
 using BBT.Workflow.Execution.Metrics;
+using BBT.Workflow.Execution.RuntimeCaller;
 using BBT.Workflow.Execution.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -22,6 +23,9 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<SubProcessRemoteInvoker> _logger;
     private readonly ITaskMetrics _metrics;
+    private readonly IRuntimeCallerSigner _runtimeCallerSigner;
+    private const string FailureOutcome = "failure";
+
     private readonly string _orchestrationAppId;
 
     public SubProcessRemoteInvoker(
@@ -29,12 +33,14 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         IHttpClientFactory httpClientFactory,
         IConfiguration configuration,
         ILogger<SubProcessRemoteInvoker> logger,
-        ITaskMetrics? metrics = null)
+        ITaskMetrics? metrics = null,
+        IRuntimeCallerSigner? runtimeCallerSigner = null)
     {
         _daprInvocation = daprInvocation;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
         _metrics = metrics ?? NullTaskMetrics.Instance;
+        _runtimeCallerSigner = runtimeCallerSigner ?? NullRuntimeCallerSigner.Instance;
         _orchestrationAppId = VNextAppIds.OrchestratorOrDefault(
             configuration[VNextAppIds.ConfigKeys.Orchestrator],
             configuration[VNextAppIds.ConfigKeys.AppDomain]);
@@ -86,21 +92,17 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         CancellationToken cancellationToken)
     {
         var startTimestamp = Stopwatch.GetTimestamp();
-        var prepareActivity = InvokerActivityHelper.StartPrepareActivity(TaskType, taskKey ?? string.Empty);
 
         try
         {
-            var appId = binding.DaprAppId ?? _orchestrationAppId;
-            var request = CreateDaprRequest(binding, appId);
+            var request = PrepareDaprRequest(taskKey, binding);
 
-            prepareActivity?.Dispose();
             using var response = await _daprInvocation.SendAsync(request, cancellationToken);
 
             return await ProcessResponseAsync(binding, response, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, cancellationToken);
         }
         catch (TaskCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            prepareActivity?.Dispose();
             _metrics.RecordTaskExecution(TaskType, "cancelled");
             _logger.LogWarning("SubProcess Dapr invocation was cancelled for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
@@ -113,8 +115,7 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         }
         catch (Exception ex)
         {
-            prepareActivity?.Dispose();
-            _metrics.RecordTaskExecution(TaskType, "failure");
+            _metrics.RecordTaskExecution(TaskType, FailureOutcome);
             _logger.LogError(ex, "SubProcess Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
@@ -132,21 +133,17 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         CancellationToken cancellationToken)
     {
         var startTimestamp = Stopwatch.GetTimestamp();
-        var prepareActivity = InvokerActivityHelper.StartPrepareActivity(TaskType, taskKey ?? string.Empty);
 
         try
         {
-            var httpClient = CreateHttpClient(binding, taskKey);
-            var request = CreateHttpRequest(binding);
+            var (httpClient, request) = PrepareHttpRequest(taskKey, binding);
 
-            prepareActivity?.Dispose();
             using var response = await httpClient.SendAsync(request, cancellationToken);
 
             return await ProcessResponseAsync(binding, response, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, cancellationToken);
         }
         catch (TaskCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            prepareActivity?.Dispose();
             _metrics.RecordTaskExecution(TaskType, "cancelled");
             _logger.LogWarning("SubProcess HTTP invocation was cancelled for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
@@ -159,8 +156,7 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         }
         catch (HttpRequestException ex)
         {
-            prepareActivity?.Dispose();
-            _metrics.RecordTaskExecution(TaskType, "failure");
+            _metrics.RecordTaskExecution(TaskType, FailureOutcome);
             _logger.LogError(ex, "SubProcess HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
@@ -172,8 +168,7 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         }
         catch (Exception ex)
         {
-            prepareActivity?.Dispose();
-            _metrics.RecordTaskExecution(TaskType, "failure");
+            _metrics.RecordTaskExecution(TaskType, FailureOutcome);
             _logger.LogError(ex, "SubProcess HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
@@ -203,7 +198,7 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         if (isSuccess && TryReadFlowVersion(content) is { } flowVersion)
             metadata[SubProcessMetadataKeys.ResolvedFlowVersion] = flowVersion;
 
-        _metrics.RecordTaskExecution(TaskType, isSuccess ? "success" : "failure");
+        _metrics.RecordTaskExecution(TaskType, isSuccess ? "success" : FailureOutcome);
 
         return isSuccess
             ? TaskInvocationResult.Success(
@@ -279,6 +274,25 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         };
     }
 
+    private HttpRequestMessage PrepareDaprRequest(string? taskKey, SubProcessBinding binding)
+    {
+        using (InvokerActivityHelper.StartPrepareActivity(TaskType, taskKey ?? string.Empty))
+        {
+            var appId = binding.DaprAppId ?? _orchestrationAppId;
+            return CreateDaprRequest(binding, appId);
+        }
+    }
+
+    private (HttpClient Client, HttpRequestMessage Request) PrepareHttpRequest(string? taskKey, SubProcessBinding binding)
+    {
+        using (InvokerActivityHelper.StartPrepareActivity(TaskType, taskKey ?? string.Empty))
+        {
+            var httpClient = CreateHttpClient(binding, taskKey);
+            var request = CreateHttpRequest(binding);
+            return (httpClient, request);
+        }
+    }
+
     private HttpRequestMessage CreateDaprRequest(SubProcessBinding binding, string appId)
     {
         var path = BuildPath(binding);
@@ -296,6 +310,11 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
 
         AddHeaders(request, binding.Headers);
         InvokerHelpers.ApplyRequestId(request);
+        // Blank credential markers are removed before the request leaves. See HttpTaskInvocation.ResolveInstanceCallCredential.
+        InvokerHelpers.DropBlankCredentialHeaders(request);
+        // Last, so a mapping header cannot replace the runtime-caller token (vnext#1265).
+        _runtimeCallerSigner.Stamp(request, RuntimeCallTarget.SubStart(binding.Domain, binding.Workflow),
+            RuntimeCallerClasses.SubProcess);
         return request;
     }
 
@@ -320,6 +339,11 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
 
         AddHeaders(request, binding.Headers);
         InvokerHelpers.ApplyRequestId(request);
+        // Blank credential markers are removed before the request leaves. See HttpTaskInvocation.ResolveInstanceCallCredential.
+        InvokerHelpers.DropBlankCredentialHeaders(request);
+        // Last, so a mapping header cannot replace the runtime-caller token (vnext#1265).
+        _runtimeCallerSigner.Stamp(request, RuntimeCallTarget.SubStart(binding.Domain, binding.Workflow),
+            RuntimeCallerClasses.SubProcess);
         return request;
     }
 

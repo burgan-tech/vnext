@@ -1,8 +1,10 @@
 using System.ComponentModel.DataAnnotations;
+using System.Diagnostics;
 using System.Text.Json;
 using BBT.Aether;
 using BBT.Aether.AspNetCore.Controllers;
 using BBT.Aether.AspNetCore.Results;
+using BBT.Aether.Results;
 using BBT.Aether.Users;
 using BBT.Workflow.BackgroundJobs;
 using BBT.Workflow.BackgroundJobs.Payloads;
@@ -10,7 +12,9 @@ using BBT.Workflow.CurrentUser;
 using BBT.Workflow.Definitions.Events;
 using BBT.Workflow.Domain.Shared;
 using BBT.Workflow.Events;
+using BBT.Workflow.Execution.Cancellation;
 using BBT.Workflow.Execution.Events;
+using BBT.Workflow.Execution.RuntimeCaller;
 using BBT.Workflow.Gateway;
 using BBT.Workflow.HttpApi.Results;
 using BBT.Workflow.Instances;
@@ -21,8 +25,10 @@ using BBT.Workflow.Shared;
 using BBT.Workflow.SubFlow;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using BBT.Workflow.Authorization;
 using BBT.Workflow.Logging;
+using BBT.Workflow.Middlewares;
 using BBT.Workflow.Schedule;
 
 using BBT.Workflow.Instances.HumanTask;
@@ -52,8 +58,84 @@ public sealed class InstanceController(
     IRelatedInstanceQueryAppService relatedInstanceQueryAppService,
     BBT.Workflow.Instances.HumanTask.IHumanTaskLeafResolver humanTaskLeafResolver,
     BBT.Workflow.Instances.Correlation.IInstanceCorrelationResolver instanceCorrelationResolver,
-    ICallerRoleResolver callerRoleResolver) : AetherControllerBase
+    ICallerRoleResolver callerRoleResolver,
+    IRunCancellation runCancellation) : AetherControllerBase
 {
+    /// <summary>
+    /// Runs a start/transition entry on a run token instead of the request token (vnext#1258). A client
+    /// that disconnects (closed tab, client-side timeout) cancels the request token; once the run has
+    /// committed its Busy reservation that must not cancel the pipeline, the inline auto-chain or the
+    /// post-commit work, or the instance is stranded Busy. Only host shutdown or the
+    /// <c>WorkflowExecution:TransitionJobTimeoutSeconds</c> budget cancels the run token. Detaching
+    /// happens HERE, at the HTTP boundary, and nowhere deeper: in-process callers of the app services
+    /// (tasks, event delivery, a TransitionJob) keep their own token and budget.
+    /// </summary>
+    /// <param name="run">The entry to run; receives the run token.</param>
+    /// <param name="onClientAborted">
+    /// Writes the entry's WorkflowLogs record when the client disconnected; receives the result, or
+    /// <c>default</c> when the entry threw.
+    /// </param>
+    /// <param name="requestToken">The HTTP request token; only read to detect a disconnect.</param>
+    private async Task<TResult> RunDetachedFromClientAsync<TResult>(
+        Func<CancellationToken, Task<TResult>> run,
+        Action<TResult?> onClientAborted,
+        CancellationToken requestToken)
+    {
+        using var lease = runCancellation.Begin(requestToken);
+        TResult? result = default;
+        try
+        {
+            result = await run(lease.Token);
+            return result;
+        }
+        finally
+        {
+            if (lease.CallerAborted)
+            {
+                onClientAborted(result);
+                Activity.Current?.SetTag(TelemetryConstants.TagNames.ClientAborted, true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="RunDetachedFromClientAsync{TResult}"/> for an entry with no result (the SubFlow relay
+    /// callbacks), logged with the generic <c>RunContinuedAfterClientDisconnect</c> entry.
+    /// </summary>
+    private Task RunDetachedFromClientAsync(
+        Func<CancellationToken, Task> run,
+        string action,
+        string flow,
+        string? instance,
+        CancellationToken requestToken)
+        => RunDetachedFromClientAsync<bool>(
+            async ct =>
+            {
+                await run(ct);
+                return true;
+            },
+            _ => Logger.RunContinuedAfterClientDisconnect(action, flow, instance),
+            requestToken);
+
+    /// <summary>
+    /// The id of the started instance for the disconnect log, or <see cref="Guid.Empty"/> when the start
+    /// failed or threw.
+    /// </summary>
+    private static Guid StartedInstanceId(Result<StartInstanceOutput>? result)
+        => result is { IsSuccess: true, Value: { } output } ? output.Id : Guid.Empty;
+
+    /// <summary>
+    /// The id of the transitioned instance for the disconnect log: the result's id, else the route value
+    /// when it is an id (it may be a key), else <see cref="Guid.Empty"/>.
+    /// </summary>
+    private static Guid TransitionedInstanceId(Result<TransitionOutput>? result, string instance)
+    {
+        if (result is { IsSuccess: true, Value: { } output })
+            return output.Id;
+
+        return Guid.TryParse(instance, out var parsed) ? parsed : Guid.Empty;
+    }
+
     /// <summary>
     /// Starts a new workflow instance.
     /// </summary>
@@ -108,7 +190,10 @@ public sealed class InstanceController(
             input.RouteValues = httpContext.Request.RouteValues.ToDictionary(s => s.Key, s => s.Value?.ToString());
         }
 
-        var result = await commandAppService.StartAsync(input, cancellationToken);
+        var result = await RunDetachedFromClientAsync(
+            ct => commandAppService.StartAsync(input, ct),
+            r => Logger.InstanceStartContinuedAfterClientDisconnect(workflow, StartedInstanceId(r)),
+            cancellationToken);
         // Shape 200 vs 202 by the EFFECTIVE mode (#1003): a flow/transition executionType definition may
         // have overridden the caller's sync query parameter. When the execution path did not determine it
         // (null — e.g. an idempotent early return that ran no pipeline) or on failure, fall back to the query param.
@@ -118,6 +203,7 @@ public sealed class InstanceController(
 
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/sub/instances/start")]
+    [SubEndpointGate(RuntimeCallOperations.SubStart)]
     public async Task<IActionResult> StartSubAsync(
         [FromRoute] string domain,
         [FromRoute] string workflow,
@@ -164,12 +250,17 @@ public sealed class InstanceController(
             input.RouteValues = httpContext.Request.RouteValues.ToDictionary(s => s.Key, s => s.Value?.ToString());
         }
 
-        var result = await commandAppService.StartAsync(input, cancellationToken);
+        var result = await RunDetachedFromClientAsync(
+            ct => commandAppService.StartAsync(input, ct),
+            r => Logger.InstanceStartContinuedAfterClientDisconnect(
+                workflow, r is { IsSuccess: true, Value: { } o } ? o.Id : request.Id ?? Guid.Empty),
+            cancellationToken);
         return WorkflowResultActionResultMapper.ToActionResult(result, HttpContext);
     }
 
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/instances/{instance}/complete")]
+    [SubEndpointGate(RuntimeCallOperations.Complete)]
     public async Task<IActionResult> CompleteSubAsync(
         [FromRoute] string domain,
         [FromRoute] string workflow,
@@ -190,7 +281,11 @@ public sealed class InstanceController(
                 request.EpisodeTransitionKey,
                 request.EpisodeTraceRoot));
 
-        await subflowCompletionService.CompletionAsync(request, cancellationToken);
+        // Runs the parent's resume pipeline and inline chain: detach it from the caller (vnext#1258).
+        await RunDetachedFromClientAsync(
+            ct => subflowCompletionService.CompletionAsync(request, ct),
+            "SubFlow completion", workflow, instance,
+            cancellationToken);
         return Ok();
     }
 
@@ -221,7 +316,10 @@ public sealed class InstanceController(
                 request.EpisodeStartedAt, request.EpisodeTrigger, request.EpisodeTransitionKey,
                 request.EpisodeTraceRoot));
 
-        await subflowStateService.UpdateParentStateAsync(request, cancellationToken);
+        await RunDetachedFromClientAsync(
+            ct => subflowStateService.UpdateParentStateAsync(request, ct),
+            "SubFlow state change", workflow, instance,
+            cancellationToken);
         return Ok();
     }
 
@@ -248,7 +346,10 @@ public sealed class InstanceController(
                 request.EpisodeStartedAt, request.EpisodeTrigger, request.EpisodeTransitionKey,
                 request.EpisodeTraceRoot));
 
-        await subflowFaultService.FaultAsync(request, cancellationToken);
+        await RunDetachedFromClientAsync(
+            ct => subflowFaultService.FaultAsync(request, ct),
+            "SubFlow fault", workflow, instance,
+            cancellationToken);
         return Ok();
     }
 
@@ -276,7 +377,10 @@ public sealed class InstanceController(
                 request.EpisodeStartedAt, request.EpisodeTrigger, request.EpisodeTransitionKey,
                 request.EpisodeTraceRoot));
 
-        await subflowCancellationService.CancellationAsync(request, cancellationToken);
+        await RunDetachedFromClientAsync(
+            ct => subflowCancellationService.CancellationAsync(request, ct),
+            "SubFlow cancel", workflow, instance,
+            cancellationToken);
         return Ok();
     }
 
@@ -378,10 +482,9 @@ public sealed class InstanceController(
                 input.EpisodeStartedAt, input.EpisodeTrigger, input.EpisodeTransitionKey,
                 input.EpisodeTraceRoot));
 
-        var result = await commandAppService.TransitionAsync(
-            instance.ToString(),
-            transitionKey,
-            transitionInput,
+        var result = await RunDetachedFromClientAsync(
+            ct => commandAppService.TransitionAsync(instance.ToString(), transitionKey, transitionInput, ct),
+            _ => Logger.TransitionContinuedAfterClientDisconnect(instance, transitionKey),
             cancellationToken);
 
         return InstanceResponseActionResultMapper.ToActionResult(result, HttpContext, async: !input.Sync);
@@ -425,6 +528,8 @@ public sealed class InstanceController(
     /// <summary>
     /// Cancels scheduled jobs when an instance is canceled/completed/faulted.
     /// Internal endpoint the Inbox forwards canceled/completed-cleanup/faulted-cleanup events to.
+    /// A faulted-cleanup carries the fault's <c>faultedAt</c> and cleans up only while the instance still rests
+    /// in that fault (vnext#1252); a body without it (the other two events, an older Inbox) cleans up as before.
     /// </summary>
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/instances/{instance}/cancel-cleanup")]
@@ -432,9 +537,12 @@ public sealed class InstanceController(
         [FromRoute] string domain,
         [FromRoute] string workflow,
         [FromRoute] Guid instance,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] InstanceCleanupInput? input = null,
         CancellationToken cancellationToken = default)
     {
-        var result = await cancellationService.ProcessCancellationAsync(instance, cancellationToken);
+        var result = input?.FaultedAt is { } faultedAt
+            ? await cancellationService.ProcessFaultCleanupAsync(instance, faultedAt, cancellationToken)
+            : await cancellationService.ProcessCancellationAsync(instance, cancellationToken);
         return FromResult(result);
     }
 
@@ -451,8 +559,12 @@ public sealed class InstanceController(
         [FromBody] ChildSubflowCancelInput request,
         CancellationToken cancellationToken = default)
     {
-        var result = await childSubflowCancellationService.CancelChildSubflowAsync(
-            instance, domain, workflow, request.Version, request.Termination, cancellationToken);
+        // Runs the child's cancel transition: detach it from the caller (vnext#1258).
+        var result = await RunDetachedFromClientAsync(
+            ct => childSubflowCancellationService.CancelChildSubflowAsync(
+                instance, domain, workflow, request.Version, request.Termination, ct),
+            _ => Logger.RunContinuedAfterClientDisconnect("Child cancel", workflow, instance.ToString()),
+            cancellationToken);
         return FromResult(result);
     }
 
@@ -753,10 +865,9 @@ public sealed class InstanceController(
             input.RouteValues = httpContext.Request.RouteValues.ToDictionary(s => s.Key, s => s.Value?.ToString());
         }
 
-        var result = await commandAppService.TransitionAsync(
-            instance,
-            transitionKey,
-            input,
+        var result = await RunDetachedFromClientAsync(
+            ct => commandAppService.TransitionAsync(instance, transitionKey, input, ct),
+            r => Logger.TransitionContinuedAfterClientDisconnect(TransitionedInstanceId(r, instance), transitionKey),
             cancellationToken);
 
         // Shape 200 vs 202 by the EFFECTIVE mode (#1003): a flow/transition executionType definition may
@@ -800,7 +911,11 @@ public sealed class InstanceController(
             Headers = headers
         };
 
-        var result = await commandAppService.AcknowledgeLongPollAsync(input, cancellationToken);
+        // Resumes the paused pipeline (clears Busy, runs the epilogue): detach it from the caller (vnext#1258).
+        var result = await RunDetachedFromClientAsync(
+            ct => commandAppService.AcknowledgeLongPollAsync(input, ct),
+            _ => Logger.RunContinuedAfterClientDisconnect("Long-poll acknowledge", workflow, instance),
+            cancellationToken);
         return FromResult(result);
     }
 
@@ -847,7 +962,11 @@ public sealed class InstanceController(
             RouteValues = routeValues
         };
 
-        var result = await retryAppService.RetryAsync(input, cancellationToken);
+        // Re-executes the incomplete transition: detach it from the caller (vnext#1258).
+        var result = await RunDetachedFromClientAsync(
+            ct => retryAppService.RetryAsync(input, ct),
+            _ => Logger.RunContinuedAfterClientDisconnect("Retry", workflow, instance),
+            cancellationToken);
         return WorkflowResultActionResultMapper.ToActionResult(result, HttpContext);
     }
 
@@ -882,6 +1001,7 @@ public sealed class InstanceController(
     /// <response code="500">Transient failure — the broker should redeliver.</response>
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/instances/events")]
+    [DaprLocalDeliveryOnly]
     [ProducesResponseType(typeof(EventDeliveryResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
     public async Task<IActionResult> HandleEventAsync(
@@ -896,8 +1016,9 @@ public sealed class InstanceController(
         // is a permanent defect: retrying it can never succeed, so drop instead of wedging the topic.
         if (!Enum.TryParse<EventAction>(action, ignoreCase: true, out var eventAction))
             return EventDeliveryResultMapper.Drop(
+                "InvalidEventAction",
                 $"InvalidEventAction: action must be 'start' or 'transition'. Received: '{action}'.",
-                domain, workflow, transitionKey, "InvalidEventAction", Logger);
+                domain, workflow, transitionKey, Logger);
 
         JsonElement payload;
         try
@@ -907,8 +1028,9 @@ public sealed class InstanceController(
         catch (JsonException exception)
         {
             return EventDeliveryResultMapper.Drop(
+                "InvalidEventPayload",
                 $"InvalidEventPayload: the request body could not be parsed as JSON: {exception.Message}",
-                domain, workflow, transitionKey, "InvalidEventPayload", Logger);
+                domain, workflow, transitionKey, Logger);
         }
 
         var input = new EventInput
@@ -923,7 +1045,14 @@ public sealed class InstanceController(
                 .ToDictionary(h => h.Key.ToLower(), h => h.Value.FirstOrDefault())
         };
 
-        var result = await eventAppService.HandleAsync(input, cancellationToken);
+        // Starts or transitions an instance: detach it from the caller (vnext#1258). A Dapr pub/sub
+        // redelivery after a caller timeout then meets the still-running run (409 Busy), not a stranded Busy.
+        var result = await RunDetachedFromClientAsync(
+            ct => eventAppService.HandleAsync(input, ct),
+            _ => Logger.RunContinuedAfterClientDisconnect(
+                eventAction == EventAction.Start ? "Event start" : $"Event transition {transitionKey}",
+                workflow, null),
+            cancellationToken);
         return EventDeliveryResultMapper.ToActionResult(result, input, HttpContext, Logger);
     }
 
@@ -975,6 +1104,7 @@ public sealed class InstanceController(
     /// <response code="500">Transient failure.</response>
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/instances/schedule")]
+    [DaprLocalDeliveryOnly]
     [ProducesResponseType(typeof(EventDeliveryResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
     public async Task<IActionResult> ScheduleStartAsync(
@@ -997,7 +1127,11 @@ public sealed class InstanceController(
                 .ToDictionary(h => h.Key.ToLower(), h => h.Value.FirstOrDefault())
         };
 
-        var result = await scheduleAppService.StartAsync(input, cancellationToken);
+        var result = await RunDetachedFromClientAsync(
+            ct => scheduleAppService.StartAsync(input, ct),
+            r => Logger.InstanceStartContinuedAfterClientDisconnect(
+                workflow, r is { IsSuccess: true, Value: StartInstanceOutput o } ? o.Id : Guid.Empty),
+            cancellationToken);
         return ScheduledStartResultMapper.ToActionResult(result, input, HttpContext, Logger);
     }
 

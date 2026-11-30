@@ -3,6 +3,7 @@ using BBT.Workflow.Controllers.Instances;
 using BBT.Workflow.Formatters;
 using BBT.Workflow.HostedServices;
 using BBT.Workflow.HttpApi.Shared.HealthChecks;
+using BBT.Workflow.Middlewares;
 using BBT.Workflow.Orchestration.Services;
 using HealthChecks.NpgSql;
 using Microsoft.AspNetCore.Mvc;
@@ -32,6 +33,9 @@ public static class OrchestrationApiServiceCollectionExtensions
             .AddApplicationModule()
             .AddInfrastructureModule(
                 configuration) // Infrastructure manages its own dependencies including URL templates
+            // AI agent runtime + MCP transport (issue #1105): orchestration only, so the Execution host
+            // never loads Microsoft.Agents.AI, OpenAI or the MCP SDK.
+            .AddAgentsModule()
             .AddAspNetCoreModules(configuration)
             .AddFormUrlEncodedJsonElementInput()
             .AddResultResilience(configuration)
@@ -51,7 +55,11 @@ public static class OrchestrationApiServiceCollectionExtensions
             .AddHeaderService()
             .AddHostedServices(configuration)
             .AddAppHealthChecks()
-            .AddOrchestrationDbHealthCheck(configuration);
+            .AddOrchestrationDbHealthCheck(configuration)
+            // vnext#1265: sign this runtime's calls to a peer's runtime-internal endpoints and gate our own.
+            .AddRuntimeCallerIdentity(configuration, runsFlowScripts: true)
+            .AddSubEndpointGate()
+            .AddDaprLocalDelivery(configuration);
         return services;
     }
 
@@ -63,6 +71,29 @@ public static class OrchestrationApiServiceCollectionExtensions
     {
         services.Configure<MvcOptions>(options =>
             options.InputFormatters.Insert(0, new FormUrlEncodedJsonElementInputFormatter()));
+        return services;
+    }
+
+    /// <summary>
+    /// Binds <see cref="DaprLocalDeliveryOptions"/> from <c>Dapr:LocalDelivery</c> and registers the
+    /// <see cref="DaprAppApiToken"/> singleton, which reads the token only from the mounted file named
+    /// by <c>Workflow:RuntimeCaller:AppApiTokenFile</c> (never configuration or the environment).
+    /// Relies on <c>AddRuntimeCallerIdentity</c> having been registered first: it binds that option,
+    /// validates the file and applies the script-sandbox rule. <c>Enforce</c> without that path fails startup
+    /// (<see cref="DaprLocalDeliveryOptionsValidator"/>); <c>LogOnly</c> without it is announced once by
+    /// <see cref="DaprLocalDeliveryStartupCheck"/>.
+    /// </summary>
+    internal static IServiceCollection AddDaprLocalDelivery(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        services.AddOptions<DaprLocalDeliveryOptions>()
+            .Bind(configuration.GetSection(DaprLocalDeliveryOptions.SectionPath))
+            .ValidateOnStart();
+        services.TryAddEnumerable(ServiceDescriptor
+            .Singleton<IValidateOptions<DaprLocalDeliveryOptions>, DaprLocalDeliveryOptionsValidator>());
+        services.TryAddSingleton<DaprAppApiToken>();
+        services.AddHostedService<DaprLocalDeliveryStartupCheck>();
         return services;
     }
 
@@ -79,6 +110,7 @@ public static class OrchestrationApiServiceCollectionExtensions
         services.AddScoped<IInstanceFunctionHandler, MasterFunctionHandler>();
         services.AddScoped<IInstanceFunctionHandler, CatalogFunctionHandler>();
         services.AddScoped<IInstanceFunctionHandler, TaskHistoryFunctionHandler>();
+        services.AddScoped<IInstanceFunctionHandler, AgentRunsFunctionHandler>();
         services.AddScoped<IInstanceFunctionHandler, ActionHistoryFunctionHandler>();
         services.AddScoped<IInstanceFunctionHandler, FileFunctionHandler>();
         services.AddScoped<IInstanceFunctionHandlerFactory, InstanceFunctionHandlerFactory>();
@@ -156,6 +188,9 @@ public static class OrchestrationApiServiceCollectionExtensions
         // (vnext-client-sdk-core#60). Unconditional and Orchestration-only — this is the host that
         // executes domain functions, so it is the only host that enqueues journal records.
         services.AddHostedService<BBT.Workflow.Functions.FunctionExecutionJournalWriter>();
+
+        // Deletes expired agent sessions (issue #1105); AiAgent:SessionSweepIntervalMinutes = 0 disables it.
+        services.AddHostedService<BBT.Workflow.Agents.AgentSessionSweeperHostedService>();
 
 #if DEBUG
         // Pays the Roslyn cold cost (assembly load + JIT + reference materialization, ~seconds) at

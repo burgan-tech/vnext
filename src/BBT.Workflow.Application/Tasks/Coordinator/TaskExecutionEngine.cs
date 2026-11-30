@@ -24,6 +24,9 @@ namespace BBT.Workflow.Tasks.Coordinator;
 /// </remarks>
 public sealed class TaskExecutionEngine : ITaskExecutionEngine
 {
+    // The task type an error is attributed to when the failure happened before, or outside, a typed run.
+    private const string UnknownTaskType = "Unknown";
+
     private readonly ITaskExecutorRegistry _executorRegistry;
     private readonly ITaskFactory _taskFactory;
     private readonly ITaskPersistenceStrategyFactory _persistenceStrategyFactory;
@@ -155,10 +158,14 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                     return result;
                 }
 
-                // No boundary + business failure (e.g. 404) - flow continues; do not resolve fallback
-                if (result is { IsSuccess: true, Value: var value } && value is { TaskError: null, HasFailedTasks: true })
+                // No boundary at any level + business failure: UNHANDLED (vnext#1257). Returned as-is —
+                // TaskError set, no BoundaryAction — so the task step records an incident and faults.
+                // Nothing to retry or resolve: the chain is empty.
+                if (!boundaryChain.HasAnyBoundary && result is { IsSuccess: true, Value: { IsBusinessFailure: true, TaskError: { } unhandledError } })
                 {
                     _logger.TaskBusinessFailureWithoutBoundary(taskKey);
+                    TaskExecutionActivityHelper.SetError(
+                        Activity.Current, unhandledError.ErrorMessage, unhandledError.TaskType, unhandledError.StatusCode);
                     return result;
                 }
 
@@ -167,7 +174,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                 if (executionError == null)
                 {
                     executionError = _errorFactory.CreateFromError(
-                        result.Error, taskKey, "Unknown", (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds);
+                        result.Error, taskKey, UnknownTaskType, (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds);
                 }
 
                 var retryPolicy = GetRetryPolicyForError(boundaryChain, executionError.NormalizedError);
@@ -199,6 +206,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                 boundaryChain,
                 (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds,
                 attempt,
+                options,
                 cancellationToken);
         }
         catch (Exception ex)
@@ -207,9 +215,29 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
             Activity.Current?.RecordExceptionWithStatus(ex, $"Task {taskKey} threw unhandled exception");
 
-            var taskError = _errorFactory.CreateFromException(ex, taskKey, "Unknown", (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds);
-            return Result<TasksExecutionResult>.Fail(taskError.ToError());
+            var durationMs = (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds;
+            var taskError = _errorFactory.CreateFromException(ex, taskKey, UnknownTaskType, durationMs);
+            return UnhandledFailure(onExecuteTask, taskError, durationMs, options);
         }
+    }
+
+    /// <summary>
+    /// Reports a failure no boundary handles. By default a failed <see cref="Result{T}"/>. A caller
+    /// that asked for an outcome (<see cref="TaskEngineExecutionOptions.ReportUnhandledFailureAsOutcome"/>)
+    /// gets the error re-derived from <see cref="ExecutionError.ToError"/> exactly as the coordinator
+    /// re-derives a failed <see cref="Result{T}"/>, so the incident's code and message stay what they
+    /// were, and the stack trace — which an <see cref="Error"/> cannot carry — is kept (vnext#1268).
+    /// </summary>
+    private Result<TasksExecutionResult> UnhandledFailure(
+        OnExecuteTask onExecuteTask, ExecutionError error, long durationMs, TaskEngineExecutionOptions options)
+    {
+        if (!options.ReportUnhandledFailureAsOutcome)
+            return Result<TasksExecutionResult>.Fail(error.ToError());
+
+        var rederived = _errorFactory.CreateFromError(error.ToError(), onExecuteTask.Task.Key, UnknownTaskType, durationMs)
+            with { StackTrace = error.StackTrace };
+        return Result<TasksExecutionResult>.Ok(
+            TasksExecutionResult.Failure(onExecuteTask, rederived, totalDurationMs: durationMs));
     }
 
     /// <summary>
@@ -222,6 +250,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     /// <param name="boundaryChain">The compiled boundary chain for resolution.</param>
     /// <param name="totalDurationMs">Total execution duration including retries.</param>
     /// <param name="attemptsMade">Number of retry attempts actually performed (0 when no Retry rule matched).</param>
+    /// <param name="options">Per-call execution options; decide how an unhandled failure is reported.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The execution result with appropriate boundary action.</returns>
     private async Task<Result<TasksExecutionResult>> HandlePostRetryFailureAsync(
@@ -230,6 +259,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         CompiledBoundaryChain boundaryChain,
         long totalDurationMs,
         int attemptsMade,
+        TaskEngineExecutionOptions options,
         CancellationToken cancellationToken)
     {
         var taskKey = onExecuteTask.Task.Key;
@@ -238,19 +268,9 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         var executionError = failedResult.Value?.TaskError;
         if (executionError == null)
         {
-            // No TaskError with successful Result = no boundary + business failure; should not reach here
-            // (ExecuteWithPollyAsync returns early). Return result so pipeline continues.
-            if (failedResult is { IsSuccess: true, Value: not null })
-            {
-                _logger.LogDebug(
-                    "Task {TaskKey}: no TaskError with successful Result (no-boundary business failure). Returning result for pipeline continuation.",
-                    taskKey);
-                return failedResult;
-            }
-
             // Infrastructure error - create from Result.Error
             executionError = _errorFactory.CreateFromError(
-                failedResult.Error, taskKey, "Unknown", totalDurationMs);
+                failedResult.Error, taskKey, UnknownTaskType, totalDurationMs);
         }
 
         if (attemptsMade > 0)
@@ -283,7 +303,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, executionError?.ErrorMessage, executionError?.TaskType, executionError?.StatusCode);
 
             // Return failure without boundary action - pipeline will fault
-            return Result<TasksExecutionResult>.Fail(executionError!.ToError());
+            return UnhandledFailure(onExecuteTask, executionError!, totalDurationMs, options);
         }
 
         // Execute matched action (Abort, Notify, Rollback, Log, Ignore)
@@ -322,11 +342,11 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             // pipeline faults on. The error travels in HandledError instead, and the captured
             // response (non-null only under CaptureResponse, i.e. FanOut items) is kept so a
             // handled business failure still hands its payload to the caller.
-            return Result<TasksExecutionResult>.Ok(TasksExecutionResult.SuccessWithFailedTasks(
-                [summary],
+            return Result<TasksExecutionResult>.Ok(TasksExecutionResult.HandledFailure(
+                summary,
+                executionError,
                 executionDurationMs) with
             {
-                HandledError = executionError,
                 Response = capturedResponse
             });
         }
@@ -491,13 +511,12 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     /// merged content. Extension/Function paths never persist instance data (unchanged
     /// behavior); a dedup no-op (identical merged content) leaves the snapshot as-is.
     /// </summary>
-    /// <returns>The materialized Data delta that was appended, or null when nothing was applied.</returns>
-    private async Task<JsonData?> ApplyOutputToContextAsync(
+    /// <returns>The materialized Data delta to append, or null when the task's output is not persisted.</returns>
+    private static JsonData? MaterializeOutputDelta(
         StandardTaskResponse response,
         TaskTrigger taskTrigger,
         TaskExecutionOrigin origin,
-        ScriptContext context,
-        CancellationToken cancellationToken)
+        ScriptContext context)
     {
         if (taskTrigger == TaskTrigger.Extension
             || origin != TaskExecutionOrigin.Flow
@@ -510,23 +529,41 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // Materialize the persisted text and the parsed element together. The append pipeline reads
         // delta.JsonElement immediately, so constructing JsonData from a string would force a parse
         // of the payload we just serialized.
-        var delta = JsonData.FromMaterializedObject(response.Data, JsonSerializerConstants.JsonOptions);
+        return JsonData.FromMaterializedObject(response.Data, JsonSerializerConstants.JsonOptions);
+    }
 
+    /// <summary>
+    /// Appends the materialized output delta to the instance's data line. With
+    /// <paramref name="inSameTransaction"/> the caller's write (the task journal row) runs inside the
+    /// append's row-lock transaction and commits with it.
+    /// </summary>
+    private async Task AppendOutputAsync(
+        JsonData delta,
+        ScriptContext context,
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? inSameTransaction = null)
+    {
         // A task of an updateData transition writes data that IS the instance's modification —
         // updateData has no outcome write of its own — so its row stamps Instances.ModifiedAt, like
         // updateData's request body does. Any other transition's task output rides on that
         // transition's own outcome stamp.
         var touchInstance = context.Workflow?.IsUpdateDataKey(context.Transition?.Key) == true;
-        var persisted = await _instanceDataWriteService.AppendAsync(
-            context.Instance, delta, VersionStrategy.IncreasePatch, cancellationToken, context.Workflow, touchInstance);
 
-        // The service refreshed the aggregate it was given (the snapshot). Nothing else to do:
+        // The service refreshes the aggregate it is given (the snapshot). Nothing else to do:
         // the live aggregate in the pipeline scope is fixed up by EF when it shares the
         // DbContext, and synced from the snapshot at the step boundary otherwise — its data, not its
         // ModifiedAt. That is deliberate: the stamp is already in the database, and copying it onto the
         // tracked live aggregate would mark the column dirty and send a second UPDATE for it.
-        _ = persisted;
-        return delta;
+        if (inSameTransaction is null)
+        {
+            await _instanceDataWriteService.AppendAsync(
+                context.Instance!, delta, VersionStrategy.IncreasePatch, cancellationToken, context.Workflow, touchInstance);
+            return;
+        }
+
+        await _instanceDataWriteService.AppendWithAsync(
+            context.Instance!, delta, VersionStrategy.IncreasePatch, inSameTransaction, cancellationToken,
+            context.Workflow, touchInstance);
     }
 
     /// <summary>
@@ -585,7 +622,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                 var error = _errorFactory.CreateFromException(
                     new InvalidOperationException(taskResult.Error.Message ?? "Failed to create task"),
                     onExecuteTask.Task.Key,
-                    "Unknown",
+                    UnknownTaskType,
                     (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
 
                 TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, error.ErrorMessage, "TaskFactoryError");
@@ -661,34 +698,18 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             task, onExecuteTask, context, instanceTransitionId, taskTrigger, origin)
         {
             ResponseVariableKey = options.ResponseVariableKey,
-            CapturesJournalPayloads = capturesJournal
+            CapturesJournalPayloads = capturesJournal,
+            Caller = options.Caller ?? BBT.Workflow.Scripting.Caller.NullCallerAccessor.Instance
         };
 
         // 8. Execute task
-        var executeResult = await executorResult.Value!.ExecuteAsync(executorContext, cancellationToken);
+        var (executeResult, failureTrace) = await ExecuteTakingFailureCauseAsync(
+            executorResult.Value!, executorContext, task.Key, taskTypeStr, cancellationToken);
 
-        // B8: task TANIMI (mapping ScriptCode dahil) transition record'a kopyalanmaz — tanım zaten
-        // component store'dadır; referans yeterli. Monitor tarafı Request'i JsonElement passthrough
-        // gösterir (alan-parse etmez — keşifle doğrulandı), "Task" anahtarı korunur.
         // Journal payloads are built only when a journal row is persisted: without a persistence
         // strategy (history: none, or an origin with no journal) instanceTask never leaves this method.
         if (capturesJournal)
-        {
-            var requestPayload = new
-            {
-                Task = new { task.Key, task.Version, task.Domain, task.Flow, Type = task.GetTaskType().ToString() },
-                executorContext.InputResponse
-            };
-            var requestJson = new JsonData(JsonSerializer.Serialize(
-                requestPayload,
-                JsonSerializerConstants.JsonOptions));
-            instanceTask.SetRequest(requestJson);
-
-            if (executorContext.RawInvocationResult is { } rawInvocationResult)
-            {
-                instanceTask.SetInvocationResult(rawInvocationResult);
-            }
-        }
+            CaptureJournalRequest(instanceTask, task, executorContext);
 
 
         // 9. Handle infrastructure error - return without boundary resolution (not retriable)
@@ -698,7 +719,8 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                 executeResult.Error.Message ?? "Unknown infrastructure error", cancellationToken);
 
             var infraError = _errorFactory.CreateFromError(
-                executeResult.Error, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                executeResult.Error, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds)
+                with { StackTrace = failureTrace };
 
             TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, infraError.ErrorMessage, taskTypeStr);
 
@@ -711,34 +733,44 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
         // Apply output to context (Flow origin: persisted immediately under the row lock).
         // Collect-only callers (FanOut items) suppress this: the batch has a single write point.
-        JsonData? appliedDelta = null;
-        if (!options.SuppressDataApply)
-        {
-            appliedDelta = await ApplyOutputToContextAsync(response, taskTrigger, origin, context, cancellationToken);
-        }
+        // The task has already returned: the row-lock transaction opens only now, so the task's
+        // own duration never holds a connection, a transaction or the instance row lock.
+        var delta = options.SuppressDataApply ? null : MaterializeOutputDelta(response, taskTrigger, origin, context);
 
         // Journal response: built only when it is persisted, and reusing the already-materialized
         // Data delta instead of serializing response.Data a second time.
         var responseJson = capturesJournal
-            ? SerializeJournalResponse(response, appliedDelta)
+            ? SerializeJournalResponse(response, delta)
             : JsonData.Empty;
 
-        // Mark task completed with business status
-        instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
-
-        // Persist completion
-        using (TaskExecutionActivityHelper.StartActivity(
-                   TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
+        if (delta is not null && persistenceStrategy is { CompletesInCallerTransaction: true })
         {
-            await PersistCompletionAsync(persistenceStrategy, instanceTask, cancellationToken);
-        }
-
-        // Record metrics
-        if (response.IsSuccess)
-        {
+            // One commit for the data row and the journal row: the journal is written inside the
+            // append's row-lock transaction, right after the data row.
+            await AppendOutputAsync(delta, context, cancellationToken, async ct =>
+            {
+                instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
+                using (TaskExecutionActivityHelper.StartActivity(
+                           TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
+                {
+                    await persistenceStrategy.HandleCompletionInCallerTransactionAsync(instanceTask, ct);
+                }
+            });
         }
         else
         {
+            if (delta is not null)
+                await AppendOutputAsync(delta, context, cancellationToken);
+
+            // Mark task completed with business status
+            instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
+
+            // Persist completion
+            using (TaskExecutionActivityHelper.StartActivity(
+                       TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
+            {
+                await PersistCompletionAsync(persistenceStrategy, instanceTask, cancellationToken);
+            }
         }
 
         // 11. Handle business failure
@@ -747,39 +779,14 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         if (!response.IsSuccess)
         {
             var executionError = _errorFactory.CreateFromResponse(
-                response, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                response, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds)
+                with { StackTrace = failureTrace };
 
-            // Critical Decision: Check if ErrorBoundary is configured
-            // - No boundary: Developer manages via auto-transitions (e.g., 404 → NotFound state)
-            // - Has boundary: Apply retry/fallback policies
-            if (!boundaryChain.HasAnyBoundary)
-            {
-                // No ErrorBoundary - let flow continue with auto-transitions
-                _logger.LogError(
-                    "Task {TaskKey} failed with business error (StatusCode: {StatusCode}) and no ErrorBoundary is defined. Flow will continue with auto-transitions. Error: {Error}",
-                    task.Key, response.StatusCode, executionError.ErrorMessage);
-
-                // Add event only — span Status stays OK since the flow continues normally via auto-transitions
-                TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, executionError.ErrorMessage, taskTypeStr, response.StatusCode);
-
-                var failureSummary = TaskExecutionSummary.Failure(
-                    task.Key, taskTypeStr, executionError.ErrorMessage,
-                    response.StatusCode, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
-
-                // Return success to let pipeline continue (auto-transitions will handle routing)
-                var noBoundaryResult = TasksExecutionResult.SuccessWithFailedTasks(
-                    [failureSummary], (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
-                if (options.CaptureResponse)
-                {
-                    noBoundaryResult = noBoundaryResult with { Response = response };
-                }
-
-                return Result<TasksExecutionResult>.Ok(noBoundaryResult);
-            }
-
-            // ErrorBoundary exists - return failure for retry evaluation
+            // One shape with or without a boundary: TaskError set, no BoundaryAction yet. With a
+            // boundary the engine's retry loop resolves it; without one the loop returns it as an
+            // unhandled failure and the task step faults the instance (vnext#1257).
             _logger.LogError(
-                "Task {TaskKey} failed with business error (StatusCode: {StatusCode}). ErrorBoundary is configured - retry policy will be evaluated. Error: {Error}",
+                "Task {TaskKey} failed with business error (StatusCode: {StatusCode}). Error: {Error}",
                 task.Key, response.StatusCode, executionError.ErrorMessage);
 
             // Add event per attempt so each failure is visible in the trace timeline
@@ -793,6 +800,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                 FailedTask = onExecuteTask,
                 TaskError = executionError,
                 BoundaryAction = null, // No boundary action yet - raw result for retry
+                IsBusinessFailure = true,
                 ExecutedTasks = [],
                 TotalExecutionDurationMs = (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 Response = options.CaptureResponse ? response : null
@@ -810,5 +818,60 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         }
 
         return Result<TasksExecutionResult>.Ok(executionResult);
+    }
+
+    /// <summary>
+    /// Fills the journal row's request — the task reference and the input handler's response — and
+    /// the raw invocation result, when the executor captured one.
+    /// </summary>
+    private static void CaptureJournalRequest(InstanceTask instanceTask, WorkflowTask task, TaskExecutorContext executorContext)
+    {
+        // B8: task TANIMI (mapping ScriptCode dahil) transition record'a kopyalanmaz — tanım zaten
+        // component store'dadır; referans yeterli. Monitor tarafı Request'i JsonElement passthrough
+        // gösterir (alan-parse etmez — keşifle doğrulandı), "Task" anahtarı korunur.
+        var requestPayload = new
+        {
+            Task = new { task.Key, task.Version, task.Domain, task.Flow, Type = task.GetTaskType().ToString() },
+            executorContext.InputResponse
+        };
+        var requestJson = new JsonData(JsonSerializer.Serialize(
+            requestPayload,
+            JsonSerializerConstants.JsonOptions));
+        instanceTask.SetRequest(requestJson);
+
+        if (executorContext.RawInvocationResult is { } rawInvocationResult)
+        {
+            instanceTask.SetInvocationResult(rawInvocationResult);
+        }
+    }
+
+    /// <summary>
+    /// Runs the executor and takes the exception a failing script left on the script context
+    /// (vnext#1268): it is logged here and returned rendered, for the task error's stack trace.
+    /// </summary>
+    private async Task<(Result<StandardTaskResponse> Result, string? FailureTrace)> ExecuteTakingFailureCauseAsync(
+        ITaskExecutor executor,
+        TaskExecutorContext executorContext,
+        string taskKey,
+        string taskType,
+        CancellationToken cancellationToken)
+    {
+        var scriptContext = executorContext.ScriptContext;
+        try
+        {
+            var result = await executor.ExecuteAsync(executorContext, cancellationToken);
+            var cause = scriptContext.TakeFailureCause();
+            if (cause is null)
+                return (result, null);
+
+            _logger.TaskScriptFailed(taskKey, taskType, scriptContext.Instance?.Id ?? Guid.Empty, cause);
+            return (result, cause.ToString());
+        }
+        finally
+        {
+            // Also when the executor threw (the catch-all records that exception): a cause belongs to
+            // this run alone and must never reach the next task on a shared context.
+            scriptContext.FailureCause = null;
+        }
     }
 }

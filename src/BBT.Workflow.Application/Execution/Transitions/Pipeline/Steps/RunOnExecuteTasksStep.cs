@@ -4,7 +4,9 @@ using BBT.Workflow.Scripting;
 using BBT.Workflow.Logging;
 using BBT.Aether.Results;
 using BBT.Workflow.Runtime;
+using BBT.Workflow.Authorization;
 using BBT.Workflow.Tasks.Coordinator;
+using BBT.Workflow.Tasks.Mapping;
 using Microsoft.Extensions.Logging;
 
 namespace BBT.Workflow.Execution.Pipeline.Steps;
@@ -22,7 +24,8 @@ public sealed class RunOnExecuteTasksStep(
     IInstanceRepository instanceRepository,
     IInstanceTaskRepository instanceTaskRepository,
     IRuntimeInfoProvider runtimeInfoProvider,
-    ILogger<RunOnExecuteTasksStep> logger) : ITransitionStep
+    ILogger<RunOnExecuteTasksStep> logger,
+    ICallerAccessorFactory? callerAccessorFactory = null) : ITransitionStep
 {
     /// <summary>
     /// Context key for storing failed OnExecuteTask for Error Boundary.
@@ -114,33 +117,6 @@ public sealed class RunOnExecuteTasksStep(
             return Result<StepOutcome>.Fail(tasksResult.TaskError.ToError());
         }
 
-        // Non-blocking business failures (no ErrorBoundary) are expected to be routed by AutoTransitions.
-        // If epilogue is skipped, they become unhandled and must fault the transition.
-        if (tasksResult is { IsSuccess: true, HasFailedTasks: true })
-        {
-            NonBlockingTaskFailures.Add(context, trigger: "OnExecute", tasksResult);
-
-            if (context.Target?.AutoTransitions == null || !context.Target.AutoTransitions.Any())
-            {
-                return Result<StepOutcome>.Fail(
-                    ExecutionErrors.UnhandledNonBlockingTaskFailures(
-                        context.TransitionKey,
-                        context.Target?.Key ?? context.Current.Key,
-                        NonBlockingTaskFailures.Get(context),
-                        reason: "NoAutoTransitions"));
-            }
-
-            if (context.Directives.Epilogue == EpilogueMode.Skip)
-            {
-                return Result<StepOutcome>.Fail(
-                    ExecutionErrors.UnhandledNonBlockingTaskFailures(
-                        context.TransitionKey,
-                        context.Target?.Key ?? context.Current.Key,
-                        NonBlockingTaskFailures.Get(context),
-                        reason: "EpilogueSkipped"));
-            }
-        }
-        
         context.ApplyScriptContextChanges(scriptContext);
         await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
         
@@ -212,6 +188,8 @@ public sealed class RunOnExecuteTasksStep(
             // A freshly inserted transition record cannot have journal rows, so the engine skips
             // its per-task idempotency probe; a retry (reused record) keeps it.
             skipJournalProbe: IsFreshTransitionRecord(context),
+            // The hop's caller reaches the declarative mappings' `user` variable (script mappings never see it).
+            optionsRefiner: TaskMappingCaller.Refiner(callerAccessorFactory, context, context.Transition!.OnExecutionTasks, cancellationToken),
             cancellationToken: cancellationToken);
     }
 

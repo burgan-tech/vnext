@@ -14,17 +14,27 @@ though — as noted under *Authoring rule* below — nothing currently enforces 
 about state-level subflow machinery therefore describes `S`; see *Authoring rule* under
 [`S` and `P` Semantics](#s-and-p-semantics).
 
-All runtime-generated child start, active-child forward, and child retry calls currently use
-`sync=true`, regardless of the parent request mode or the authored `S`/`P` type. Here, synchronous
+Runtime-generated child start and child retry calls use `sync=true`, regardless of the parent
+request mode or the authored `S`/`P` type. An active-child forward goes through the
+[transition proxy](subflow-transition-proxy.md) in the parent's resolved mode (an async request stays
+async); only the legacy forward job forces `sync=true`. Here, synchronous
 means the command awaits the child's current pipeline activation until it reaches a rest point; it
 does not wait through future human input or external events.
 
 ## Start Flow
 
+The credential headers a child is started with (`sub`, `act_sub`, `position`, `client_id`, `role`) follow one rule,
+shared by the SubFlow start and by the `SubProcess`, `Start` and `DirectTrigger` tasks: the input mapping decides, a
+blank value included, and only an absent credential is filled from the caller. The rule, its scope and the identity a
+same-domain child is stamped with are in
+[Caller credential on instance calls](../domain/role-grant-authorization.md#caller-credential-on-instance-calls).
+
 1. `HandleSubFlowStep` creates the correlation and queues `StartSubflowJob` as post-commit work.
 2. `TransitionRunner` commits and disposes the parent stage.
 3. `StartSubflowJobHandler` reloads the parent through `FindForSubflowStartAsync`, builds the mapping
-   context, and enters a child trace lane.
+   context, and enters a child trace lane. The reload is one statement: the parent row joined with its
+   latest data row and the one correlation by id, both at most one row, so a split query would only add
+   two round trips.
 4. `SubflowStarter` evaluates input mapping and calls `IInstanceCommandGateway.StartSubAsync` with
    `sync=true` and `StrictIdempotency=true`.
 5. The routed gateway executes locally for the same domain or uses Dapr service invocation for a
@@ -87,6 +97,10 @@ from the `flowVersion` of the start response, not the authored reference (`1.0` 
 remote runtime, or a SubProcess started through the remote-invoker path, returns no version and keeps
 the authored reference. The pin is best-effort: it lands right after the start returns (a sync child's
 own resume inside the start still sees the authored value), and a failed pin only logs a warning.
+The pin is one single-column `UPDATE` (`TryPinSubFlowVersionAsync`), because a sync child has already
+closed this correlation in its own scope by then. The handler pins its tracked copy too, so a later
+whole-graph save cannot put the authored value back; the repository then accepts that copy's two
+pinned columns as persisted, so the unit of work's final save does not write them a second time.
 
 The council session `2026-09-22-sync-subprocess-continuation-admission` closed `VOID` on this rule:
 the sync/async divergence was a **symptom of the invalid definition**, not a runtime defect to patch
@@ -129,11 +143,25 @@ The same short-circuit applies to an **intermediate level of a nested start chai
 `StartSubflowJob`. The hop that entered the SubFlow state was marked terminal, so no status was
 deferred (`ContinuationSet.ResolvedStatus` is null; every inline hop gets fresh directives), and the
 settle could schedule no notification, flip nothing and publish nothing — whether the child is still
-running or completed inline and resumed this parent in its own scope. The client-facing root still
-settles from the authoritative reload, because its response projects the aggregate. `StartSubflowJobHandler`
+running or completed inline and resumed this parent in its own scope. `StartSubflowJobHandler`
 no longer re-reads the parent after a sync child either: that `ClientResponse` had no reader past the
 barrier. Measured on morph-idm `zeebe-approval` (test, 2026-11-03): nine `PostCommit.Settle` spans of
 58 ms average and four discarded re-reads of ~100 ms in one depth-4 start request.
+
+The **client-facing root** of such a handoff skips its settlement too
+(`TransitionRunner.IsSettleFreeClientHandoff`) when its only post-commit jobs are `StartSubflowJob` /
+`ForwardToSubflowJob` and no status was resolved — the same reason it could write nothing — and the
+caller builds its response from its own re-read of the row (`WorkflowExecutionContext.ResponseRereadsInstance`:
+a client `sync=true` start or transition without `SuppressResponseEnrichment`). The runner hands back a
+placeholder `Busy` marked `InstanceOutputBase.StatusFromResponseRead`, and the sync enrichment — which
+re-read a Busy parent anyway — takes the status from that read. The response's `status` therefore comes
+from the same read as the rest of its body (before, it came from the settlement's earlier reload and
+could say `B` beside a `currentState` the child had already moved on), and the request no longer takes
+the status lock after its commit, so it cannot answer `409 InstanceLockConflict` for work that is
+already committed. Jobs, runtime relays and async accepts keep the locked settle: they read the output's
+status themselves. Measured on the core suite (council session 2026-11-29, item 4): 148 such settles,
+every one `vnext.settle.cas=skipped`; skipping them removed the status lock pair, the settlement reload
+and an empty commit from each such request, with identical suite results.
 
 ## Completion and Parent Resume
 
@@ -141,7 +169,8 @@ Child terminal events use two delivery paths:
 
 - the event is stored in the transactional outbox;
 - after commit, `PostCommitRelayDispatcher` immediately invokes the parent command locally or through
-  Dapr, while the Inbox handler remains a durable backup.
+  Dapr, while the Inbox handler remains a durable backup — for a parent in the same domain only; a
+  cross-domain relay that fails has no backup ([event-publish-modes](../runtime/event-publish-modes.md)).
 
 `ISubItemTerminalGuard` deduplicates the two paths. For blocking `S`, completion prepares output
 mapping before the terminal lock where possible, reloads the authoritative parent/correlation under
@@ -169,6 +198,8 @@ commands still keep their explicit contract value.
   `EnrichOutputCoreAsync`. Do not read attributes off a sub-start or forward response.
 
 **Completion window.** If subflow is in terminal status (`Completed`/`Faulted`/`Passive`) while parent correlation is still open, State function shows **parent** main-flow transitions instead of subflow terminal view.
+
+A SubFlow state can shape its start request and file the child's result with declarative `input` / `output` blocks instead of a `mapping` script (`S` only, `output` on completion and fault): [Blocks outside task bindings](../runtime/declarative-task-mappings.md#blocks-outside-task-bindings).
 
 ## Carried Headers from the Child
 
@@ -206,6 +237,25 @@ read. Do not replace these reads with the old parent object: it may still say Bu
 ## Failure and Idempotency
 
 - Child start uses strict idempotency with a preassigned child instance id.
+- Creating a child is all or nothing: its row, initial data version and creation-time
+  `sub:state-changed` event commit together, only when every creation step succeeded — validation,
+  file offload, the INSERT, the start mapping and the initial data append
+  (`InstanceCommandAppService.PrepareInstanceAsync`). A child whose start mapping throws therefore
+  leaves no row: the parent faults, and its retry finds no child and restarts the start with the same
+  preassigned id. Before, the failed child stayed committed in its initial state without its data. The
+  parent's fault faulted it too, so the retry found a faulted child, unfaulted the parent and handed the
+  retry to that child, which could not succeed: the parent was left Active, with no incident, waiting on
+  a dead child. A leftover no parent fault reached stayed Busy: a SubProcess child (a parent's fault
+  cascades only to its SubFlow children) or a direct `sub/instances/start` call.
+  The child's start transition runs after that commit, and its own failure keeps the committed child, as
+  before: faulted when one of its steps fails, unstarted when it fails before its first step (context,
+  admission, an async enqueue).
+- Nothing orders the parent's `ChildSubflowFaultRequestedEvent` (Outbox → Inbox, not relayed) against
+  a retry that re-creates the child under the same preassigned id: `ChildSubflowFaultService` skips
+  only a missing or terminal child, so an event delivered after the re-creation faults the new child. A
+  cascaded fault does not notify the parent, which is then left Busy on a faulted child with no incident.
+  The window is the same for every child-start failure (input mapping, gateway, start mapping); known
+  issue `late-child-fault-can-fault-recreated-child`.
 - Durable correlations identify parent, child, relationship type and terminal outcome.
 - Terminal settlement uses a durable settled marker/guard to absorb relay/Inbox duplicates. For a
   completion the marker (`InstanceCorrelation.SettledAt`) is written by the resume hop itself, in its

@@ -82,6 +82,17 @@ public interface IInstanceCorrelationRepository : IRepository<InstanceCorrelatio
     Task<InstanceCorrelation?> FindActiveSubFlowByParentAsync(
         Guid parentInstanceId,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Read-only variant of <see cref="FindActiveSubFlowByParentAsync"/> (AsNoTracking) for read paths
+    /// that only need the child's identity, such as the data function's per-poll SubFlow probe.
+    /// </summary>
+    /// <param name="parentInstanceId">The unique identifier of the parent workflow instance.</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    /// <returns>The untracked active SubFlow correlation, or null when the parent has none.</returns>
+    Task<InstanceCorrelation?> FindActiveSubFlowByParentAsReadOnlyAsync(
+        Guid parentInstanceId,
+        CancellationToken cancellationToken = default);
     
     /// <summary>
     /// Finds a correlation by SubFlow instance ID.
@@ -115,7 +126,9 @@ public interface IInstanceCorrelationRepository : IRepository<InstanceCorrelatio
     /// <summary>
     /// Durably pins the correlation to the child's resolved flow version. A single-column write, so a
     /// child that already completed (and settled the correlation in its own scope while the start call
-    /// was still running) is never overwritten by a stale tracked copy.
+    /// was still running) is never overwritten by a stale tracked copy. When the caller has already
+    /// pinned a copy tracked by the same context, its two pinned columns are accepted as persisted, so
+    /// the unit of work's final save does not write them a second time.
     /// </summary>
     Task<bool> TryPinSubFlowVersionAsync(
         Guid correlationId,

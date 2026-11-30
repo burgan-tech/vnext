@@ -180,16 +180,25 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
 
     Task<Result<Instance>> GetActiveAsync(string identifier, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// <see cref="GetActiveAsync"/> that also admits a <see cref="InstanceStatus.Faulted"/> instance — for
+    /// the reserved cancel only, the one transition a faulted instance accepts. Completed and Passive are
+    /// refused exactly as <see cref="GetActiveAsync"/> refuses them (<c>Instance:100018</c>).
+    /// </summary>
+    Task<Result<Instance>> GetActiveOrFaultedAsync(string identifier, CancellationToken cancellationToken = default);
+
     Task<List<InstanceAndDataModel>> GetActiveDataListAsync(CancellationToken cancellationToken = default);
-
-    Task<List<InstanceAndDataModel>> GetActiveDataListPagedAsync(int skip, int take, CancellationToken cancellationToken = default);
-
-    Task<List<InstanceAndDataModel>> GetActiveDataListSinceAsync(DateTime since, int skip, int take, CancellationToken cancellationToken = default);
 
     Task<InstanceAndDataModel?> FindActiveDataAsync(string key, string version,
         CancellationToken cancellationToken = default);
 
-    Task<List<InstanceAndDataModel>> GetActiveDataListByKeyAsync(string key,
+    /// <summary>
+    /// Returns the key, version and publish time of every published version of every component of one type
+    /// in the current schema — one entry per key and version, dated by its most recent write — ordered by key,
+    /// newest publish first. Only those columns are read, never the stored body, so listing components does
+    /// not cost the size of their whole publish history.
+    /// </summary>
+    Task<List<PublishedComponentVersion>> GetActiveComponentVersionsAsync(
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -423,6 +432,21 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     Task AcceptPersistedBusyAsync(Instance instance, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Hands this unit of work an instance that a PREVIOUS, already committed unit of work created, so
+    /// the start hop does not read back the row it has just written. The aggregate and every entity
+    /// reachable from it (its data rows, its correlations) are attached <b>Unchanged</b>: the tracker's
+    /// baseline is the committed values, so the hop's later saves write only what it changes — the
+    /// same as for a loaded aggregate. A detached root must never reach <c>UpdateAsync</c> instead: its
+    /// Detached branch marks the whole graph Modified.
+    /// <para>
+    /// Returns false, attaching nothing, when the instance cannot stand in for a fresh load: this unit
+    /// of work already tracks an entity with one of its keys, or it still holds domain events (a save
+    /// would publish them a second time). The caller then loads the row as usual.
+    /// </para>
+    /// </summary>
+    Task<bool> TryAttachCreatedAsync(Instance instance, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Aggregate-aware counterpart of <see cref="TryReleaseBusyAsync(Guid,CancellationToken)"/>:
     /// CAS Busy → Active, then <c>Active()</c> in memory with the same change-tracker baseline
     /// alignment as <see cref="TryMarkBusyAsync(Instance,CancellationToken)"/>.
@@ -458,6 +482,17 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     /// <returns>True when exactly this call flipped Faulted → Active; false when the instance was
     /// no longer faulted, in which case the aggregate is left untouched.</returns>
     Task<bool> TryUnfaultAsync(Instance instance, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Aligns the change tracker's baseline for the status columns (<c>Status</c>, <c>EffectiveStatus</c>,
+    /// <c>CompletedAt</c>, <c>Duration</c>, <c>ModifiedAt</c>, <c>HasActiveIncident</c>) of this unit of work's
+    /// copy of the instance with the values it holds in memory. Call it after those values were set to what
+    /// ANOTHER unit of work has already committed — a fault the pipeline wrote on a reload, an unfault CAS run
+    /// in a transaction of its own. Without it this unit of work's commit writes them a second time, and when
+    /// the copy is older than the row it writes the stale status over the newer one. Writes nothing; no-op
+    /// for a detached aggregate.
+    /// </summary>
+    Task AcceptPersistedStatusAsync(Instance instance, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Writes the long-poll acknowledge token as one set-based UPDATE — the arm is a single
@@ -722,11 +757,14 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
 
     /// <summary>
     /// Returns a paged, slim projection of all published versions for the component
-    /// identified by <paramref name="key"/> in the current schema.
-    /// Results are ordered latest-first (<c>IsLatest DESC</c>, <c>PublishedAt DESC</c>).
+    /// identified by <paramref name="key"/> in the current schema — one entry per version string, the set
+    /// version resolution chooses from (<see cref="GetActiveVersionsByKeyAsync"/>), without the bodies. A
+    /// version written more than once is dated by its most recent write.
+    /// Results are ordered newest publish first (<c>PublishedAt DESC</c>, then version). <see cref="ComponentVersionSummary.IsLatest"/>
+    /// is the store's latest flag, which an explicitly versioned row takes only when it is the highest version so
+    /// far — it is not publish order.
     /// Pass <paramref name="take"/> as <c>pageSize + 1</c> to determine <c>hasNext</c>
-    /// without an extra COUNT query.
-    /// Only monitoring consumes this method (additive, monitoring-only).
+    /// without an extra COUNT query. Consumed by the component discovery version list.
     /// </summary>
     Task<List<ComponentVersionSummary>> GetVersionsPagedAsync(
         string key,

@@ -252,6 +252,39 @@
       "replacement": "Add a rule-less fallback entry as the last inputSchema entry to keep accepting unmatched callers",
       "severity": "warning",
       "message": "A rule-based inputSchema whose entries all carry a rule and none match now rejects the request with 400 Function:800006; it used to skip validation."
+    },
+    {
+      "id": "workflow-db-context-background-jobs",
+      "type": "api",
+      "component": "runtime",
+      "path": "BBT.Workflow.Infrastructure: WorkflowDbContext.BackgroundJobs",
+      "deprecatedSince": "0.0.65",
+      "removedAt": null,
+      "replacement": "MessagingDbContext.BackgroundJobs (sys_queues schema)",
+      "severity": "info",
+      "message": "Background jobs moved to MessagingDbContext (sys_queues); the WorkflowDbContext.BackgroundJobs DbSet is kept only for backward compatibility and is marked [Obsolete]. Internal host API: the assembly is not shipped as a NuGet package, so no domain package or tool is affected; listed so the [Obsolete] marker has a removal record."
+    },
+    {
+      "id": "npgsql-distributed-lock-release-by-resource-id",
+      "type": "api",
+      "component": "runtime",
+      "path": "BBT.Workflow.Infrastructure: NpgsqlDistributedLockService.ReleaseLockAsync(resourceId)",
+      "deprecatedSince": "0.0.71",
+      "removedAt": null,
+      "replacement": "IDistributedLockHandle.ReleaseAsync(), or dispose the handle returned by TryAcquireLockAsync",
+      "severity": "info",
+      "message": "ReleaseLockAsync(resourceId) cannot identify the lock owner, so for the Postgres lock provider it is a no-op that logs a warning and returns false; release through the handle returned by TryAcquireLockAsync. Internal host API: the assembly is not shipped as a NuGet package, so no domain package or tool is affected; listed so the [Obsolete] marker has a removal record."
+    },
+    {
+      "id": "add-resource-lock-store-name-overload",
+      "type": "api",
+      "component": "runtime",
+      "path": "BBT.Workflow.HttpApi.Shared: AddResourceLock(IServiceCollection, string lockStoreName)",
+      "deprecatedSince": "0.0.106",
+      "removedAt": null,
+      "replacement": "AddResourceLock(services, configuration, lockStoreName)",
+      "severity": "info",
+      "message": "The configuration-less overload registers only the Dapr resource lock and cannot select the Postgres lease provider (ResourceLock:Provider=postgres); it is kept so an outside caller still compiles. Internal host API: the assembly is not shipped as a NuGet package, so no domain package or tool is affected; listed so the [Obsolete] marker has a removal record."
     }
   ]
 }

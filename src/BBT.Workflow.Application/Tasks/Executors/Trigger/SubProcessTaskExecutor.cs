@@ -2,6 +2,7 @@ using System.Text.Json;
 using BBT.Aether;
 using BBT.Aether.Guids;
 using BBT.Aether.Results;
+using BBT.Aether.Users;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Discovery;
 using BBT.Workflow.Execution;
@@ -30,6 +31,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
     private readonly IGuidGenerator _guidGenerator;
     private readonly IConfiguration _configuration;
     private readonly IDomainDiscoveryResolver _endpointResolver;
+    private readonly ICurrentUser _currentUser;
 
     /// <summary>
     /// Initializes a new instance of SubProcessTaskExecutor.
@@ -43,14 +45,17 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         IGuidGenerator guidGenerator,
         IConfiguration configuration,
         IDomainDiscoveryResolver endpointResolver,
-        ILogger<SubProcessTaskExecutor> logger)
-        : base(scriptEngine, runtimeInfoProvider, remoteInvoker, logger)
+        ICurrentUser currentUser,
+        ILogger<SubProcessTaskExecutor> logger,
+        ITaskMappingRunner? mappingRunner = null)
+        : base(scriptEngine, runtimeInfoProvider, remoteInvoker, logger, mappingRunner)
     {
         _instanceCommandGateway = instanceCommandGateway;
         _instanceRepository = instanceRepository;
         _guidGenerator = guidGenerator;
         _configuration = configuration;
         _endpointResolver = endpointResolver;
+        _currentUser = currentUser;
     }
 
     /// <inheritdoc />
@@ -139,7 +144,11 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         try
         {
             var input = BuildStartInstanceInput(task, context.ScriptContext, subFlowInstanceId);
-            var result = await _instanceCommandGateway.StartAsync(input, cancellationToken);
+            // The call runs as the resolved header set's user, not as the ambient pipeline caller.
+            var result = await RunAsResolvedUserAsync(
+                _currentUser,
+                input.Headers,
+                () => _instanceCommandGateway.StartAsync(input, cancellationToken));
 
             if (!result.IsSuccess)
             {
@@ -339,8 +348,9 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
             TimeoutSeconds = binding.TimeoutSeconds,
             InstanceId = subFlowInstanceId,
             Callback = GetCallbackAppId(),
-            ExtraProperties = BuildExtraPropertiesAsDictionary(context.ScriptContext, task),
-            Headers = Execution.HttpTaskInvocation.WithCallerCredential(binding.Headers, CallerHeadersOf(context.ScriptContext)),
+            ExtraProperties = BuildExtraPropertiesAsDictionary(context.ScriptContext),
+            // Caller credential: the mapping decides, blank included — HttpTaskInvocation.ResolveInstanceCallCredential. A blank value is NOT filled from the caller.
+            Headers = Execution.HttpTaskInvocation.ResolveInstanceCallCredentialJson(binding.Headers, CallerHeadersOf(context.ScriptContext)),
             BaseUrl = endpoint.BaseUrl.ToString(),
             DaprAppId = endpoint.DaprAppId,
             AcceptedStatusCodes = binding.AcceptedStatusCodes
@@ -357,7 +367,9 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
     private StartInstanceInput BuildStartInstanceInput(SubProcessTask task, ScriptContext context,
         Guid subFlowInstanceId)
     {
-        var headers = WithCallerCredential(ConvertTaskHeadersToDictionary(task.Headers), context);
+        // Caller credential: the mapping decides, blank included — HttpTaskInvocation.ResolveInstanceCallCredential. A blank value is NOT filled from the caller.
+        var headers = Execution.HttpTaskInvocation.ResolveInstanceCallCredential(
+            ConvertTaskHeadersToDictionary(task.Headers), CallerHeadersOf(context));
 
         return new StartInstanceInput(
                 domain: task.TriggerDomain,
@@ -372,7 +384,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                     Attributes = task.Body,
                     Tags = task.TriggerTags,
                     Callback = GetCallbackAppId(),
-                    ExtraProperties = BuildExtraProperties(context, task)
+                    ExtraProperties = BuildExtraProperties(context)
                 },
                 Headers = headers,
                 StrictIdempotency = true, // Service-to-service call: return 409 if active instance exists
@@ -473,34 +485,35 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
 
     private string? GetCallbackAppId() => _configuration["DAPR_APP_ID"];
 
-    private static ExtraPropertyDictionary BuildExtraProperties(ScriptContext context, SubProcessTask task)
-    {
-        return new ExtraPropertyDictionary
-        {
-            [DomainConsts.MetaDataKeys.Id] = context.Instance.Id,
-            [DomainConsts.MetaDataKeys.Key] = context.Instance.Key ?? string.Empty,
-            [DomainConsts.MetaDataKeys.Domain] = context.Workflow.Domain,
-            [DomainConsts.MetaDataKeys.Flow] = context.Workflow.Key,
-            [DomainConsts.MetaDataKeys.Version] = context.Workflow.Version,
-            [DomainConsts.MetaDataKeys.State] = context.Instance.GetCurrentState,
-            [DomainConsts.MetaDataKeys.Transition] = context.Transition.Key ?? string.Empty,
-            [DomainConsts.MetaDataKeys.FlowType] = SubFlowType.SubProcess.Code
-        };
-    }
+    /// <summary>
+    /// The parent block of a SubProcess child, for the local start input. Same content as
+    /// <see cref="BuildExtraPropertiesAsDictionary"/>, which is the single source of both.
+    /// </summary>
+    private static ExtraPropertyDictionary BuildExtraProperties(ScriptContext context) =>
+        new(BuildExtraPropertiesAsDictionary(context).ToDictionary(kv => kv.Key, kv => (object?)kv.Value));
 
-    private static Dictionary<string, object> BuildExtraPropertiesAsDictionary(ScriptContext context,
-        SubProcessTask task)
+    /// <summary>
+    /// The parent block of a SubProcess child: what the child reads to classify itself as a
+    /// SubProcess (<c>parent.*</c>, flow type <c>P</c>) and to find its chain root.
+    /// </summary>
+    private static Dictionary<string, object> BuildExtraPropertiesAsDictionary(ScriptContext context)
     {
+        var instance = context.Instance
+                       ?? throw new InvalidOperationException("A SubProcess task runs only on a parent instance.");
+
         return new Dictionary<string, object>
         {
-            [DomainConsts.MetaDataKeys.Id] = context.Instance.Id,
-            [DomainConsts.MetaDataKeys.Key] = context.Instance.Key ?? string.Empty,
+            [DomainConsts.MetaDataKeys.Id] = instance.Id,
+            [DomainConsts.MetaDataKeys.Key] = instance.Key ?? string.Empty,
             [DomainConsts.MetaDataKeys.Domain] = context.Workflow.Domain,
             [DomainConsts.MetaDataKeys.Flow] = context.Workflow.Key,
             [DomainConsts.MetaDataKeys.Version] = context.Workflow.Version,
-            [DomainConsts.MetaDataKeys.State] = context.Instance.GetCurrentState,
+            [DomainConsts.MetaDataKeys.State] = instance.GetCurrentState,
             [DomainConsts.MetaDataKeys.Transition] = context.Transition.Key ?? string.Empty,
-            [DomainConsts.MetaDataKeys.FlowType] = SubFlowType.SubProcess.Code
+            [DomainConsts.MetaDataKeys.FlowType] = SubFlowType.SubProcess.Code,
+            // The parent's root (the parent itself when it is a root), as SubflowStarter writes it.
+            // Without it the child resolves itself as the root and the chain restarts there (#1267).
+            [DomainConsts.MetaDataKeys.RootInstanceId] = instance.GetRootInstanceId()
         };
     }
 }

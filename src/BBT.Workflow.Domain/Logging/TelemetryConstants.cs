@@ -34,6 +34,11 @@ public static class TelemetryConstants
         /// </summary>
         public const string CorrelationId = "correlation.id";
         /// <summary>
+        /// <c>true</c> when the HTTP client disconnected before a start/transition run finished; the
+        /// run continued on its own run token instead of the cancelled request token (vnext#1258).
+        /// </summary>
+        public const string ClientAborted = "vnext.client.aborted";
+        /// <summary>
         /// Primary subject exposed by the gateway authentication chain.
         /// It is propagated as correlation metadata only.
         /// </summary>
@@ -122,14 +127,46 @@ public static class TelemetryConstants
 
         /// <summary>
         /// How an Inbox forward ended: <c>ok</c>, <c>transient</c> (will be re-delivered),
-        /// <c>non_transient</c> (dropped on purpose), <c>timeout</c> or <c>unreachable</c>. All five
-        /// currently collapse into a generic HTTP client span, which is why a delayed delivery
-        /// cannot be told from a dropped one.
+        /// <c>gate_refused</c> (the sub-endpoint gate refused it; will be re-delivered),
+        /// <c>non_transient</c> (dropped on purpose), <c>timeout</c> or <c>unreachable</c>. All of
+        /// them would otherwise collapse into a generic HTTP client span, which is why a delayed
+        /// delivery cannot be told from a dropped one.
         /// </summary>
         public const string ForwardOutcome = "vnext.forward.outcome";
 
         /// <summary>HTTP status of a forward that got a response, for the two failing outcomes.</summary>
         public const string ForwardStatusCode = "vnext.forward.status_code";
+
+        /// <summary>
+        /// The sub-endpoint gate's decision on a runtime-internal call (vnext#1265):
+        /// <c>admitted_runtime</c>, <c>admitted_grant</c>, <c>would_refuse</c>, <c>refused</c> or
+        /// <c>unavailable</c>.
+        /// </summary>
+        public const string GateDecision = "vnext.gate.decision";
+
+        /// <summary>
+        /// Why the grants did not admit the caller: <c>grant_denied</c> or <c>roles_unavailable</c>. Set only on
+        /// <c>would_refuse</c>, <c>refused</c> and <c>unavailable</c>; the token verdict is <see cref="RuntimeCallerVerdict"/>.
+        /// </summary>
+        public const string GateReason = "vnext.gate.reason";
+
+        /// <summary>
+        /// The runtime-caller token verdict on a gated call: <c>valid</c>, <c>missing</c>, <c>malformed</c>,
+        /// <c>unknown_key</c>, <c>bad_signature</c> or <c>clock_skew</c>.
+        /// </summary>
+        public const string RuntimeCallerVerdict = "vnext.runtime_caller.verdict";
+
+        /// <summary>The runtime path a runtime-caller token claims: <c>subflow</c>, <c>subprocess</c>, <c>relay</c>, <c>inbox</c>.</summary>
+        public const string RuntimeCallerClass = "vnext.runtime_caller.class";
+
+        /// <summary>The domain a runtime-caller token claims to come from.</summary>
+        public const string RuntimeCallerDomain = "vnext.runtime_caller.domain";
+
+        /// <summary>The key id a runtime-caller token names (never the key).</summary>
+        public const string RuntimeCallerKeyId = "vnext.runtime_caller.kid";
+
+        /// <summary>Receiver clock minus token timestamp, in seconds, for a genuine token.</summary>
+        public const string RuntimeCallerSkewSeconds = "vnext.runtime_caller.skew_s";
 
         /// <summary>Which event action an intake handled: <c>start</c> or <c>transition</c>.</summary>
         public const string EventAction = "vnext.event.action";
@@ -248,6 +285,33 @@ public static class TelemetryConstants
         /// Subflow instance ID for subflow/subprocess correlation in traces and logs.
         /// </summary>
         public const string SubflowInstanceId = "vnext.subflow.instance.id";
+
+        /// <summary>
+        /// The sub-item's notification counter carried by a <c>sub:state-changed</c> delivery
+        /// (<c>SubFlow.StateChange</c>); 0 means the publisher did not report one. The creation-time
+        /// notification is the sub-item's first.
+        /// </summary>
+        public const string SubflowNotificationSeq = "vnext.subflow.notification_seq";
+
+        /// <summary>
+        /// How a <c>sub:state-changed</c> reached <c>SubflowStateService</c>: <c>relay</c> (post-commit,
+        /// in-process), <c>inbox</c> (outbox → broker → Inbox handler) or <c>start-response</c> (a
+        /// cross-domain child's creation state read off its start response by the parent).
+        /// </summary>
+        public const string SubflowDelivery = "vnext.subflow.delivery";
+
+        /// <summary>
+        /// Set on <c>SubFlow.Start</c> when the parent applies the creation state its cross-domain child
+        /// reported on the start response — the child published nothing after it, so nothing else reaches
+        /// this parent.
+        /// </summary>
+        public const string SubflowCreationStateFromResponse = "vnext.subflow.creation_state_from_response";
+
+        /// <summary>
+        /// When the child published the <c>sub:state-changed</c> (its <c>ChangedAt</c>, ISO 8601 UTC):
+        /// the span start minus this is the delivery latency.
+        /// </summary>
+        public const string SubflowChangedAt = "vnext.subflow.changed_at";
         /// <summary>
         /// Number of request headers carried from the settled SubFlow child that the parent resume
         /// context received (count only, never names or values).
@@ -487,6 +551,13 @@ public static class TelemetryConstants
         /// Only ever <c>true</c>; absent on every other acquisition.
         /// </summary>
         public const string LockWaitAbandoned = "vnext.lock.wait_abandoned";
+
+        /// <summary>
+        /// Attempts a bounded-wait chain-lock acquire made (1 = first try). Stamped on every
+        /// <c>Lock.Acquire</c> of <c>TransitionLockScopeFactory</c>, acquired or not; an attempt count equal
+        /// to the configured maximum with <see cref="LockAcquired"/> false is a retry exhaustion.
+        /// </summary>
+        public const string LockAttempts = "vnext.lock.attempts";
 
         /// <summary>Lease seconds requested for the status lock.</summary>
         public const string LockLeaseSeconds = "vnext.lock.lease_seconds";
@@ -732,6 +803,15 @@ public static class TelemetryConstants
         public const string Gateway = "BBT.Workflow.Gateway";
 
         /// <summary>
+        /// AI agent model calls (issue #1105): one <c>gen_ai</c> span per provider call, emitted by the
+        /// Microsoft.Extensions.AI OpenTelemetry client in the agents module.
+        /// </summary>
+        public const string Agents = "BBT.Workflow.Agents";
+
+        /// <summary>The <c>Agent.Run/{state}</c> span of an AiAgent state entry (issue #1105).</summary>
+        public const string AgentsRun = "BBT.Workflow.Agents.Run";
+
+        /// <summary>
         /// All ActivitySource names registered by the vNext engine.
         /// </summary>
         public static readonly string[] All =
@@ -749,7 +829,9 @@ public static class TelemetryConstants
             ExecutionInvokers,
             Execution,
             WorkersInbox,
-            Gateway
+            Gateway,
+            Agents,
+            AgentsRun
         ];
 
         /// <summary>
@@ -778,7 +860,12 @@ public static class TelemetryConstants
 
                 // EventTraceScope's source; only the Inbox worker consumes events, and its own
                 // wildcard covers it there.
-                [WorkersInbox] = ["orchestration", "execution", "workers-outbox"]
+                [WorkersInbox] = ["orchestration", "execution", "workers-outbox"],
+
+                // AI agent states run only on the orchestration host (the agents module is referenced
+                // nowhere else).
+                [Agents] = ["execution", "workers-inbox", "workers-outbox"],
+                [AgentsRun] = ["execution", "workers-inbox", "workers-outbox"]
             };
     }
 
@@ -889,6 +976,9 @@ public static class TelemetryConstants
         public const string Schema = "schema";
         public const string View = "view";
         public const string Extensions = "extensions";
+
+        /// <summary>The data function reading the active SubFlow child's data (its extensions and ETag).</summary>
+        public const string Data = "data";
         public const string Authorize = "authorize";
 
         /// <summary>The authorization matrix forward — the sibling of <see cref="Authorize"/>.</summary>

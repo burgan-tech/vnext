@@ -99,6 +99,15 @@ public abstract class InstanceOutputBase
     public Instance? PipelineInstance { get; set; }
 
     /// <summary>
+    /// True when the run skipped the post-commit settlement of a SubFlow handoff that could not write, so
+    /// <see cref="Status"/> is a placeholder and the sync enrichment takes the status from its re-read of
+    /// the instance. Scoped to that one case: every other output keeps the enrichment's usual status rule.
+    /// Not serialized — internal transport between pipeline and AppService only.
+    /// </summary>
+    [JsonIgnore]
+    public bool StatusFromResponseRead { get; set; }
+
+    /// <summary>
     /// True when a workflow output script ran (sync=true, non-subflow, script configured).
     /// Signals the mapper to bypass the standard envelope and return the mapped payload
     /// directly — even when <see cref="OutputData"/> is null (intentional empty response).

@@ -232,10 +232,13 @@ public sealed class EfCoreInstanceRepository(
     {
         using var activity = PipelineStepActivityHelper.StartOperationActivity("Instance.Query.Execute");
         var dbSet = await GetDbSetAsync();
+        // One statement, not three: both filtered includes resolve to at most one row (the latest data
+        // row; the correlation by its primary key), so joining them repeats nothing — no jsonb copy, no
+        // cartesian growth — and the split query's two extra round trips buy nothing here.
         var instance = await dbSet
             .Include(i => i.DataList.Where(d => d.IsLatest))
             .Include(i => i.ChildCorrelations.Where(c => c.Id == correlationId))
-            .AsSplitQuery()
+            .AsSingleQuery()
             .FirstOrDefaultAsync(i => i.Id == instanceId, cancellationToken);
         instance?.MarkDataPartiallyLoaded();
         return instance;
@@ -573,6 +576,36 @@ public sealed class EfCoreInstanceRepository(
     }
 
     /// <inheritdoc />
+    public async Task<bool> TryAttachCreatedAsync(Instance instance, CancellationToken cancellationToken = default)
+    {
+        // Events left on the aggregate would ride this unit of work's next save and be published again.
+        if (instance.GetDomainEvents().Count > 0)
+            return false;
+
+        var context = await GetDbContextAsync();
+        if (context.Entry(instance).State != EntityState.Detached)
+            return true;
+
+        // A second tracked copy of any key in the graph would make Attach throw half way through.
+        var dataIds = instance.DataList.Select(d => d.Id).ToHashSet();
+        var correlationIds = instance.ChildCorrelations.Select(c => c.Id).ToHashSet();
+        var conflict = context.ChangeTracker.Entries().Any(e => e.Entity switch
+        {
+            Instance tracked => tracked.Id == instance.Id,
+            InstanceData row => dataIds.Contains(row.Id),
+            InstanceCorrelation correlation => correlationIds.Contains(correlation.Id),
+            _ => false
+        });
+        if (conflict)
+            return false;
+
+        // Attach walks the graph and marks every entity with a set key Unchanged; their current values,
+        // which are the committed ones, become the baseline the next save compares against.
+        context.Attach(instance);
+        return true;
+    }
+
+    /// <inheritdoc />
     public async Task AcceptPersistedBusyAsync(Instance instance, CancellationToken cancellationToken = default)
     {
         instance.Busy();
@@ -743,6 +776,35 @@ public sealed class EfCoreInstanceRepository(
         effectiveStatus.OriginalValue = instance.EffectiveStatus;
         effectiveStatus.IsModified = false;
     }
+
+    /// <inheritdoc />
+    public async Task AcceptPersistedStatusAsync(Instance instance, CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var entry = context.Entry(instance);
+        if (entry.State == EntityState.Detached)
+        {
+            return;
+        }
+
+        foreach (var name in PersistedStatusColumns)
+        {
+            var property = entry.Property(name);
+            property.OriginalValue = property.CurrentValue;
+            property.IsModified = false;
+        }
+    }
+
+    /// <summary>The columns <see cref="AcceptPersistedStatusAsync"/> aligns.</summary>
+    private static readonly string[] PersistedStatusColumns =
+    [
+        nameof(Instance.Status),
+        nameof(Instance.EffectiveStatus),
+        nameof(Instance.CompletedAt),
+        nameof(Instance.Duration),
+        nameof(Instance.ModifiedAt),
+        nameof(Instance.HasActiveIncident),
+    ];
 
     /// <summary>
     /// The <see cref="AlignStatusBaselineAsync"/> counterpart for the unfault CAS, which writes four
@@ -1336,11 +1398,12 @@ public sealed class EfCoreInstanceRepository(
     /// fixed-shape single-row projections executed on every state/data poll.
     /// <para>
     /// The cache is keyed per <see cref="IModel"/> and never shared across models: a compiled
-    /// query binds to the model of the first context it executes against, and schema-per-flow
-    /// bakes the schema name into each compiled model (<see cref="Data.SchemaAwareModelCacheKeyFactory"/>).
-    /// One static delegate would therefore silently run every tenant's polls against the first
-    /// tenant's schema. Keyed weakly so an entry is dropped together with its model if EF evicts
-    /// the model from its own cache; the table is bounded by the live schema count.
+    /// query binds to the model of the first context it executes against. Runtime (unit-of-work)
+    /// contexts all share the one schema-placeholder model, so they share one entry; a migration,
+    /// design-time or directly resolved context still bakes its schema into its own model
+    /// (<see cref="Data.SchemaAwareModelCacheKeyFactory"/>), and one static delegate would run its
+    /// polls against whichever model compiled first. Keyed weakly so an entry is dropped together
+    /// with its model if EF evicts the model from its own cache.
     /// </para>
     /// <para>
     /// The projections below MUST mirror <see cref="ProjectStateFingerprint"/> /
@@ -1642,21 +1705,25 @@ public sealed class EfCoreInstanceRepository(
     }
 
     /// <inheritdoc />
-    public async Task<List<InstanceAndDataModel>> GetActiveDataListByKeyAsync(string key,
+    public async Task<List<PublishedComponentVersion>> GetActiveComponentVersionsAsync(
         CancellationToken cancellationToken = default)
     {
         var context = await GetDbContextAsync();
+
+        // One entry per (key, version), dated by its most recent write — the same grouping as the version
+        // page (GetVersionsPagedAsync), so a list and a component's version page count the same versions.
         return await context.Instances
-            .Where(i => i.Status == InstanceStatus.Active && i.Key == key)
+            .Where(i => i.Status == InstanceStatus.Active && i.Key != null)
             .Join(context.InstancesData,
                 i => i.Id,
                 d => d.InstanceId,
-                (i, d) => new InstanceAndDataModel
-                {
-                    Instance = i,
-                    InstanceData = d
-                })
-            .AsNoTracking()
+                (i, d) => new { Key = i.Key!, d.Version, d.EnteredAt })
+            .GroupBy(x => new { x.Key, x.Version })
+            .Select(g => new { g.Key.Key, g.Key.Version, PublishedAt = g.Max(x => x.EnteredAt) })
+            .OrderBy(x => x.Key)
+            .ThenByDescending(x => x.PublishedAt)
+            .ThenBy(x => x.Version)
+            .Select(x => new PublishedComponentVersion(x.Key, x.Version, x.PublishedAt))
             .ToListAsync(cancellationToken);
     }
 
@@ -1976,7 +2043,15 @@ public sealed class EfCoreInstanceRepository(
     }
 
 
-    public async Task<Result<Instance>> GetActiveAsync(string identifier, CancellationToken cancellationToken = default)
+    public Task<Result<Instance>> GetActiveAsync(string identifier, CancellationToken cancellationToken = default)
+        => GetUnfinishedAsync(identifier, admitFaulted: false, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<Result<Instance>> GetActiveOrFaultedAsync(string identifier, CancellationToken cancellationToken = default)
+        => GetUnfinishedAsync(identifier, admitFaulted: true, cancellationToken);
+
+    private async Task<Result<Instance>> GetUnfinishedAsync(
+        string identifier, bool admitFaulted, CancellationToken cancellationToken)
     {
         var instanceResult = await GetResultAsync(identifier, includeDetails: true, cancellationToken);
 
@@ -1987,7 +2062,7 @@ public sealed class EfCoreInstanceRepository(
 
         var instance = instanceResult.Value!;
 
-        if (instance.IsCompleted)
+        if (instance.IsCompleted && !(admitFaulted && instance.Status.Equals(InstanceStatus.Faulted)))
         {
             return Result<Instance>.Fail(Error.Validation(
                 WorkflowErrorCodes.InstanceCompleted,
@@ -2057,27 +2132,6 @@ public sealed class EfCoreInstanceRepository(
             .ToListAsync(cancellationToken);
     }
 
-    public async Task<List<InstanceAndDataModel>> GetActiveDataListPagedAsync(
-        int skip, int take, CancellationToken cancellationToken = default)
-    {
-        var context = await GetDbContextAsync();
-        return await context.Instances
-            .Where(i => i.Status == InstanceStatus.Active)
-            .OrderBy(i => i.Id)
-            .Join(context.InstancesData,
-                i => i.Id,
-                d => d.InstanceId,
-                (i, d) => new InstanceAndDataModel
-                {
-                    Instance = i,
-                    InstanceData = d
-                })
-            .AsNoTracking()
-            .Skip(skip)
-            .Take(take)
-            .ToListAsync(cancellationToken);
-    }
-
     /// <inheritdoc />
     public async Task<List<ActiveInstanceDataSummary>> GetActiveDataSummariesPagedAsync(
         int skip, int take, CancellationToken cancellationToken = default)
@@ -2121,6 +2175,9 @@ public sealed class EfCoreInstanceRepository(
         string key, int skip, int take, CancellationToken cancellationToken = default)
     {
         var context = await GetDbContextAsync();
+
+        // One entry per version string — the same set GetActiveVersionsByKeyAsync lists — so a page and that
+        // count agree; a version written more than once is dated by its most recent write.
         var raw = await context.Instances
             .Where(i => i.Status == InstanceStatus.Active && i.Key == key)
             .Join(context.InstancesData,
@@ -2131,16 +2188,23 @@ public sealed class EfCoreInstanceRepository(
                     d.Version,
                     d.IsLatest,
                     i.FlowVersion,
-                    PublishedAt = d.EnteredAt
+                    d.EnteredAt
                 })
-            .OrderByDescending(x => x.IsLatest)
-            .ThenByDescending(x => x.PublishedAt)
+            .GroupBy(x => x.Version)
+            .Select(g => new
+            {
+                Version = g.Key,
+                IsLatest = g.Max(x => x.IsLatest ? 1 : 0),
+                FlowVersion = g.Max(x => x.FlowVersion),
+                PublishedAt = g.Max(x => x.EnteredAt)
+            })
+            .OrderByDescending(x => x.PublishedAt)
+            .ThenBy(x => x.Version)
             .Skip(skip)
             .Take(take)
-            .AsNoTracking()
             .ToListAsync(cancellationToken);
 
-        return raw.Select(r => new ComponentVersionSummary(r.Version, r.IsLatest, r.FlowVersion, r.PublishedAt))
+        return raw.Select(r => new ComponentVersionSummary(r.Version, r.IsLatest == 1, r.FlowVersion, r.PublishedAt))
                   .ToList();
     }
 
@@ -2184,33 +2248,6 @@ public sealed class EfCoreInstanceRepository(
         return await context.InstancesData
             .AsNoTracking()
             .FirstOrDefaultAsync(d => d.Id == rowId && d.InstanceId == instanceId, cancellationToken);
-    }
-
-    public async Task<List<InstanceAndDataModel>> GetActiveDataListSinceAsync(
-        DateTime since, int skip, int take, CancellationToken cancellationToken = default)
-    {
-        var context = await GetDbContextAsync();
-
-        // Uses the LastTouchedAt STORED GENERATED column (COALESCE(ModifiedAt, CreatedAt)).
-        // Reading the shadow column via EF.Property keeps the query strongly typed
-        // while letting IX_Instances_Active_LastTouched_Id serve it.
-        return await context.Instances
-            .Where(i => i.Status == InstanceStatus.Active
-                        && EF.Property<DateTime>(i, "LastTouchedAt") >= since)
-            .OrderBy(i => EF.Property<DateTime>(i, "LastTouchedAt"))
-            .ThenBy(i => i.Id)
-            .Join(context.InstancesData,
-                i => i.Id,
-                d => d.InstanceId,
-                (i, d) => new InstanceAndDataModel
-                {
-                    Instance = i,
-                    InstanceData = d
-                })
-            .AsNoTracking()
-            .Skip(skip)
-            .Take(take)
-            .ToListAsync(cancellationToken);
     }
 
     /// <inheritdoc />

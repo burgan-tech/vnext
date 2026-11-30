@@ -38,6 +38,14 @@ the start context (`ExecuteStartTransitionAsync`, reading `workflow.StartTransit
 sets `WorkflowExecutionContext.Mode` — the **effective** mode the `ExecutionStrategyFactory` keys on to
 pick the sync inline pipeline or the async enqueue — while `CallerMode` keeps what the caller asked for.
 
+One case outranks every level: the reserved `cancel` on a **Faulted** instance always runs sync
+(vnext#1252). Queued, it would be a job on a still-Faulted instance, and the fault's own cleanup cancels
+every active job of a Faulted instance. `BuildTransitionContext` forces it from the intake snapshot and
+re-tags `vnext.execution.effective` (so a forced cancel also shows requested ≠ effective; it is the one
+such span without `vnext.execution.overridden`, unless a definition had already set it); the context factory refuses an async cancel that meets a Faulted row
+anyway (`Instance:100018`, it faulted after the snapshot). See
+[Well-Known Transitions](../domain/well-known-transitions.md#cancel-on-a-faulted-instance).
+
 ### Worked example
 
 Flow `A`, transition `S`, caller sends `?sync=false` (async):
@@ -105,6 +113,18 @@ transition variants).
 authoring it is a `vnext-schema` follow-up, not part of this change. Until then, those transitions fall
 back to the flow-level `executionType` (or the caller's query parameter).
 
+## A client disconnect does not cancel a sync request (vnext#1258)
+
+A `sync=true` request (or an `executionType: S` definition) holds the HTTP connection open until a rest
+point. If the client disconnects meanwhile, the work already started is **not** cancelled: the controller
+runs the entry on a run token bounded by host shutdown and `WorkflowExecution:TransitionJobTimeoutSeconds`,
+not by the request token, so the instance is not stranded Busy. The response is simply never read;
+the client polls the state function. The same budget caps the run a request executes inline: a run
+that is still going after `TransitionJobTimeoutSeconds` (default 300 s) is cancelled, so a sync
+transition must reach a rest point well inside it; put longer work behind an async hop. Details and the remaining shutdown/budget gap:
+[status-locking § Client disconnect](status-locking.md#client-disconnect-vnext1258). The parent-address
+proxy still runs in the parent's resolved `executionType`, unchanged.
+
 ## Runtime-internal calls keep their forced mode
 
 - **A flow/transition `executionType` (`S`/`A`) overrides the `sync` query parameter** (vnext#1003):
@@ -112,7 +132,7 @@ back to the flow-level `executionType` (or the caller's query parameter).
   enrichment and 200-vs-202 all follow the EFFECTIVE mode (`context.Mode`), and `CallerMode` keeps the
   requested one. It is resolved ONLY for genuine external requests — `BuildTransitionContext` and the
   start path skip it when `input.SuppressResponseEnrichment` is set, so runtime-internal subflow
-  start/forward keep their forced `sync=true`. Full guide: `docs/runtime/execution-type.md`.
+  start and descended retry keep their forced `sync=true` (the proxy forward: next bullets). Full guide: `docs/runtime/execution-type.md`.
 - Automatic continuations always execute inline and are awaited. An async request uses one initial
   `flow.transition` job; no Scheduler job is created for each automatic hop.
 - A parent with an active SubFlow resolves the mode once (transition `executionType` > flow
@@ -127,7 +147,7 @@ back to the flow-level `executionType` (or the caller's query parameter).
 
 - **A sync response never evaluates extensions** (0.0.93). `EnrichOutputCoreAsync` projects
   reload-or-reuse → schema field filter → (only when `workflow.Output` has mapping code and the
-  instance is not a subflow) script context + output mapping. `extensions` stays on the DTO as an
+  instance is not a subflow) script context + output mapping (a workflow `output` may also be a declarative block: [Workflow `output`](declarative-task-mappings.md#event-input-workflow-output-and-function-output)). `extensions` stays on the DTO as an
   always-empty map so the shape does not change, and the `?extensions=` query parameter is gone
   from start/transition. `IInstanceExtensionService` is no longer a dependency of
   `InstanceCommandAppService` — that is the kill switch, enforced by the compiler. Extensions run

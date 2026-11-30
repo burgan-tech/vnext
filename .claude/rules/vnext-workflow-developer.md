@@ -35,12 +35,14 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 | 40 | RunOnExitTasksStep | Run leaving-state OnExit tasks |
 | 50 | ChangeStateStep | Persist state change |
 | 60 | RunOnEntryTasksStep | Run target-state OnEntry tasks |
+| 65 | RunAgentStep | AiAgent state: run the agent, leave its decision for step 80 (not on updateData) |
 | 70 | HandleSubFlowStep | Start subflow correlation; enqueue StartSubflowJob |
 | 75 | HandleLongPollTerminationStep | Pause after state entry and arm acknowledgment fallback when configured |
 | 79 | ClearBusyOnResumeStep | Clear busy on subflow resume path |
 | 80 | RunAutomaticTransitionsStep | Evaluate auto-transition conditions; set NextTransition |
 | 90 | ScheduleTransitionsStep | Schedule future transitions — skipped when auto selected a winner |
 | 100 | HandleFinishStep | Complete/cancel instance on finish states |
+| 109 | VersionRegistryInvalidationStep | `sys-version-registry` instance only: enqueue the target flow's cache-generation bump (post-commit) |
 | 110 | FinalizeTransitionStep | Complete transition record; dispose script cache |
 | 112 | ResolveAvailableStep | Resolve deferred Active status |
 
@@ -76,7 +78,7 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 ### Self-target composition — `updateData` ONLY
 
 - `PipelineExecutionProfile.ForSelfTarget(base)` is composed on top of the base (`Manual+Self`, …)
-  when `TransitionExecutionContext.SkipsStateLifecycle()` is true; it adds `CancelScheduledJobs (39)`,
+  when `TransitionExecutionContext.SkipsStateLifecycle()` is true; it adds `AgentRun (65)`, `CancelScheduledJobs (39)`,
   `OnExit (40)`, `OnEntry (60)`, `Schedule (90)` to the exclusions.
 - `SkipsStateLifecycle() = IsSelfTargetTransition() && IsUpdateDataTransition()` — only `updateData`.
   Every other `$self` transition (a `$self` **shared transition** above all) runs the FULL lifecycle.
@@ -103,18 +105,25 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
   (`Instance.AcceptLoadedIncidents` keeps them detached — attaching caused `23505 PK_InstanceIncidents`).
 - A task step records the incident BEFORE its own `UpdateAsync(instance, autoSave: true)`; nothing
   records one after a save. Resolve is set-based (`Instance.ResolveOpenIncidents()`), never single-row.
+- A script's exception never goes into a new `Error` (`Detail` reaches HTTP bodies; SubFlow mapping errors are the
+  old exception): task scripts report through `ScriptDiagnostics.TaskScriptError` (the engine takes the cause),
+  pipeline failures set `TransitionExecutionContext.FailureCause`; the incident's `StackTrace` comes from there.
 - Retry loads no-tracking (`GetResultAsReadOnlyAsync`) and unfaults with the `TryUnfaultAsync` CAS,
   committed before `ExecuteRetryAsync`. Never mutate an ambient-tracked aggregate and leave the write
   to an inner `RequiresNew` scope (`Instance:100027`).
+- A status written in another unit of work is mirrored onto the run's copy and its baseline aligned
+  (`MirrorPersistedFault` / `AcceptPersistedStatusAsync`); a caller-requested hop failing in
+  `CreateTransitionRecordStep` saves its record unfinished first, so retry finds it.
 - Full guide: `docs/runtime/instance-incident-persistence.md`.
 
 ## Long-Polling / State Function
 
 - `FunctionTypeConst.Longpooling`: `GET /functions/state` → `200` | `304`; no server-side hold.
   ETag: `LatestData?.ETag` (entity), `IRepresentationEtagService.Generate(output)` (representation).
-- Bump `StateFunctionCache.ResponseShapeVersion` (currently `v14`) in the same commit as any change to
+- Bump `StateFunctionCache.ResponseShapeVersion` (currently `v15`) in the same commit as any change to
   what the state body carries — otherwise parked pollers keep getting 304.
-- Every built-in instance function descends an active subflow — except `data`.
+- Every built-in instance function descends an active subflow; `data` descends only for its ETag and
+  `extensions` — its content stays the polled instance's.
 - Parent overrides resolve in ONE place per kind and REPLACE (never merge): `IsQueryAllowedAsync`,
   `TransitionAuthorizationManager.EffectiveTransitionGrants`, `GetSubFlowViewWithOverrideAsync`.
 - `effectiveStatus` is served CLAMPED via `Instance.GetEffectiveStatus` (`InstanceStatus.IsTerminal`
@@ -139,7 +148,8 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - `x-masking.roles` / `x-encryption.roles` are allow-only exemption lists; `deny` is rejected at publish;
   a role-less caller never satisfies a role-bound grant (`IsUnprovableRoleBoundGrant`).
 - ONE read path: `IInstanceDataReadService` (GET, list, data function, sync response, Get* tasks). Do not
-  call the filter from a surface directly. Get* tasks read as their header set (`AppendCallerCredential`).
+  call the filter from a surface directly. Get* tasks read as their header set. Transition history bodies are
+  plaintext: `CreateHistoryBodyReaderAsync` withholds them when the plan is `Unavailable`, never serves them as stored.
 - `InstanceData.Data` is the column as stored (tokens included). Decrypt only via
   `IInstanceDataProtector.UnprotectAsync` / `context.Instance.DecryptAsync`; never reintroduce a plaintext
   member; never write `InstancesData."Data"` outside `InstanceDataWriteService`. Prefix-driven, never schema-driven.
@@ -163,7 +173,7 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 ## Task / Action History (system functions)
 
 - `functions/tasks` returns the `InstanceTasks` journal; `functions/actions?taskId=` one row's
-  `InstanceActions` (`Instance:100039` / `Instance:100038`). Same `queryRoles` gate as state.
+  `InstanceActions` (`Instance:100039` / `Instance:100038`). Like state: no `queryRoles` read gate.
 - **Metadata only.** Never serve `Request`/`Response`/`InvocationResult` payloads; keep the SQL
   projection (`InstanceTaskHistoryRow`), never materialize the entity.
 - `InstanceActions` has no writer. Full guide: `docs/runtime/instance-task-and-action-history.md`.
@@ -176,6 +186,8 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - `roles` are enforced at discovery only, as for every transition type.
 - Execution gate: `WellKnownTransitionSpecification` (`Transition:100024`), keyed by
   `Workflow.IsWellKnownTransitionKey` (aliases AND configured custom keys).
+- Faulted admits the reserved `cancel` only (`IsCancelKey`): `GetActiveOrFaultedAsync`, then
+  `TryUnfaultIntoBusyAsync` after validation; a fault's late cleanup checks `FaultedAt`.
 - Full guide: `docs/domain/well-known-transitions.md`.
 
 ## `availableIn` (shared + cancel/updateData/exit)
@@ -202,18 +214,26 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - Every decision point takes the WHOLE role set; `ICallerRoleResolver.SingleRoleOf` is for cache scoping
   (`CallerScopeHash`) only. Never read `currentUser.Roles` directly — use `currentUser.ResolveCallerRoles(headers)`.
 - Batch: one evaluator per instance/schema; pass every surface the same `AuthorizationRequestContext`.
-- `queryRoles` is ANSWERED (by `authorize?queryRoles=true`), not enforced on read paths — do not add
+- `queryRoles` is ANSWERED (by `authorize?queryRoles=true`), not enforced on read paths (one exception: `functions/file` enforces it — keep that) — do not add
   the gate back. `authorize` decides queryRoles at the deepest active subflow leaf only (no chain AND; a parent restricts via `subFlow.overrides.states.<state>.queryRoles`); a child not created yet (`reason: instance-not-found`) makes the parent the leaf; `?ack=true` is the long-poll ack pre-flight.
 - The `queryRoles` gate reads the instance's OWN `CurrentState`, never `EffectiveState`.
 - `transition.roles` is not enforced at execution, by design — do not "fix" it. `cancel`/`exit` are
   parent-retained. Under `morph-idm` a non-blank `role` header replaces the service's answer.
+- `sub/instances/start` + `instances/{instance}/complete` carry `[SubEndpointGate(op)]` (Off by default); a valid
+  `x-vnext-runtime-token` admits before any grant. A runtime caller of them stamps last via `IRuntimeCallerSigner`;
+  never forward or log that header. Full guide: `docs/runtime/sub-endpoint-gate.md`.
+- Instance-call credential (SubFlow start, SubProcess/Start/DirectTrigger/Get* tasks): the mapping decides, blank included; only an ABSENT credential is filled from the caller. Never read blank as "not set"; never fill from baggage (`HttpTaskInvocation.ResolveInstanceCallCredential`). Full guide: `docs/domain/role-grant-authorization.md#caller-credential-on-instance-calls`.
+- `Workflow:HeaderExposure:Deny` (deny only, empty = no change) reduces EXPOSURE only: the transition record, history
+  read, `ScriptContext.Headers`, carried headers. Never reduce `TransitionExecutionContext.Headers`; a runtime read from a
+  script context uses `GetTransportHeadersAsDictionary`, never the script view. Full guide: `docs/runtime/header-exposure.md`.
 - Full guide: `docs/domain/role-grant-authorization.md`, `docs/domain/authorize-function.md`.
 
 ## Sync vs Async
 
 - `sync=true` blocks to completion; `sync=false` (default) returns `{ id, status }` for polling.
 - A flow/transition `executionType` (`S`/`A`) overrides `sync` (transition > flow > query); never for
-  runtime-internal calls (`SuppressResponseEnrichment`). Automatic continuations always run inline.
+  runtime-internal calls (`SuppressResponseEnrichment`). Automatic continuations always run inline, and
+  so does a cancel on a Faulted instance — never queue a job for a Faulted instance.
 - Runtime-generated child start and descended retry always use `sync=true`; the SubFlow proxy forwards in
   the parent's resolved mode (async stays async), only the legacy forward job uses `sync=true`.
 - A sync response never evaluates extensions; `IInstanceExtensionService` stays out of
@@ -267,6 +287,10 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - Applied by the public list + single GET endpoints and the GetInstances / GetInstance tasks (same- and cross-domain), via opt-in `ApplyRowSecurity` (`[JsonIgnore]`). GetInstanceData, view resolution, transitions and state/data/view/schema/master/history/`internal/*` read unfiltered — a documented known gap, not a boundary.
 - Full guide: `docs/domain/row-security.md`.
 
+## AI Agent state (`stateType: 6`) and MCP task (24)
+
+- `RunAgentStep` (65) leaves `TransitionExecutionContext.AgentDecision`; the Auto step picks the winner. Rule-less automatic transitions of an AiAgent state never fire without an in-hop decision (updateData, resume) — do not let them default. Agent tables are never included by a hot read path. Full guide: `docs/domain/ai-agent-state.md`, `docs/runtime/mcp-task.md`.
+
 ## Flow default version
 
 - A flow's `sys-version-registry` pointer caps floating version requests; `sys-*` and full versions bypass it, a bad pointer fails closed. Full guide: `docs/runtime/flow-default-version.md`.
@@ -291,7 +315,7 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   `HasActiveCorrelationForSameState` read `S` only — correct, not narrow; do not widen them to `P`.
 - `S`: completion → output mapping → `ResumePipelineAsync` from `ClearBusyOnResumeStep` (79).
   `P`: correlation complete, no parent resume. On resume failure the correlation is reverted in a new UoW.
-- Runtime child calls force `sync=true` and set `SuppressResponseEnrichment` (identity-only answer) —
+- Runtime child start and descended retry force `sync=true` (the proxy forward uses the parent's mode, § Sync vs Async); all set `SuppressResponseEnrichment` (identity-only answer) —
   never read attributes off a sub-start or forward response. A sync one still carries
   `currentState`/`effectiveState`, copied from the pipeline's instance — never a reload (`docs/runtime/execution-type.md`).
 - Completion window: child terminal while parent correlation open ⇒ state function shows parent transitions.
@@ -319,6 +343,8 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   (`docs/runtime/event-publish-modes.md#substate-changed-is-emitted-once-per-activation-episode`).
 - Never remove the explicit flush at creation in `InstanceCommandAppService` — it is the parent's only
   notification when the start transition targets the initial state.
+- `PrepareInstanceAsync` commits the creation (row, initial data, that flush) only on success and rolls it
+  back otherwise; never commit a failed result. Full guide: `docs/architecture/subflow-execution.md`.
 - `SubflowStateService` takes the per-sub-item lock; equal `ChangedAt` is re-applied, only older rejected.
 - Never add a correlation-first CAS before the parent load — write order stays P → C (40P01 otherwise).
 - Full guide: `docs/runtime/event-publish-modes.md`.
@@ -359,13 +385,14 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - `views[]` on states/transitions, first matching `IConditionMapping` rule wins; last rule-less entry
   is the fallback. `loadData: true` → instance data loaded with the view.
 - Transition `schemas[]` (rule-based, wins over `schema`): first match wins, declared but no match → 400 `Transition:100025`, none declared → accept — [function-contract-resolution § Transitions](../../docs/runtime/function-contract-resolution.md#transitions).
-- `context.Caller` (resolved caller roles): selection rules, plus auto rules / timer scripts on caller-driven hops and SubFlow output mappings (child settler); never task mappings or System hops. Provider failure: selection 503 / step fails / completion redelivered (`Authorization:110006`), never a fallback — `docs/runtime/script-caller-roles.md`.
+- `context.Caller` (resolved caller roles): selection rules, plus auto rules / timer scripts on caller-driven hops and SubFlow output mappings (child settler); never script task mappings or System hops (declarative task mappings have their own `user` variable — `docs/runtime/declarative-task-mappings.md`). Provider failure: selection 503 / step fails / completion redelivered (`Authorization:110006`), never a fallback — `docs/runtime/script-caller-roles.md`.
 
 ## TransitionExecutionContext
 
 - Built by `TransitionContextFactory` (workflow from `IComponentCacheStore`, instance from `GetActiveAsync`).
 - Inline hops reuse via `CreateFromPreloaded(previous.Workflow, previous.Instance)`; never carry a
-  tracked instance across post-commit, subflow callback or retry boundaries.
+  tracked instance across post-commit, subflow callback or retry boundaries. Sole exception: a sync start
+  hop takes the instance its request just created, attached Unchanged (`TryAttachCreatedAsync`), never detached.
 - `Cache` is cleared at Finalize; `Directives` accumulate mutations; payload overlays `input.Data?.Attributes`.
 - Full guide: `docs/architecture/inline-chain-context-reuse.md`.
 

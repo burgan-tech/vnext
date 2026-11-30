@@ -397,6 +397,20 @@ public static partial class WorkflowLogs
         string? error);
 
     /// <summary>
+    /// Logs when the master-schema preview at transition intake (vnext#1255) could not evaluate a
+    /// request and accepted it, leaving the verdict to the write funnel.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10276,
+        Level = LogLevel.Warning,
+        Message = "Master-schema intake preview skipped for instance {InstanceId} (schema {SchemaKey}); the write funnel validates instead")]
+    public static partial void IntakeMasterSchemaPreviewSkipped(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string? schemaKey);
+
+    /// <summary>
     /// Logs when the write funnel demoted a stale latest row (written by a concurrent
     /// transaction) under the FOR UPDATE lock before inserting the new head.
     /// </summary>
@@ -786,7 +800,8 @@ public static partial class WorkflowLogs
         this ILogger logger,
         Guid instanceId,
         string? errorCode,
-        string? errorMessage);
+        string? errorMessage,
+        Exception? cause);
 
     /// <summary>
     /// Logs when an instance has been successfully persisted as faulted.
@@ -843,6 +858,82 @@ public static partial class WorkflowLogs
         Guid instanceId);
 
     /// <summary>
+    /// Logs the exception of a task script that threw — an input/output mapping, a script task, a
+    /// cache key — with its stack trace, the same detail the incident keeps (vnext#1268).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10273,
+        Level = LogLevel.Error,
+        Message = "Task script failed. TaskKey={TaskKey}, TaskType={TaskType}, InstanceId={InstanceId}")]
+    public static partial void TaskScriptFailed(
+        this ILogger logger,
+        string taskKey,
+        string taskType,
+        Guid instanceId,
+        Exception exception);
+
+    /// <summary>
+    /// Logs the exception of a transition mapping that threw while an instance was being started:
+    /// the start answers with the error and records no incident, so the log is where its stack trace
+    /// goes (vnext#1268).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10269,
+        Level = LogLevel.Error,
+        Message = "Start transition mapping failed. Workflow={WorkflowKey}, TransitionKey={TransitionKey}, InstanceId={InstanceId}")]
+    public static partial void StartTransitionMappingFailed(
+        this ILogger logger,
+        string workflowKey,
+        string transitionKey,
+        Guid instanceId,
+        Exception exception);
+
+    /// <summary>
+    /// Logs the exception of a condition script that threw. An automatic-transition rule that fails
+    /// counts as not satisfied and records no incident, so the log is where its stack trace goes
+    /// (vnext#1268).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10270,
+        Level = LogLevel.Error,
+        Message = "Condition script failed. InstanceId={InstanceId}, TransitionKey={TransitionKey}")]
+    public static partial void ConditionScriptFailed(
+        this ILogger logger,
+        Guid instanceId,
+        string? transitionKey,
+        Exception exception);
+
+    /// <summary>
+    /// Logs that a hop failed inside <c>CreateTransitionRecordStep</c> — its mapping, its data write or the
+    /// master-schema check — before its transition record was saved, and that the record was saved
+    /// unfinished so retry can re-run the hop (vnext#1252).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10271,
+        Level = LogLevel.Information,
+        Message = "Transition {TransitionKey} failed before its record was saved; record {TransitionRecordId} kept open for retry. InstanceId={InstanceId}")]
+    public static partial void FailedTransitionRecorded(
+        this ILogger logger,
+        Guid instanceId,
+        string transitionKey,
+        Guid transitionRecordId);
+
+    /// <summary>
+    /// Logs that the open record of a hop that failed inside <c>CreateTransitionRecordStep</c> could not be
+    /// saved. The hop still faults the instance; retry then finds no open record (<c>Instance:100028</c>) and
+    /// the reserved cancel is the way out (vnext#1252).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10272,
+        Level = LogLevel.Warning,
+        Message = "The record of failed transition {TransitionKey} could not be saved; retry will not find it. InstanceId={InstanceId}")]
+    public static partial void FailedTransitionRecordNotSaved(
+        this ILogger logger,
+        Guid instanceId,
+        string transitionKey,
+        Exception exception);
+
+    /// <summary>
     /// Logs when task input mapping/handler fails.
     /// </summary>
     [LoggerMessage(
@@ -869,6 +960,155 @@ public static partial class WorkflowLogs
         string taskType,
         Guid instanceId,
         string errorMessage);
+
+    /// <summary>
+    /// Logs when a declarative task mapping (the binding's <c>input</c> or <c>output</c> block) fails: a path that
+    /// cannot be written, an expression that throws, an unsupported input surface, or caller roles that could not be
+    /// resolved for <c>user</c>. The task fails through the same error-boundary path as a failed script mapping.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10281,
+        Level = LogLevel.Error,
+        Message = "Task declarative mapping failed. TaskKey={TaskKey}, TaskType={TaskType}, Phase={Phase}, InstanceId={InstanceId}, Error={ErrorMessage}")]
+    public static partial void TaskDeclarativeMappingFailed(
+        this ILogger logger,
+        string taskKey,
+        string taskType,
+        string phase,
+        Guid instanceId,
+        string errorMessage);
+
+    /// <summary>
+    /// Logs when a transition's declarative <c>output</c> block fails (an expression that throws, a path that cannot be
+    /// written, a block that does not build, caller roles that could not be resolved for <c>user</c>). The transition
+    /// fails with the same error a failing <c>transitions[].mapping</c> script returns; a block has no exception, so
+    /// this line is its counterpart of the script's stack trace (incident <c>FailureCause</c> /
+    /// <c>StartTransitionMappingFailed</c>).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10277,
+        Level = LogLevel.Error,
+        Message = "Transition declarative output mapping failed. Workflow={WorkflowKey}, TransitionKey={TransitionKey}, InstanceId={InstanceId}, Error={ErrorMessage}")]
+    public static partial void TransitionDeclarativeOutputFailed(
+        this ILogger logger,
+        string workflowKey,
+        string transitionKey,
+        Guid instanceId,
+        string errorMessage);
+
+    /// <summary>
+    /// Logs when a SubFlow state's declarative <c>input</c> block fails (an expression that throws, a path that cannot be
+    /// written, a block that does not build, <c>tags</c> that is not an array of strings, caller roles that could not be
+    /// resolved for <c>user</c>). The SubFlow start fails before any child is created, with the same error a failing
+    /// <c>subFlow.mapping</c> InputHandler returns; a block has no exception, so this line is its counterpart of the
+    /// script's stack trace.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10278,
+        Level = LogLevel.Error,
+        Message = "SubFlow declarative input mapping failed. Workflow={WorkflowKey}, StateKey={StateKey}, SubFlowKey={SubFlowKey}, InstanceId={InstanceId}, Error={ErrorMessage}")]
+    public static partial void SubFlowDeclarativeInputFailed(
+        this ILogger logger,
+        string workflowKey,
+        string stateKey,
+        string subFlowKey,
+        Guid instanceId,
+        string errorMessage);
+
+    /// <summary>
+    /// Logs when a SubFlow state's declarative <c>output</c> block fails (an expression that throws, a path that cannot
+    /// be written, a block that does not build, a select without <c>into</c> that is not an object, <c>user</c> roles
+    /// read with no child settler). The result is the error a failing <c>subFlow.mapping</c> OutputHandler returns
+    /// (<c>SubFlowOutputMappingFailed</c>): the completion path faults the parent, the fault path logs and settles. A
+    /// block has no exception, so this line is its counterpart of the script's stack trace. A caller-role provider
+    /// failure is not logged here: it is transient (redelivered on completion).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10279,
+        Level = LogLevel.Error,
+        Message = "SubFlow declarative output mapping failed. Workflow={WorkflowKey}, StateKey={StateKey}, SubFlowKey={SubFlowKey}, InstanceId={InstanceId}, Error={ErrorMessage}")]
+    public static partial void SubFlowDeclarativeOutputFailed(
+        this ILogger logger,
+        string workflowKey,
+        string stateKey,
+        string subFlowKey,
+        Guid instanceId,
+        string errorMessage);
+
+    /// <summary>
+    /// Logs when a function's <c>output</c> — the <c>IOutputHandler</c> script or the declarative block — fails while
+    /// the response is built. The call answers <c>ExtensionExecutionFailed</c>. <paramref name="exception"/> is the
+    /// script's exception (or the block's thrown one); null for a block failure reported as a result.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10280,
+        Level = LogLevel.Error,
+        Message = "Function '{FunctionKey}' output mapping failed. Domain={Domain}, InstanceId={InstanceId}, Error={ErrorMessage}")]
+    public static partial void FunctionOutputMappingFailed(
+        this ILogger logger,
+        string functionKey,
+        string domain,
+        Guid? instanceId,
+        string errorMessage,
+        Exception? exception);
+
+    /// <summary>
+    /// Logs when a declarative task mapping skips an entry because its source is missing (RF-1): a <c>select</c> path
+    /// that reads nothing, or a <c>set</c> expression that reads through a missing intermediate. Carries the path or
+    /// <c>set</c> key, never the value. The mapping continues; nothing is written for that entry.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10282,
+        Level = LogLevel.Debug,
+        Message = "Task declarative mapping entry skipped: missing source. TaskKey={TaskKey}, Phase={Phase}, Path={Path}, Reason={Reason}")]
+    public static partial void TaskDeclarativeMappingEntrySkipped(
+        this ILogger logger,
+        string taskKey,
+        string phase,
+        string path,
+        string reason);
+
+    /// <summary>
+    /// Logs when a resource-lock key labelled <c>dynamicExpresso</c> did not evaluate as an expression but ran as a
+    /// C# script — the meaning such a key had before the label was honoured. Kept for compatibility; relabel the
+    /// script with a file location, or rewrite it as an expression.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10283,
+        Level = LogLevel.Warning,
+        Message = "Resource lock key labelled dynamicExpresso ran as a C# script. TransitionKey={TransitionKey}, ExpressionError={ExpressionError}")]
+    public static partial void ResourceLockKeyExpressionRanAsScript(
+        this ILogger logger,
+        string transitionKey,
+        string expressionError);
+
+    /// <summary>
+    /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent
+    /// decision) labelled <c>dynamicExpresso</c> did not evaluate as an expression but ran as a C# script — the meaning
+    /// such a script had before the label was honoured. Kept for compatibility; relabel the script with a file
+    /// location, or rewrite it as an expression.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10274,
+        Level = LogLevel.Warning,
+        Message = "Script labelled dynamicExpresso ran as a C# script. Slot={Slot}, ExpressionError={ExpressionError}")]
+    public static partial void ScriptLabelledDynamicExpressoRanAsScript(
+        this ILogger logger,
+        string slot,
+        string expressionError);
+
+    /// <summary>
+    /// Logs when a Dynamic Expresso key expression (CacheAside <c>key</c>, function cache <c>keyExpression</c> /
+    /// <c>generationKeyExpression</c>, resource-lock <c>keyExpression</c>) fails to compile or evaluate, or cannot read the
+    /// caller's roles. The key's site decides what the failure means.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10275,
+        Level = LogLevel.Warning,
+        Message = "Dynamic Expresso value evaluation failed: {Reason}")]
+    public static partial void DynamicExpressoValueEvaluationFailed(
+        this ILogger logger,
+        string reason);
 
     /// <summary>
     /// Logs when task envelope creation fails.
@@ -1079,12 +1319,13 @@ public static partial class WorkflowLogs
         this ILogger logger, string taskKey, long duration);
 
     /// <summary>
-    /// Business failure with no ErrorBoundary; the flow continues through auto-transitions.
+    /// Business failure with no ErrorBoundary at any level; unhandled, so the transition faults
+    /// with an incident (vnext#1257).
     /// </summary>
     [LoggerMessage(
         EventId = 10242,
         Level = LogLevel.Debug,
-        Message = "Task {TaskKey} failed with business error but no ErrorBoundary defined. Flow will continue with auto-transitions.")]
+        Message = "Task {TaskKey} failed with business error and no ErrorBoundary is defined. The failure is unhandled; the transition will fault.")]
     public static partial void TaskBusinessFailureWithoutBoundary(
         this ILogger logger, string taskKey);
 
@@ -1952,6 +2193,21 @@ public static partial class WorkflowLogs
         Guid correlationId,
         Guid parentInstanceId,
         string resolvedVersion,
+        string reason);
+
+    /// <summary>
+    /// Logs when the creation state a cross-domain SubFlow child reported on its start response could not
+    /// be applied to the parent. The child start itself succeeded; the parent keeps projecting its own
+    /// SubFlow state until the child next publishes.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40999,
+        Level = LogLevel.Warning,
+        Message = "SubFlow {SubInstanceId} creation state from the start response not applied to parent {ParentInstanceId}: {Reason}")]
+    public static partial void SubFlowCreationStateFromResponseFailed(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
         string reason);
 
     /// <summary>
@@ -3126,6 +3382,48 @@ public static partial class WorkflowLogs
         string? nextTransition);
 
     /// <summary>
+    /// Logs when the client of a transition request disconnected (its request token was cancelled)
+    /// while the run kept going on its own run token, so the committed work was finished instead of
+    /// stranding the instance Busy.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10265,
+        Level = LogLevel.Information,
+        Message = "Transition {TransitionKey} on instance {InstanceId} continued after the client disconnected")]
+    public static partial void TransitionContinuedAfterClientDisconnect(
+        this ILogger logger,
+        Guid instanceId,
+        string transitionKey);
+
+    /// <summary>
+    /// Logs when the client of a start request disconnected (its request token was cancelled) while the
+    /// run kept going on its own run token, so the started instance was not stranded Busy.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10266,
+        Level = LogLevel.Information,
+        Message = "Start of flow {Flow} (instance {InstanceId}) continued after the client disconnected")]
+    public static partial void InstanceStartContinuedAfterClientDisconnect(
+        this ILogger logger,
+        string flow,
+        Guid instanceId);
+
+    /// <summary>
+    /// Logs when the caller of a Busy-owning entry that is neither a plain start nor a keyed transition
+    /// (event delivery, retry, long-poll acknowledge, child cancel, a SubFlow relay callback) disconnected
+    /// while the run kept going on its own run token, so the instance was not stranded Busy.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10267,
+        Level = LogLevel.Information,
+        Message = "{Action} on flow {Flow} (instance {Instance}) continued after the client disconnected")]
+    public static partial void RunContinuedAfterClientDisconnect(
+        this ILogger logger,
+        string action,
+        string flow,
+        string? instance);
+
+    /// <summary>
     /// Logs when a distributed resource lock TTL is successfully extended.
     /// </summary>
     [LoggerMessage(
@@ -3753,6 +4051,43 @@ public static partial class WorkflowLogs
         string? errorCode,
         string? reason);
 
+    /// <summary>
+    /// Logs a Dapr-triggered endpoint delivery that did not come from this domain's own sidecar.
+    /// Under LogOnly the request is still served, so the entry reads "would reject".
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40996,
+        Level = LogLevel.Warning,
+        Message = "Dapr local delivery check failed (mode {Mode}; Enforce rejects, LogOnly would reject and still serves). Verdict: {Verdict}, Path: {Path}, RemoteAddress: {RemoteAddress}, CallerAppId: {CallerAppId}")]
+    public static partial void DaprLocalDeliveryRejected(
+        this ILogger logger,
+        string mode,
+        string verdict,
+        string? path,
+        string? remoteAddress,
+        string? callerAppId);
+
+    /// <summary>
+    /// Logs, per guarded request, that a configuration reload put the Dapr local-delivery guard into
+    /// Enforce mode without an app API token file, so the request is rejected. At startup the same
+    /// combination fails validation instead.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40997,
+        Level = LogLevel.Error,
+        Message = "Dapr local delivery guard is in Enforce mode but no app API token is configured (Workflow:RuntimeCaller:AppApiTokenFile); every Dapr-triggered delivery will be rejected")]
+    public static partial void DaprLocalDeliveryEnforcedWithoutToken(this ILogger logger);
+
+    /// <summary>
+    /// Logs once at startup that the Dapr local-delivery guard runs in LogOnly mode without an app API
+    /// token, so per-request checks are not reported until a token is configured.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40998,
+        Level = LogLevel.Information,
+        Message = "Dapr local delivery guard runs in LogOnly mode without a configured app API token (Workflow:RuntimeCaller:AppApiTokenFile); per-request checks are not reported until a token is set")]
+    public static partial void DaprLocalDeliveryLogOnlyWithoutToken(this ILogger logger);
+
     #endregion
 
     #region Authorization (authorize / permissions)
@@ -3814,6 +4149,99 @@ public static partial class WorkflowLogs
         this ILogger logger,
         string domain,
         string workflow);
+
+    /// <summary>
+    /// Logs at host start which runtime-caller key signs this host's runtime-internal calls (vnext#1265).
+    /// Operators compare the key id across the Orchestration, Execution and Inbox hosts of every
+    /// domain before turning the sub-endpoint gate on. Never logs key material.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 50047,
+        Level = LogLevel.Information,
+        Message = "Runtime-caller identity loaded. ActiveKeyId: {KeyId}, Keys: {KeyCount}")]
+    public static partial void RuntimeCallerIdentityLoaded(this ILogger logger, string keyId, int keyCount);
+
+    /// <summary>
+    /// Logs at host start that no runtime-caller key ring is configured: this host sends its
+    /// runtime-internal calls unsigned, and a gated peer in <c>Enforce</c> refuses them.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 50048,
+        Level = LogLevel.Information,
+        Message = "Runtime-caller identity not configured; runtime-internal calls are sent unsigned")]
+    public static partial void RuntimeCallerIdentityNotConfigured(this ILogger logger);
+
+    /// <summary>
+    /// Logs at every start of a host that runs flow scripts and holds a runtime-caller key ring or a
+    /// Dapr app API token file with the script sandbox off, under the explicit
+    /// <c>AllowWithoutScriptSandbox</c> bypass: any flow script on this host can read the file (the key
+    /// ring mints runtime calls for every domain sharing it).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 50049,
+        Level = LogLevel.Critical,
+        Message = "A runtime-caller key ring or Dapr app API token file is loaded on a host that runs flow scripts with the script sandbox disabled (Workflow:RuntimeCaller:AllowWithoutScriptSandbox=true); an unsandboxed script can read these files")]
+    public static partial void RuntimeCallerKeyRingWithoutScriptSandbox(this ILogger logger);
+
+    /// <summary>
+    /// Logs a call the sub-endpoint gate refused in <c>Enforce</c> (vnext#1265). <paramref name="reason"/> is
+    /// why the grants did not admit the caller (<c>grant_denied</c> or <c>roles_unavailable</c>);
+    /// <paramref name="tokenReason"/> is the token verdict (<c>missing</c>, <c>malformed</c>,
+    /// <c>unknown_key</c>, <c>bad_signature</c>, <c>clock_skew</c>). The caller domain and class come from
+    /// the token and are <c>-</c> unless its signature verified. <paramref name="instanceId"/> is the parent
+    /// instance of a <c>complete</c> call (<c>-</c> for sub-start), the one to re-drive by hand. The token, the
+    /// key and the caller's roles are never logged.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 50050,
+        Level = LogLevel.Warning,
+        Message = "Sub-endpoint gate refused {Operation} on {Domain}/{Workflow}, instance {InstanceId}. Reason: {Reason}, CallerClass: {CallerClass}, CallerDomain: {CallerDomain}, TokenReason: {TokenReason}")]
+    public static partial void SubEndpointGateRefused(
+        this ILogger logger,
+        string operation,
+        string domain,
+        string workflow,
+        string instanceId,
+        string reason,
+        string callerClass,
+        string callerDomain,
+        string tokenReason);
+
+    /// <summary>
+    /// Logs a call the sub-endpoint gate would have refused but admitted because the mode is
+    /// <c>Observe</c>; same fields as <see cref="SubEndpointGateRefused"/>. A runtime call here (a caller
+    /// class other than <c>-</c>, or <paramref name="tokenReason"/> <c>missing</c> from a peer known to sign)
+    /// blocks the move to <c>Enforce</c>.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 50051,
+        Level = LogLevel.Warning,
+        Message = "Sub-endpoint gate would refuse {Operation} on {Domain}/{Workflow}, instance {InstanceId} (Observe). Reason: {Reason}, CallerClass: {CallerClass}, CallerDomain: {CallerDomain}, TokenReason: {TokenReason}")]
+    public static partial void SubEndpointGateWouldRefuse(
+        this ILogger logger,
+        string operation,
+        string domain,
+        string workflow,
+        string instanceId,
+        string reason,
+        string callerClass,
+        string callerDomain,
+        string tokenReason);
+
+    /// <summary>
+    /// Logs an Inbox forward the Orchestration's sub-endpoint gate refused (403 <c>Authorization:110001</c>).
+    /// Unlike every other 4xx it is redelivered, so a key-ring rollout gap delays a completion instead of
+    /// dropping it; after the inbox's retry budget it is dead-lettered and can be replayed.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 50052,
+        Level = LogLevel.Warning,
+        Message = "Inbox forward {Method} {Route} for instance {InstanceId} refused by the sub-endpoint gate; will re-deliver")]
+    public static partial void InboxForwardRefusedByGate(
+        this ILogger logger,
+        string method,
+        string route,
+        Guid instanceId);
 
     #endregion
 
@@ -3960,7 +4388,7 @@ public static partial class WorkflowLogs
     /// </summary>
     /// <remarks>
     /// Currently unreachable: the task engine reports a continue-style boundary outcome as a result
-    /// with no boundary action attached (<c>TasksExecutionResult.SuccessWithFailedTasks</c>), so the
+    /// with no boundary action attached (<c>TasksExecutionResult.HandledFailure</c>), so the
     /// pipeline step never enters the branch that would record an informational incident. Kept for
     /// the day that changes.
     /// </remarks>
@@ -4241,6 +4669,61 @@ public static partial class WorkflowLogs
     public static partial void DataFunctionEtagNotModified(
         this ILogger logger,
         string instance);
+
+    /// <summary>
+    /// Logs when an instance with an active SubFlow answered 304: the parent part of the composed
+    /// ETag matched and the child's data function answered 304 to the child part.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20520,
+        Level = LogLevel.Debug,
+        Message = "Data function ETag unchanged for instance {Instance} and its active SubFlow {SubFlowInstanceId}; returning 304")]
+    public static partial void DataFunctionSubFlowEtagNotModified(
+        this ILogger logger,
+        string instance,
+        Guid subFlowInstanceId);
+
+    /// <summary>
+    /// Logs when the data function could not read its active SubFlow child's data; the parent's data
+    /// is served with an empty extensions block and no ETag.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20521,
+        Level = LogLevel.Warning,
+        Message = "Data function for instance {Instance} could not read its active SubFlow {SubFlowInstanceId}: {Error}; serving without extensions and ETag")]
+    public static partial void DataFunctionSubFlowReadFailed(
+        this ILogger logger,
+        string instance,
+        Guid subFlowInstanceId,
+        string? error);
+
+    /// <summary>
+    /// Logs that the reserved cancel took over a Faulted instance: unfaulted it into Busy, resolved its open
+    /// incidents and closed the failed hop's open records, in one transaction (vnext#1252).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20522,
+        Level = LogLevel.Information,
+        Message = "Faulted instance {InstanceId} taken over by cancel; {ResolvedIncidents} incident(s) resolved, {ClosedTransitions} open transition record(s) closed")]
+    public static partial void FaultedInstanceTakenOverForCancel(
+        this ILogger logger,
+        Guid instanceId,
+        int resolvedIncidents,
+        int closedTransitions);
+
+    /// <summary>
+    /// Logs that a fault's cleanup arrived after the instance had left that fault — a retry or the reserved
+    /// cancel took it over, or it faulted again — so its jobs and resource locks were left alone (vnext#1252).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20523,
+        Level = LogLevel.Information,
+        Message = "Cleanup of the fault at {FaultedAt:O} skipped for instance {InstanceId}: it is no longer in that fault (status {Status})")]
+    public static partial void StaleFaultCleanupSkipped(
+        this ILogger logger,
+        Guid instanceId,
+        DateTime faultedAt,
+        string status);
 
     #endregion
 
@@ -5894,6 +6377,74 @@ public static partial class WorkflowLogs
         string componentType,
         string member,
         string message);
+
+    #endregion
+    #region AI Agent (30xxx, issue #1105)
+
+    /// <summary>An agent run started on an AiAgent state entry.</summary>
+    [LoggerMessage(EventId = 30001, Level = LogLevel.Information,
+        Message = "Agent run {RunId} started: agent {AgentKey}@{AgentVersion}, state {State}, instance {InstanceId}, provider {Provider}")]
+    public static partial void AgentRunStarted(this ILogger logger, Guid runId, string agentKey, string agentVersion, string state, Guid instanceId, string provider);
+
+    /// <summary>An agent run finished with a final answer.</summary>
+    [LoggerMessage(EventId = 30002, Level = LogLevel.Information,
+        Message = "Agent run {RunId} completed for instance {InstanceId} in {DurationMs} ms: {Iterations} iteration(s), {ToolCalls} tool call(s), {TotalTokens} token(s)")]
+    public static partial void AgentRunCompleted(this ILogger logger, Guid runId, Guid instanceId, long durationMs, int iterations, int toolCalls, int totalTokens);
+
+    /// <summary>An agent run did not produce a final answer.</summary>
+    [LoggerMessage(EventId = 30003, Level = LogLevel.Warning,
+        Message = "Agent run {RunId} for instance {InstanceId} ended {Status}: {Reason}")]
+    public static partial void AgentRunFailed(this ILogger logger, Guid runId, Guid instanceId, string status, string reason);
+
+    /// <summary>The agent called a tool.</summary>
+    [LoggerMessage(EventId = 30004, Level = LogLevel.Debug,
+        Message = "Agent run {RunId} tool {ToolName} ({Kind}) finished {Status} in {DurationMs} ms")]
+    public static partial void AgentToolInvoked(this ILogger logger, Guid runId, string toolName, string kind, string status, long durationMs);
+
+    /// <summary>An agent decision was resolved.</summary>
+    [LoggerMessage(EventId = 30005, Level = LogLevel.Information,
+        Message = "Agent run {RunId} decision for instance {InstanceId} in state {State}: {Selected} (source {Source})")]
+    public static partial void AgentDecisionResolved(this ILogger logger, Guid runId, Guid instanceId, string state, string? selected, string source);
+
+    /// <summary>An agent run resumed an existing conversation.</summary>
+    [LoggerMessage(EventId = 30006, Level = LogLevel.Debug,
+        Message = "Agent session {ScopeKey} resumed with {MessageCount} message(s)")]
+    public static partial void AgentSessionResumed(this ILogger logger, string scopeKey, int messageCount);
+
+    /// <summary>An agent conversation was reset.</summary>
+    [LoggerMessage(EventId = 30007, Level = LogLevel.Information,
+        Message = "Agent session {ScopeKey} reset: {Reason}")]
+    public static partial void AgentSessionReset(this ILogger logger, string scopeKey, string reason);
+
+    /// <summary>A concurrent writer updated a cross-instance session first.</summary>
+    [LoggerMessage(EventId = 30008, Level = LogLevel.Warning,
+        Message = "Agent session {ScopeKey} was written concurrently; attempt {Attempt}")]
+    public static partial void AgentSessionConflict(this ILogger logger, string scopeKey, int attempt);
+
+    /// <summary>A session exceeded its byte budget and lost its oldest turns.</summary>
+    [LoggerMessage(EventId = 30009, Level = LogLevel.Information,
+        Message = "Agent session {ScopeKey} trimmed from {FromMessages} to {ToMessages} message(s) ({SizeBytes} bytes)")]
+    public static partial void AgentSessionTrimmed(this ILogger logger, string scopeKey, int fromMessages, int toMessages, int sizeBytes);
+
+    /// <summary>Two tools resolved to the same name; the later one is skipped.</summary>
+    [LoggerMessage(EventId = 30010, Level = LogLevel.Warning,
+        Message = "Agent {AgentKey}: tool name {ToolName} collides with an earlier tool and is skipped")]
+    public static partial void AgentToolNameCollision(this ILogger logger, string agentKey, string toolName);
+
+    /// <summary>An MCP call failed.</summary>
+    [LoggerMessage(EventId = 30012, Level = LogLevel.Warning,
+        Message = "MCP {Operation} on task {TaskKey} failed: {Reason}")]
+    public static partial void McpCallFailed(this ILogger logger, string operation, string taskKey, string reason);
+
+    /// <summary>A rule-mode decision was recorded by the automatic-transition step.</summary>
+    [LoggerMessage(EventId = 30013, Level = LogLevel.Debug,
+        Message = "Agent rules-mode decision for instance {InstanceId} in state {State}: {Selected}")]
+    public static partial void AgentRulesDecisionRecorded(this ILogger logger, Guid instanceId, string state, string? selected);
+
+    /// <summary>An agent session could not be read and starts over.</summary>
+    [LoggerMessage(EventId = 30014, Level = LogLevel.Warning,
+        Message = "Agent session {ScopeKey} could not be read ({Reason}); starting a new conversation")]
+    public static partial void AgentSessionUnreadable(this ILogger logger, string scopeKey, string reason);
 
     #endregion
 }

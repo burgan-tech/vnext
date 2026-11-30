@@ -25,7 +25,10 @@ describe the stable mental model, boundaries, failure modes, and change-safety r
 | [Unit tests: always green](testing/unit-tests.md) | The zero-failure rule for `test/` on every PR, the required `Unit Tests` check, how to reproduce it locally, the outage-only switch. |
 | [Testing](testing/integration-testing.md) | How a runtime change is verified end to end: policy, sibling repos, local runtime, `VNEXT_BASE_URL`, scenario/index obligations, Aether local feed, Helm parity. |
 | [Observability verification](testing/observability-verification.md) | How a locally exercised change is confirmed through the MCP servers: traps, fallbacks when a server is down, OpenObserve query mechanics, the `postgres` connect timeout. |
+| [Local environment](runtime/local-environment.md) | Agent runbook for bringing up a domain locally: offsets, co-hosting, `wf` publishing, system flows through the init container. |
 | Integration — [FanOutTask (Forge)](integration/forge-fanout-task-implementation.md), [Field protection (vnext-docs + Forge)](integration/field-protection-consumer-revision.md) | Implementation specs for consumer products (Forge Studio, CLI, SDKs) that build against runtime features; the handoff-document [convention](integration/README.md). |
+| [Header Exposure](runtime/header-exposure.md) | `Workflow:HeaderExposure:Deny`: request header names kept out of transition history and every script/mapping context, while the runtime's own role, identity and credential reads keep the request as it arrived. |
+| [Database Connection Roles](runtime/database-connection-roles.md) | `ConnectionStrings:Inbox` / `Outbox` / `Migrator`: an optional per-host connection string that replaces `ConnectionStrings:Default` for that process, falling back to `Default`; works with one shared Vault secret. |
 | [Correlation and Tracing](runtime/correlation-and-tracing.md) | Tracing/correlation contract of the runtime: carriers (`traceparent`, trace lane anchor, activation episode, `X-Request-Id`, `X-Correlation-Id`), the APISIX gateway contract and per-job trace continuation. |
 
 ## Reading Path
@@ -94,6 +97,12 @@ describe the stable mental model, boundaries, failure modes, and change-safety r
 55. Read [Multi-Domain Hosting](runtime/multi-domain-hosting.md) before running several domains on one runtime set (`APP_DOMAINS`, `run-docker.sh up <primary> --with …`) or before changing how the runtime decides which domain it is serving. Covers the primary/co-hosted configuration, the `DomainScope` and who opens it, in-process calls between co-hosted domains, discovery registration per hosted domain, per-app consumer groups, the database layout (co-hosted domains in `<domain>_`-prefixed schemas, primary and single domain unchanged, shared `sys_queues`/`sys_metrics`), migration per domain and the known limits.
 56. Read [Flow Default Version](runtime/flow-default-version.md) before changing how a floating flow version request (`latest`, `2`, `2.1`) is resolved, the `sys-version-registry` pointer contract, or its write guard and cache invalidation. Covers pin modes, the resolution table, error codes `Instance:100051`/`100052`/`100053`, telemetry and the pilot runbooks.
 57. Read [Multi-Schema EF Core Model](runtime/multi-schema-model.md) before changing `WorkflowDbContext`'s model, `SchemaAwareModelCacheKeyFactory`, the unit-of-work DbContext options, or how a command reaches a flow's schema. Covers the runtime placeholder model vs the per-schema migration model, why one model per schema overflowed EF Core's internal cache (measured), why migrations are unaffected, and the span-tag interceptor that keeps the real schema in traces.
+58. Read [AI Agent State](domain/ai-agent-state.md) before authoring or changing a `stateType: 6` state, a `sys-agents` component or the agent step (order 65). Covers the inline tool kinds, candidates and the "when" text order, the three decision modes and the fallback, how the in-hop decision reaches the automatic-transition step (and why nothing fires without one), the four tables and the per-entry database cost, encrypted sessions, the `agent-runs` function, dry-run, configuration and the Faz 1 limits.
+59. Read [MCP Task](runtime/mcp-task.md) before authoring or changing a task type `24` — the config, the allowed-host and `secretRef` rules, the result shapes and status codes, and why it runs only on the orchestration host.
+60. Read [Sub-Endpoint Gate and the Runtime-Caller Token](runtime/sub-endpoint-gate.md) before changing `sub/instances/start` or `instances/{instance}/complete`, adding a runtime-to-runtime call, or gating another runtime-internal endpoint. Covers why a role-only gate strands parents (the identity-less Inbox backup, the cross-domain completion with no backup), the route-bound HMAC token and its mounted key ring, the always-on ingress strip, Off / Observe / Enforce, and the per-environment enable order.
+61. Read [Declarative Task Mappings](runtime/declarative-task-mappings.md) before authoring or changing a task binding's `input` / `output` blocks (`select` / `into` / `set`) — the variables (`data`, `input`, `instance`, `now`, `user`, `task`, `config`, `result`) and `urlEncode`, input targets as fields of the task's own `config` (URL from configuration), missing-value and ordering rules, and the `dynamicExpresso` mapping publish warning.
+
+
 ### Historical records (not current contracts)
 
 Kept for archaeology; read the canonical page linked from each before relying on anything in them.
@@ -129,7 +138,7 @@ Common commands:
 ```bash
 dotnet restore
 dotnet build
-dotnet test
+dotnet test test/BBT.Workflow.Domain.Tests -c Release   # one project at a time (testing/unit-tests.md)
 ```
 
 API hosts:

@@ -1,0 +1,7 @@
+{
+  "releaseNote": {
+    "summary": "A SubFlow start writes the child's resolved version to its correlation row once instead of twice.",
+    "breaking": false,
+    "docs": []
+  }
+}

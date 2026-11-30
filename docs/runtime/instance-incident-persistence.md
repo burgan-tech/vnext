@@ -57,15 +57,18 @@ the one-line imperatives.
   script's `Stage` mutation, which a faulting run should not persist) and wraps the save in
   try/catch so the step still fails with the original task error. The fallback branch stays: it is
   the only recorder for pipeline errors with no task error (`ResourceLockConflict`,
-  `TransitionChainDepthExceeded`, policy/schema failures), for
-  `ExecutionErrors.UnhandledNonBlockingTaskFailures`, and for the low-probability failed-save path.
+  `TransitionChainDepthExceeded`, policy/schema failures) and for the low-probability failed-save path.
+  A task that fails with **no boundary at any level** takes the unhandled path above: the engine
+  returns it with its `TaskError` and no `BoundaryAction`, so the step records the incident and the
+  instance faults (vnext#1257; before, it came back error-less and the step read it as success).
   Pinned by `TaskStepIncidentPersistenceTests`.
 - **`Handle`'s `ShouldContinue` branch is unreachable from the task steps.**
   `TaskExecutionEngine.ConvertActionResult` returns a continue-style outcome as
-  `TasksExecutionResult.SuccessWithFailedTasks`, which carries **no** boundary action, so the step's
+  `TasksExecutionResult.HandledFailure`, which carries **no** boundary action, so the step's
   `BoundaryAction != null` guard is false and `Handle` is never called for `ignore`/`log`. The
-  measured (and confirmed-correct) behaviour is therefore "no incident, and the rest of the hook is
-  skipped". Left in place so the intended semantics stay expressed.
+  behaviour is therefore "no incident; `TaskCoordinator` runs the remaining tasks of the hook and
+  the hook completes" (vnext#1257 — before, the rest of the hook was skipped). Left in place so the
+  intended semantics stay expressed.
 - **Resolve is set-based.** `Instance.ResolveOpenIncidents()` closes EVERY unresolved row on the
   materialized aggregate and recomputes the flag from that same snapshot; there is deliberately no
   single-row API to pick wrongly. One failure can leave more than one open row (a job-timeout
@@ -85,8 +88,68 @@ the one-line imperatives.
   **commit before** `ExecuteRetryAsync`, because the pipeline's `GetActiveAsync` rejects a faulted
   instance. Pinned by
   `InstanceIncidentPersistenceTests.TryUnfaultAsync_FlipsFaultedToActiveAndLeavesNothingForAnAmbientCommitToOverwrite`.
+- **A fault written on a reload is mirrored onto the run's own copy** (vnext#1252). The pipeline
+  faults a reload in a `RequiresNew` unit of work, so the aggregate the run returns still said Busy — or
+  Active for an `updateData` or a `cancel`, which flip nothing in memory — and the sync response, built
+  from it, answered `"status": "A"` for a Faulted instance. `MarkInstanceFaultedAsync` now copies the
+  persisted status columns onto it (`Instance.MirrorPersistedFault`, no events) and aligns its change
+  tracker (`IInstanceRepository.AcceptPersistedStatusAsync`), so the run's commit cannot write a stale
+  status over the fault. The same alignment follows the reserved cancel's takeover of a Faulted instance
+  ([Well-Known Transitions](../domain/well-known-transitions.md#cancel-on-a-faulted-instance)). Pinned by
+  `InstanceIncidentPersistenceTests.MirroringThePersistedFault_LeavesTheCopyNothingToWrite` and
+  `…ACancelTakeoverAlignedOnTheCopy_IsNotWrittenOverAFaultThatFollows`.
+- **A hop that fails before its record is saved still leaves a record for retry** (vnext#1252).
+  `CreateTransitionRecordStep` runs the mapping, the key check and the data write (with the
+  master-schema check) before it saves the transition record. When one of them fails, it saves the
+  record unfinished first, then lets the failure travel on to the fault, so `retry` finds the hop
+  instead of answering `Instance:100028`. Only for hops retry can re-run: manual by definition, not an
+  error-boundary hop, not a retry's own re-run (its original record is still open), not `history: none`.
+  The save is best effort: when it fails, `FailedTransitionRecordNotSaved` (10272) is logged, retry still
+  answers `Instance:100028`, and the reserved cancel is the way out.
+
+## Stack traces
+
+`InstanceIncidents."StackTrace"` holds the exception behind the failure, rendered with
+`Exception.ToString()`: type, message, then the inner exceptions, innermost first, each with its
+frames. It is capped at 4096 characters (`InstanceIncidentConstants.MaxStackTraceLength`; the head —
+type, message, innermost frames — is what survives). No API serves it (`IncidentDetailDto` has no
+such field). It travels between runtimes in one place: `InstanceSubFaultedEvent.IncidentStackTrace`
+copies a faulted child's trace into its parent's incident, across domains too. It reaches the
+incident like this (vnext#1268):
+
+| Failure | Where the exception is kept | Incident |
+|---|---|---|
+| A task script throws — an input/output mapping of any task type, the script task's own handler, a FanOut selector/mapping, a cache key | `ScriptContext.FailureCause` (internal), set by `ScriptDiagnostics.TaskScriptError`; `TaskExecutionEngine` takes it after every executor run and copies it into `ExecutionError.StackTrace` | the task step's (`BoundaryOutcomeHandler`), boundary or not |
+| Any other exception the task engine catches (an executor or invoker that throws) | `ExecutionErrorFactory.CreateFromException` | the task step's |
+| A transition mapping, a resource-lock key script or a timer script throws; an exception escapes a pipeline step (agent-state scripts included) or automatic-rule evaluation | `TransitionExecutionContext.FailureCause` | the pipeline's fault incident (`MarkInstanceFaultedAsync`) |
+| A SubFlow input or output mapping throws | `Error.Detail` of `SubFlowInputMappingFailed` / `SubFlowOutputMappingFailed` (pre-existing: their detail is the post-commit incident channel) | the parent's (`PostCommitParentMutationService`, `SubflowCompletionService`) |
+| An automatic-transition rule script throws | not kept: the rule counts as not satisfied and nothing is recorded — unchanged; the log carries it | none |
+
+- **An `Error` never carries it,** because Aether writes an error's `Detail` into the HTTP error body.
+  The SubFlow mapping rows are the pre-existing exception; their detail can still reach a client on one
+  path (`POST …/retry` restarting a missing child returns `SubFlowInputMappingFailed` as it is).
+- **Codes and messages do not change.** An unhandled task failure used to reach the task step as a
+  failed `Result` that `TaskCoordinator` re-derived into an `ExecutionError`, which dropped the trace.
+  The coordinator now asks the engine for an outcome instead
+  (`TaskEngineExecutionOptions.ReportUnhandledFailureAsOutcome`), and the engine re-derives the error
+  the same way the coordinator did, keeping only the trace in addition. FanOut items and agent tools
+  keep the failed `Result`; their cancellation handling reads it.
+- **A cause never outlives its run.** The engine takes the script context's cause after every
+  executor run — in a `finally`, so a run that throws or succeeds leaves nothing — and
+  `CreateParallelBranch` does not copy it, so it cannot attach to another task's failure.
+- **A cancellation a script sees is not its failure.** An `OperationCanceledException` thrown inside a
+  task script, a transition mapping, a lock-key, timer or rule script is reported exactly as before but
+  kept nowhere and not logged as a script failure. An exception that escapes a pipeline step is the
+  hop's cause whatever it is, a cancellation included.
+- **Script line numbers.** A script's frames carry the line in the author's own source; how, and
+  what it costs: [Script Context and Engine § Observability](script-context-and-engine.md#observability).
+- **The same detail in the log.** `TaskScriptFailed` (10273) logs a task script's exception once, in
+  the engine; `InstanceFaultedDueToPipelineError` (10130) carries the hop's cause;
+  `StartTransitionMappingFailed` (10269) logs a start mapping that fails — the start answers with the
+  error and records no incident; `ConditionScriptFailed` (10270) logs a rule script that throws, which records no incident.
 
 ## Related
 
 - [Instance Function Cache and Fingerprint ETag](state-function-cache-and-etag.md) — `HasActiveIncident` as fingerprint material, the state body's `incident` links block.
+- [Script Context and Engine](script-context-and-engine.md) — the script compiler, line numbers in script frames.
 - [Workflow Execution Pipeline](../architecture/workflow-execution-pipeline.md) — task steps, `FinalizeTransitionStep`, error boundary.

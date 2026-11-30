@@ -520,39 +520,35 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
         // Arrange
         var instance = InstanceFactory.CreateDefault();
         const int threadCount = 5;
-        var barrier = new Barrier(threadCount);
-        var tasks = new List<Task>();
+        var timeout = TimeSpan.FromSeconds(30);
+        using var barrier = new Barrier(threadCount);
         var latestDataResults = new ConcurrentBag<InstanceData?>();
 
-        // Act - Add data and read LatestData concurrently
-        for (int i = 0; i < threadCount; i++)
+        // Act - Add data and read LatestData concurrently. Dedicated threads (LongRunning), not pool work items:
+        // every worker blocks on the barrier until all have started, so pool items could wait behind unrelated
+        // suite load. Both waits are bounded so a stall fails the test instead of hanging the test host.
+        var tasks = Enumerable.Range(0, threadCount).Select(threadIndex => Task.Factory.StartNew(() =>
         {
-            int threadIndex = i;
-            var task = Task.Run(() =>
-            {
-                // Add some data first
-                var data = JsonData.CreateFrom($"{{\"thread\":{threadIndex}}}");
-                instance.SeedData(Guid.NewGuid(), data, VersionStrategy.IncreasePatch);
-                
-                // Synchronize all threads
-                barrier.SignalAndWait();
-                
-                // All threads read LatestData simultaneously
-                var latestData = instance.LatestData;
-                latestDataResults.Add(latestData);
-            });
-            tasks.Add(task);
-        }
+            // Add some data first
+            var data = JsonData.CreateFrom($"{{\"thread\":{threadIndex}}}");
+            instance.SeedData(Guid.NewGuid(), data, VersionStrategy.IncreasePatch);
 
-        Task.WaitAll(tasks.ToArray());
+            // Synchronize all threads
+            Assert.True(barrier.SignalAndWait(timeout), "Not every worker reached the barrier.");
+
+            // All threads read LatestData simultaneously
+            latestDataResults.Add(instance.LatestData);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+        Assert.True(Task.WaitAll(tasks, timeout), "Concurrent LatestData workers did not finish.");
 
         // Assert
         Assert.Equal(threadCount, instance.DataList.Count);
         Assert.Equal(threadCount, latestDataResults.Count);
-        
+
         // All results should be valid (not null)
         Assert.All(latestDataResults, result => Assert.NotNull(result));
-        
+
         // Latest data should be consistently returned
         var actualLatest = instance.LatestData;
         Assert.NotNull(actualLatest);
@@ -789,6 +785,43 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
         Assert.NotNull(instance.CompletedAt);
         Assert.Equal(instance.CompletedAt - instance.CreatedAt, instance.Duration);
         Assert.True(instance.IsCompleted);
+    }
+
+    [Fact]
+    public void Fault_StampsTheCleanupEventsFaultedAt_WithTheCompletedAtItWrites()
+    {
+        // cancel-cleanup compares the two to skip a cleanup that arrives after a retry or the reserved cancel took
+        // the instance out of this fault (vnext#1252); if they diverged, every fault cleanup would be skipped.
+        var instance = InstanceFactory.CreateDefault();
+
+        instance.Fault("test-domain");
+
+        instance.GetDomainEvents().Select(e => e.Event).OfType<InstanceFaultedCleanupEvent>().Single()
+            .FaultedAt.ShouldBe(instance.CompletedAt!.Value);
+    }
+
+    [Fact]
+    public void MirrorPersistedFault_CopiesTheFaultWithoutRaisingItsEventsAgain()
+    {
+        // vnext#1252: the pipeline faults a reload; its own copy takes the persisted outcome, not the events.
+        var copy = InstanceFactory.CreateDefault();
+        copy.Busy();
+        var persisted = InstanceFactory.CreateDefault();
+        persisted.AddIncident(InstanceIncidentFactory.Create(
+            state: "review", transition: "approve", taskKey: null,
+            message: "mapping threw", errorCode: "Execution:200002", errorLayer: "Pipeline"));
+        persisted.Fault("test-domain");
+        var eventsBefore = copy.GetDomainEvents().Count;
+
+        copy.MirrorPersistedFault(persisted);
+
+        copy.Status.ShouldBe(InstanceStatus.Faulted);
+        copy.EffectiveStatus.ShouldBe(persisted.EffectiveStatus);
+        copy.CompletedAt.ShouldBe(persisted.CompletedAt);
+        copy.Duration.ShouldBe(persisted.Duration);
+        copy.ModifiedAt.ShouldBe(persisted.ModifiedAt);
+        copy.HasActiveIncident.ShouldBeTrue();
+        copy.GetDomainEvents().Count.ShouldBe(eventsBefore);
     }
 
     [Fact]
