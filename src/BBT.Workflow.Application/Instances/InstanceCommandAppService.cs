@@ -570,6 +570,10 @@ public sealed class InstanceCommandAppService(
         // row back (two SELECTs per start: the instance with its data row, and its correlations).
         context.CreatedInstance = HandsCreatedInstanceToStartHop(data.Workflow, context.Mode) ? data.Instance : null;
 
+        // Exactly the requests that run the enrichment below, which re-reads the row: only they may take a
+        // skipped settlement's status from that read (TransitionRunner.IsSettleFreeClientHandoff).
+        context.ResponseRereadsInstance = context.Mode == ExecMode.Sync && !input.SuppressResponseEnrichment;
+
         // Execute transition - lock is managed by TransitionPipeline
         return workflowExecutionService
             .ExecuteTransitionAsync(context, cancellationToken)
@@ -590,7 +594,8 @@ public sealed class InstanceCommandAppService(
                     // handed off to a SubFlow (loaded with its latest data for a sync caller precisely so the
                     // response can be projected from it). Enrichment reuses it unless it is Busy, exactly as
                     // on the transition path; dropping it here made every sync start read the row again.
-                    PipelineInstance = ReusableForResponse(transitionOutput.PipelineInstance, callerMode)
+                    PipelineInstance = ReusableForResponse(transitionOutput.PipelineInstance, callerMode),
+                    StatusFromResponseRead = transitionOutput.StatusFromResponseRead
                 };
 
                 // A runtime-internal sync start (cross-domain sub start) skips the enrichment below but
@@ -993,6 +998,8 @@ public sealed class InstanceCommandAppService(
             },
             IsReentry = false,
             IdentityOnlyResponse = input.SuppressResponseEnrichment,
+            // The requests whose response re-reads the row (see the start path).
+            ResponseRereadsInstance = effectiveMode == ExecMode.Sync && !input.SuppressResponseEnrichment,
 
             // A relayed subflow transition whose chain the accept already reserved re-enters as
             // the owner: admission classifies it OwnerReentry, so it neither 409s on the Busy the
@@ -1108,9 +1115,16 @@ public sealed class InstanceCommandAppService(
 
         if (output is InstanceOutputBase outputBase)
         {
+            // The run skipped a settlement that could not write (TransitionRunner.IsSettleFreeClientHandoff): its Status is a
+            // placeholder, and this read is the authoritative one — the very read the settlement would have
+            // made, here instead of under the status lock. Scoped to that output only.
+            if (outputBase.StatusFromResponseRead)
+            {
+                outputBase.Status = instance.Status;
+            }
             // The pipeline reported Busy but the chain has settled to a terminal status meanwhile
             // (subflow resume finalized the parent in another scope) — surface the settled status.
-            if (outputBase.Status?.Equals(InstanceStatus.Busy) == true && instance.IsCompleted)
+            else if (outputBase.Status?.Equals(InstanceStatus.Busy) == true && instance.IsCompleted)
             {
                 outputBase.Status = instance.Status;
             }
