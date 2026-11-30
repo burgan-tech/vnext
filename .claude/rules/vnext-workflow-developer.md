@@ -147,6 +147,9 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
   cache stores the filtered body (generation `v3` + `-nomask` in key AND ETag; token rows never cached).
 - `x-masking.roles` / `x-encryption.roles` are allow-only exemption lists; `deny` is rejected at publish;
   a role-less caller never satisfies a role-bound grant (`IsUnprovableRoleBoundGrant`).
+- List queries (filter, sort, groupBy, aggregates) never name a path the caller cannot read on EVERY instance:
+  `SchemaFilterContext.QueryRefusedPaths` (only static-role grants open one) + encrypt, path/ancestor/descendant,
+  whatever `EnforceMasterSchemaFiltering` says. Never answer from raw JSONB without it.
 - ONE read path: `IInstanceDataReadService` (GET, list, data function, sync response, Get* tasks). Do not
   call the filter from a surface directly. Get* tasks read as their header set. Transition history bodies are
   plaintext: `CreateHistoryBodyReaderAsync` withholds them when the plan is `Unavailable`, never serves them as stored.

@@ -323,6 +323,10 @@ and `GetAbsenceEntryFilterSpecMapping.csx` / `GetRezervationsFilterSpecMapping.c
   lists/reports).
 - `GroupBy`/aggregations/`Includes` are list-query features — `First()/Last()` throw at build time.
 - Aggregations must be paired with `GroupBy` to be returned by the list endpoint.
+- A filter, sort, group key or aggregate on a master-schema path the caller may not read (`encrypt`, or an
+  `x-roles` / `x-masking` path not opened to it by a static grant) — or on an ancestor or descendant of one — is
+  400 `Validation:900010` whatever `EnforceMasterSchemaFiltering` says; a GetInstances task gets a validation failure.
+  Rule: [Field masking § Queries](../domain/field-masking.md#queries).
 - Event `Selector` filters are automatically scoped to the target workflow (`flow` condition added
   by the runtime).
 - Column names are whitelisted; a typo throws instead of silently matching nothing.

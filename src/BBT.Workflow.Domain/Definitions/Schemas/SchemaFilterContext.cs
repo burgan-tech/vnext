@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace BBT.Workflow.Definitions.Schemas;
 
 /// <summary>
@@ -56,6 +58,57 @@ public sealed class SchemaFilterContext
 
         return false;
     }
+
+    /// <summary>
+    /// The <c>x-roles</c> and <c>x-masking</c> paths the CALLER of this query may not read on every instance — decided by
+    /// the Application layer (<c>IInstanceDataReadService.ResolveUnqueryablePathsAsync</c>), one set per list request. A
+    /// filter, sort, group key or aggregate whose path is one of them, sits under one, or is an ancestor of one (whose
+    /// value or JSON text carries the child's) is refused whatever <see cref="EnforceFiltering"/> says: group keys and
+    /// aggregates come back unfiltered, and a filter or sort is an oracle on the raw value. A strict ancestor still
+    /// answers <c>isnull</c>, since the parent's presence is served anyway.
+    /// </summary>
+    public IReadOnlySet<string> QueryRefusedPaths { get; init; } = FrozenSet<string>.Empty;
+
+    /// <summary>
+    /// True when <paramref name="fieldPath"/> equals a <see cref="QueryRefusedPaths"/> path, sits under one, or is an
+    /// ancestor of one. An empty path (the whole document) is an ancestor of every path.
+    /// </summary>
+    public bool IsQueryRefused(string fieldPath) => IsAtOrUnderQueryRefused(fieldPath) || IsAncestorOfQueryRefused(fieldPath);
+
+    private bool IsAtOrUnderQueryRefused(string fieldPath)
+    {
+        if (QueryRefusedPaths.Count == 0 || string.IsNullOrEmpty(fieldPath))
+            return false;
+
+        foreach (var path in QueryRefusedPaths)
+        {
+            if (IsAtOrUnder(fieldPath, path))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool IsAncestorOfQueryRefused(string fieldPath)
+    {
+        if (QueryRefusedPaths.Count == 0)
+            return false;
+        if (string.IsNullOrEmpty(fieldPath))
+            return true;
+
+        foreach (var path in QueryRefusedPaths)
+        {
+            if (path.Length > fieldPath.Length && IsAtOrUnder(path, fieldPath))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary><paramref name="path"/> equals <paramref name="root"/> or sits under it (no allocation).</summary>
+    private static bool IsAtOrUnder(string path, string root) =>
+        path.StartsWith(root, StringComparison.Ordinal) && (path.Length == root.Length || path[root.Length] == '.');
+
     public IReadOnlyDictionary<string, SchemaFieldMetadata> Fields => _fields;
     public IReadOnlySet<string> ReadyIndexes { get; init; } = new HashSet<string>();
 
@@ -81,7 +134,8 @@ public sealed class SchemaFilterContext
     /// </summary>
     public bool IsFieldFilterable(string fieldPath)
     {
-        if (IsEncryptedOrAncestor(fieldPath)) return false;
+        // An ancestor of a refused path passes here: IsOperatorAllowed admits isnull on it and refuses every other operator.
+        if (IsEncryptedOrAncestor(fieldPath) || IsAtOrUnderQueryRefused(fieldPath)) return false;
         var metadata = GetFieldMetadata(fieldPath);
         return !EnforceFiltering || (metadata is not null && metadata.IsFilterable);
     }
@@ -92,7 +146,9 @@ public sealed class SchemaFilterContext
     /// </summary>
     public bool IsOperatorAllowed(string fieldPath, string internalOperator)
     {
-        if (IsEncryptedOrAncestor(fieldPath)) return false;
+        if (IsEncryptedOrAncestor(fieldPath) || IsAtOrUnderQueryRefused(fieldPath)) return false;
+        if (IsAncestorOfQueryRefused(fieldPath) && !string.Equals(internalOperator, "isnull", StringComparison.OrdinalIgnoreCase))
+            return false;
         if (!EnforceFiltering) return true;
         var metadata = GetFieldMetadata(fieldPath);
         if (metadata is null || !metadata.IsFilterable)
@@ -107,7 +163,7 @@ public sealed class SchemaFilterContext
     /// </summary>
     public bool IsFieldSortable(string fieldPath)
     {
-        if (IsEncryptedOrAncestor(fieldPath)) return false;
+        if (IsEncryptedOrAncestor(fieldPath) || IsQueryRefused(fieldPath)) return false;
         var metadata = GetFieldMetadata(fieldPath);
         return !EnforceFiltering || (metadata is not null && metadata.Sortable);
     }

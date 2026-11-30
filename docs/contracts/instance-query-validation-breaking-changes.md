@@ -38,6 +38,7 @@ return 200 and now does not.
 | `GET /monitor/.../stats/instances` | Filter ignored → counters counted everything | HTTP 400 | Monitoring counters |
 | `GetInstancesTask` (`sort` / `filter`) | Invalid value ignored, task ran unfiltered | Task returns `Result.Fail` | **Error boundary fires; instance can end up `Faulted`** |
 | Scalar filter operand longer than 1000 characters (§2.7) | Could execute and match normally within existing filter limits | HTTP 400, or `GetInstancesTask` validation failure | Correct client queries and running workflows can break |
+| Filter, sort, groupBy or aggregate on an `x-roles` / `x-masking` field the caller cannot read (§9) | Answered from the raw value (group keys and aggregates leaked it) | HTTP 400 `Validation:900010`, or `GetInstancesTask` validation failure | Callers that relied on the leak, callers allowed only through instance-bound grants, running workflows querying such fields |
 
 Both task-validation cases can break a *running workflow*, with no definition change, purely by
 deploying the runtime.
@@ -320,8 +321,9 @@ per-value limit in §2.7.
 | `Validation:900013` | `WorkflowErrorCodes.InstanceGroupByInvalid` | GroupBy |
 | `Validation:900014` | `WorkflowErrorCodes.InstanceAggregationInvalid` | Aggregations |
 
-`Validation:900010` (`SchemaFilterValidation`) is unchanged and still means a **master-schema policy**
-rejection — the field is not filterable/sortable, or the operator is not in `x-filterOperators`.
+`Validation:900010` (`SchemaFilterValidation`) still means a **master-schema policy** rejection — the field is not
+filterable/sortable, the operator is not in `x-filterOperators`, the path is encrypted, or (§9) it is an `x-roles` /
+`x-masking` path the caller may not query.
 
 All rejection reasons are returned together (capped at 20) so a caller can fix them in one round
 trip. The machine-readable sub-code is on each error's `code` (`filter.unknownOperator`,
@@ -373,6 +375,7 @@ Any value not starting with `{` (URL-encoded `%7B`) will return 400 after the up
 **Then:**
 
 - [ ] Migrate every `GetInstancesTask.sort` hit to the JSON form and redeploy the domain package **before** the runtime upgrade.
+- [ ] (§9) Find `GetInstancesTask` definitions and client traffic that group, aggregate, filter or sort on `x-roles` / `x-masking` fields; give them a credential whose static role may read the field, or drop the field, **before** the runtime upgrade.
 - [ ] Fix client `sort`/`orderBy` values found in access logs.
 - [ ] Audit filters using `gte`/`lte`/`neq`/`contains` — note that these were returning **over-broad** result sets, so any report or screen built on them may have been showing wrong numbers.
 - [ ] Audit decoded scalar operands in client filters, authored `GetInstancesTask` filters and mapping-generated filters for the §2.7 limit; JSON serialization alone does not validate their length.
@@ -390,6 +393,30 @@ Any value not starting with `{` (URL-encoded `%7B`) will return 400 after the up
   always was, still raising `Validation:900010`. The boundary validator deliberately does not
   duplicate it — one rule, one place.
 - `transition.roles` enforcement, pagination shape, and the response envelope are untouched.
+
+## 9. Protected fields in list queries (next release)
+
+Group keys and aggregates (`count(field)`, `sum`, `avg`, `min`, `max`) were answered straight from the raw JSONB
+column — whatever `EnforceMasterSchemaFiltering` said — and with it off (the code default; the orchestration host's
+`appsettings.json` turns it on) every field was filterable and sortable. Only
+`encrypt` paths were refused. A caller therefore read the RAW value of a field that every read surface masked or
+pruned for it — for example `groupBy: {"fields":["id","attributes.iban"]}` returned each instance's unmasked IBAN.
+
+Now any filter, sort, group key or aggregate on an `x-roles` / `x-masking` path that the caller cannot read on every
+instance — or on an ancestor or descendant of one — is refused, whatever `EnforceMasterSchemaFiltering` says. Rule and
+exceptions: [Field masking § Queries](../domain/field-masking.md#queries).
+
+| Was | Now |
+| --- | --- |
+| `groupBy` / `min` / `max` / … on a masked or `x-roles` field → 200 with raw values | 400 `Validation:900010` for a caller that cannot read it |
+| `filter` / `sort` on such a field with enforcement off → 200 (an oracle) | 400 `Validation:900010` |
+| Same, by a caller exempted or allowed by a **static** role | 200, unchanged |
+| Same, by a caller allowed only through `$InstanceStarter`, `$PreviousUser`, `$user.`/`$role.` grants | 400 — such a grant cannot be decided for a whole list |
+| A `SchemaFilterValidationException` inside the GetInstances task (also for the existing encrypt and `x-filterOperators` refusals) | A **Validation** failure instead of a Failure (#1080's treatment) |
+
+**GetInstancesTask:** a definition that groups, aggregates, filters or sorts on such a field under a credential that
+cannot read it now fails (§3: under an `Abort` rule the instance faults). Read the field with a credential that may
+read it, or drop it from the query.
 
 ## Related
 

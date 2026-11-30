@@ -269,10 +269,32 @@ Funnel order: open the head → sanitize the request → merge → **hash** `has
 
 ### Queries
 
-Filter, sort, groupBy and aggregation on an `encrypt` path (or an ancestor, whose `@>` containment would reach
-it) are refused on the list endpoint (400 `Validation:900010`) whatever `EnforceMasterSchemaFiltering` says.
-Publish rejects `x-masking`/`hash`/`encrypt` together with `x-filterOperators`, `x-sortable` or `x-indexed`.
-**Gap:** event selectors (`FindByFilterAsync`) carry no schema context and are not guarded.
+The list endpoint (and the GetInstances task, which reads through it) refuses with 400 `Validation:900010`, whatever
+`EnforceMasterSchemaFiltering` says, any filter (every operator), sort, groupBy key or aggregate (`count(field)`,
+`sum`, `avg`, `min`, `max`) that names:
+
+- an `encrypt` path, for every caller — the column holds ciphertext;
+- an `x-roles` or `x-masking` path the CALLER cannot read on every instance — group keys and aggregates come back
+  unfiltered, and a filter or sort is an oracle on the raw value (`startsWith` spells it out, `gt`/`lt` bisect it).
+
+A path is named when it is the protected path, sits under it, or is an ancestor of it (an object's group key or `like`
+reads its whole JSON text); a strict ancestor still answers `isnull`. Hash paths are not refused: every caller reads
+the digest. A list query spans many instances, so "can read" is decided without one
+(`SchemaFieldFilterService.ResolveUnqueryablePathsAsync`, `SchemaFilterContext.QueryRefusedPaths`):
+
+- `x-roles` — only a grant set made of static roles or `$Everyone` can open a path, for a caller who satisfies it; any
+  predefined (`$InstanceStarter`, `$PreviousUser`, …) or dynamic (`$user.`, `$role.$.context…`) leaf closes it for
+  every caller.
+- `x-masking` (only while `SchemaMasking:Enabled`) — a caller exempted by a static allow grant may query the path; an
+  exemption through a predefined or dynamic grant does not count.
+- A failed role resolution refuses every such path; a role-less caller evaluates role-bound leaves as Unknown.
+
+The refusal names the field only, never the rule or role. It is decided while the SQL is built, so a caller whose
+row security yields no rows gets an empty page instead (nothing is read). Row-security predicates are runtime policy
+and are not affected. Publish rejects `x-masking`/`hash`/`encrypt` together with `x-filterOperators`, `x-sortable` or
+`x-indexed`. **Gaps:** event selectors (`FindByFilterAsync`) carry no schema context and are not guarded; the guard
+reads the flow's default-version schema (a path protected only in an older live version is not refused), and a flow
+whose master schema cannot be read has no guard (its items are served as stored too).
 
 ### Honest scope
 

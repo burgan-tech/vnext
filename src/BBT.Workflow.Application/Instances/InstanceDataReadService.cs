@@ -44,6 +44,13 @@ public sealed class InstanceDataReadService(
         page);
 
     /// <inheritdoc />
+    public Task<IReadOnlySet<string>> ResolveUnqueryablePathsAsync(
+        Definitions.Schemas.SchemaExposureMetadata exposure,
+        AuthorizationRequestContext? requestContext,
+        CancellationToken cancellationToken = default)
+        => fieldFilter.ResolveUnqueryablePathsAsync(exposure, requestContext, cancellationToken);
+
+    /// <inheritdoc />
     public async Task<IInstanceHistoryBodyReader> CreateHistoryBodyReaderAsync(
         Definitions.Workflow? workflow,
         Instance instance,

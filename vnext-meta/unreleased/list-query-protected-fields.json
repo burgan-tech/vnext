@@ -1,0 +1,35 @@
+{
+  "releaseNote": {
+    "summary": "List queries no longer leak protected fields: filter, sort, groupBy and aggregates on an x-roles or x-masking field the caller cannot read answer 400.",
+    "breaking": true,
+    "docs": ["https://burgan-tech.github.io/vnext-docs/docs/runtime/instance-filtering-and-queries"]
+  },
+  "migrations": [
+    {
+      "id": "list-query-protected-fields-refused",
+      "type": "behavior",
+      "component": "api",
+      "path": "GET /{domain}/workflows/{flow}/instances?filter / sort / groupBy / aggregations | GetInstancesTask",
+      "since": "next",
+      "severity": "warning",
+      "title": "Filter, sort, groupBy and aggregates on an x-roles or x-masking field the caller cannot read answer 400 Validation:900010",
+      "description": "Group keys and aggregates (count(field), sum, avg, min, max) were computed from the raw stored value and returned as computed, whatever Workflow:InstanceFiltering:EnforceMasterSchemaFiltering said, and with it off (the code default; the orchestration host's appsettings.json turns it on) every field was filterable and sortable; only x-encryption encrypt paths were refused. A caller therefore read the raw value of a field every read surface masked or pruned for it. Now a filter (every operator), sort, group key or aggregate on an x-roles or x-masking path the caller cannot read on every instance — or on an ancestor or descendant of it — is refused with 400 Validation:900010, whatever EnforceMasterSchemaFiltering says. A list spans many instances, so only grants made of static roles or $Everyone can open a path: a caller allowed or mask-exempted only through $InstanceStarter, $PreviousUser, $user., $userBehalfOf. or $role. grants is refused too. A failed role resolution refuses every such path. Hash paths are not refused (every caller reads the digest); x-masking paths are refused only while SchemaMasking:Enabled. In a GetInstances task every master-schema query refusal (this one, encrypt paths, x-filterOperators) is now a validation failure instead of a Failure.",
+      "action": "Find list queries and GetInstances tasks that filter, sort, group or aggregate on x-roles or x-masking fields. Run them with a credential whose static role may read the field, or drop the field from the query. A GetInstances task refused this way fails its step (under an Abort error boundary the instance faults)."
+    }
+  ],
+  "knownIssues": [
+    {
+      "id": "list-query-guard-default-version-schema",
+      "affectedVersions": ">=next",
+      "severity": "low",
+      "component": "query",
+      "path": "instances?filter / sort / groupBy / aggregations",
+      "title": "The list-query guard over protected fields reads the flow's default-version master schema: a field protected only in an older version that live instances still run on is not refused, and a flow whose master schema cannot be read has no guard (its list items are served as stored too). Encrypt paths share both gaps.",
+      "workaround": "Keep x-roles / x-masking on a field in every published schema version while instances of that version are alive.",
+      "fixedIn": null
+    }
+  ],
+  "fixes": {
+    "knownIssues": ["list-filter-probes-guarded-fields"]
+  }
+}

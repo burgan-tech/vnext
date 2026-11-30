@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text.Json;
 using BBT.Workflow.Caching;
 using BBT.Workflow.Definitions;
@@ -123,6 +124,21 @@ public sealed class SchemaFieldFilterService(
 
         return new SchemaExposurePlan(
             SchemaExposureOutcome.Ready, pathsWithRoles, visiblePaths, ResolveActiveMaskRules(maskRules, callerRoles, evaluator), maskingEngine);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlySet<string>> ResolveUnqueryablePathsAsync(
+        SchemaExposureMetadata exposure,
+        AuthorizationRequestContext? requestContext,
+        CancellationToken cancellationToken = default)
+    {
+        var maskRules = SelectEnabledRules(exposure.PathMaskRules, maskingOptions.Value.Enabled);
+        if (exposure.PathRoleGrants.Count == 0 && !maskRules.Values.Any(static r => !r.IsEncryption))
+            return FrozenSet<string>.Empty;
+
+        var callerRoles = await callerRoleResolver.ResolveRolesAsync(requestContext?.Headers, cancellationToken);
+        return SchemaQueryExposure.Unqueryable(
+            exposure.PathRoleGrants, maskRules, callerRoles.IsSuccess ? callerRoles.Value ?? [] : null);
     }
 
     /// <summary>

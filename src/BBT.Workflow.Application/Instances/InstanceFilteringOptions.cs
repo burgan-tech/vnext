@@ -11,9 +11,12 @@ public sealed class InstanceFilteringOptions
     public const string SectionName = "Workflow:InstanceFiltering";
 
     /// <summary>
-    /// When <c>true</c> (default), resolves <see cref="BBT.Workflow.Definitions.Schemas.SchemaFilterContext"/> from the workflow master schema
-    /// and enforces <c>x-filterOperators</c> / <c>x-sortable</c> (including <c>::numeric</c> vs <c>::timestamptz</c> for comparisons).
-    /// When <c>false</c>, behaves as if no schema context were supplied: permissive filtering and range operators use <c>::numeric</c> only.
+    /// When <c>true</c>, enforces the master schema's <c>x-filterOperators</c> / <c>x-sortable</c> on filters and sorts
+    /// (including <c>::numeric</c> vs <c>::timestamptz</c> for comparisons). When <c>false</c> — the code default; the
+    /// orchestration host's <c>appsettings.json</c> sets <c>true</c> — every declared or undeclared field is filterable and
+    /// sortable and range operators use <c>::numeric</c> only. Either way, encrypted
+    /// paths and the <c>x-roles</c> / <c>x-masking</c> paths the caller may not read are refused for filter, sort, groupBy
+    /// and aggregation (<see cref="BBT.Workflow.Definitions.Schemas.SchemaFilterContext.QueryRefusedPaths"/>).
     /// </summary>
     public bool EnforceMasterSchemaFiltering { get; set; } = false;
 }

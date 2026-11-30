@@ -57,6 +57,23 @@ public interface ISchemaFieldFilterService
         Instance? instance = null,
         AuthorizationRequestContext? requestContext = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The <c>x-roles</c> / <c>x-masking</c> paths of <paramref name="exposure"/> the caller may not name in a list query
+    /// (filter, sort, groupBy, aggregation): every path whose value the caller cannot read on EVERY instance, decided
+    /// without an instance — only grants made of static roles or <c>$Everyone</c> can open one. Same role resolution
+    /// and the same <c>SchemaMasking:Enabled</c> switch as <see cref="PrepareAsync"/>; a failed resolution refuses every
+    /// path. Resolves roles only when the schema has such rules; the morph-idm resolver memoizes per credential, so the page's
+    /// per-instance plans reuse the answer. Never call it from a surface directly: go through
+    /// <see cref="Instances.IInstanceDataReadService"/>.
+    /// </summary>
+    /// <param name="exposure">The master schema's exposure metadata, already parsed by the caller.</param>
+    /// <param name="requestContext">The request context the list is read with (its headers resolve the caller's roles).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task<IReadOnlySet<string>> ResolveUnqueryablePathsAsync(
+        Definitions.Schemas.SchemaExposureMetadata exposure,
+        AuthorizationRequestContext? requestContext,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>Creates an isolated list operation that reuses schema metadata, never visibility decisions.</summary>

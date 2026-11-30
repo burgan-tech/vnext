@@ -132,7 +132,8 @@ Also tell authors:
 | Not covered (row as stored): transition history, `context.Related`, custom functions, human-task list, events, internal endpoints | — | — | token | digest |
 
 Filter, sort, groupBy and aggregation on an `encrypt` path (or its parent object) are refused with 400
-`Validation:900010`.
+`Validation:900010`, and so are they on an `x-roles` / `x-masking` path the caller cannot read on every instance (or
+its parent object, or a path under it); only grants made of static roles or `$Everyone` open such a path to queries.
 
 ---
 
@@ -182,7 +183,7 @@ and DirectTrigger tasks:
 | `Instance:100041` | 400 | a request introduces a value starting with `ENCRYPTED:AES256:` (anywhere) or `HASHED:` (on a hash path) that is not the value already stored there. Checked before admission, so the instance is not faulted |
 | `Instance:100043` | 503 | the schema cannot be resolved while the instance already carries protected values; the write is refused rather than stored in plaintext |
 | `Instance:100040` | 503 | a write would carry forward a value whose secret is gone (secret row deleted outside the runtime, or token tampered). Reads never fail on such a value; they serve the token |
-| `Validation:900010` | 400 | a list query filters, sorts or groups on an `encrypt` path |
+| `Validation:900010` | 400 | a list query filters, sorts, groups or aggregates on an `encrypt` path, or on an `x-roles` / `x-masking` path the caller cannot read on every instance (or an ancestor or descendant of one) |
 
 ---
 
@@ -192,9 +193,9 @@ and DirectTrigger tasks:
 |---|---|
 | `features.json` | `engine.fieldMasking`, `engine.fieldEncryption` |
 | `security-policy.json` | `schema-field-masking-allow-only-exemption`, `schema-field-encryption-at-rest` |
-| `migrations.json` | `get-instance-task-reads-guarded`, `script-sees-encrypt-tokens`, `task-caller-credential-forwarded` |
+| `migrations.json` | `get-instance-task-reads-guarded`, `script-sees-encrypt-tokens`, `task-caller-credential-forwarded`, `list-query-protected-fields-refused` (next) |
 | `deprecations.json` | `x-encryption-type-persisted`, `x-encryption-type-transport` (removed) |
-| `known-issues.json` | `field-encryption-*`, `field-hash-*`, `masked-field-same-version-republish-stale-etag`, `list-filter-probes-guarded-fields` |
+| `known-issues.json` | `field-encryption-*`, `field-hash-*`, `masked-field-same-version-republish-stale-etag`, `list-query-guard-default-version-schema` (next); `list-filter-probes-guarded-fields` is closed in next |
 
 Forge does not read vnext-meta today. The `deprecations.json` and `known-issues.json` entries above are the natural
 feed for inline warnings in the schema designer.

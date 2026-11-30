@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Diagnostics;
 using BBT.Aether;
 using BBT.Aether.Application.Services;
@@ -252,7 +253,12 @@ public sealed class InstanceQueryAppService(
                 RowSecurityDecision? rowSecurity = null;
                 using (InstanceReadActivityHelper.StartListPhase("metadata"))
                 {
-                    var (ctx, exposure, flowResult) = await ResolveListMetadataAsync(input.Domain, input.Workflow, ct);
+                    // The caller's query guard is only needed when the request names data paths at all.
+                    var queryCaller = !string.IsNullOrWhiteSpace(input.Filter) || !string.IsNullOrWhiteSpace(input.Sort) ||
+                                      !string.IsNullOrWhiteSpace(input.GroupBy) || !string.IsNullOrWhiteSpace(input.Aggregations)
+                        ? new AuthorizationRequestContext(input.Headers, input.QueryParameters)
+                        : null;
+                    var (ctx, exposure, flowResult) = await ResolveListMetadataAsync(input.Domain, input.Workflow, queryCaller, ct);
                     schemaContext = ctx;
 
                     // Row security (vnext#1107), only for the public list endpoint and the GetInstances task
@@ -384,10 +390,10 @@ public sealed class InstanceQueryAppService(
                     //
                     // SchemaFilterValidationException is deliberately NOT caught here: it is a
                     // master-schema policy decision (field not filterable, operator not in
-                    // x-filterOperators) that the boundary validator intentionally does not
-                    // duplicate. Treating it as drift would fire this alarm on every routine
-                    // policy rejection. It already carries its own 400-mapping code and passes
-                    // through untouched.
+                    // x-filterOperators, a protected path the caller may not query) that the
+                    // boundary validator intentionally does not duplicate. Treating it as drift
+                    // would fire this alarm on every routine policy rejection; it has its own
+                    // catch below.
                     logger.InstanceFilterCompilationFailed(ex, input.Domain, input.Workflow);
 
                     // Returned as a Validation-prefixed error, never thrown (#1080). A thrown
@@ -398,6 +404,16 @@ public sealed class InstanceQueryAppService(
                         WorkflowErrorCodes.InstanceFilterInvalid,
                         ex is FilterCompilationException ? ex.Message : $"Filter could not be applied: {ex.Message}",
                         target: FilterTarget);
+                    return null!;
+                }
+                catch (SchemaFilterValidationException ex)
+                {
+                    // A master-schema policy refusal, not drift: logged as a rejected query (Warning), and returned
+                    // as a Validation error for the reason above (#1080) — thrown, it reached the GetInstances task
+                    // as a Failure. The message names the field only, never the rule that protects it.
+                    logger.InstanceQueryParameterRejected(
+                        input.Domain, input.Workflow, FilterTarget, WorkflowErrorCodes.SchemaFilterValidation, ex.Message);
+                    filterFailure = Error.Validation(WorkflowErrorCodes.SchemaFilterValidation, ex.Message, target: FilterTarget);
                     return null!;
                 }
 
@@ -485,10 +501,10 @@ public sealed class InstanceQueryAppService(
     /// (K2) — and its result is returned unchanged for the row-security decision.
     /// </summary>
     private async Task<(SchemaFilterContext? Ctx, SchemaExposureMetadata Exposure, Result<Definitions.Workflow> Flow)>
-        ResolveListMetadataAsync(string domain, string workflow, CancellationToken ct)
+        ResolveListMetadataAsync(string domain, string workflow, AuthorizationRequestContext? queryCaller, CancellationToken ct)
     {
         var flowResult = await componentCacheStore.GetFlowAsync(domain, workflow, null, ct);
-        var (schemaContext, exposure) = await ResolveSchemaMetadataAsync(flowResult, workflow, ct);
+        var (schemaContext, exposure) = await ResolveSchemaMetadataAsync(flowResult, workflow, queryCaller, ct);
         return (schemaContext, exposure, flowResult);
     }
 
@@ -516,7 +532,7 @@ public sealed class InstanceQueryAppService(
         SchemaFilterContext? schemaContext = null;
         var exposure = SchemaExposureMetadata.Empty;
         if (flowResult.IsSuccess && flowResult.Value?.RowSecurity is not null)
-            (schemaContext, exposure) = await ResolveSchemaMetadataAsync(flowResult, input.Workflow, ct);
+            (schemaContext, exposure) = await ResolveSchemaMetadataAsync(flowResult, input.Workflow, queryCaller: null, ct);
 
         var decision = await rowSecurityService.DecideAsync(new RowSecurityRequest(
             input.Domain, input.Workflow, flowResult, schemaContext, exposure,
@@ -558,8 +574,10 @@ public sealed class InstanceQueryAppService(
     /// The master-schema filter / exposure metadata of <paramref name="flowResult"/>'s flow, with the ready
     /// attribute indexes of the current schema.
     /// </summary>
+    /// <param name="queryCaller">The list caller when the request filters, sorts, groups or aggregates: its
+    /// unqueryable <c>x-roles</c> / <c>x-masking</c> paths become <see cref="SchemaFilterContext.QueryRefusedPaths"/>.</param>
     private async Task<(SchemaFilterContext? Ctx, SchemaExposureMetadata Exposure)> ResolveSchemaMetadataAsync(
-        Result<Definitions.Workflow> flowResult, string workflow, CancellationToken ct)
+        Result<Definitions.Workflow> flowResult, string workflow, AuthorizationRequestContext? queryCaller, CancellationToken ct)
     {
         SchemaFilterContext? schemaContext = null;
         var exposure = SchemaExposureMetadata.Empty;
@@ -580,11 +598,15 @@ public sealed class InstanceQueryAppService(
             var ready = !schemaContext.Fields.Values.Any(f => f.Indexed)
                 ? new HashSet<string>()
                 : await attributeIndexCatalog.GetReadyAsync(currentSchema.Name ?? workflow, ct);
+            var refused = queryCaller is not null && !exposure.IsEmpty
+                ? await instanceDataReadService.ResolveUnqueryablePathsAsync(exposure, queryCaller, ct)
+                : FrozenSet<string>.Empty;
             schemaContext = new SchemaFilterContext(schemaContext.Fields)
             {
                 EnforceFiltering = instanceFilteringOptions.Value.EnforceMasterSchemaFiltering,
                 ReadyIndexes = ready,
-                EncryptedPaths = exposure.EncryptPaths
+                EncryptedPaths = exposure.EncryptPaths,
+                QueryRefusedPaths = refused
             };
         }
 

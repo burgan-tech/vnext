@@ -50,6 +50,20 @@ public interface IInstanceDataReadService
         Instance instance,
         AuthorizationRequestContext? requestContext,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The read side's answer for a LIST QUERY: the <c>x-roles</c> / <c>x-masking</c> paths of <paramref name="exposure"/>
+    /// the caller may not filter, sort, group or aggregate on, because it cannot read their value on every instance
+    /// (<see cref="ISchemaFieldFilterService.ResolveUnqueryablePathsAsync"/>). The list puts them in
+    /// <c>SchemaFilterContext.QueryRefusedPaths</c>.
+    /// </summary>
+    /// <param name="exposure">The master schema's exposure metadata.</param>
+    /// <param name="requestContext">The request context the list is read with.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task<IReadOnlySet<string>> ResolveUnqueryablePathsAsync(
+        Definitions.Schemas.SchemaExposureMetadata exposure,
+        AuthorizationRequestContext? requestContext,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>One instance's transition-body reader, created by <see cref="IInstanceDataReadService.CreateHistoryBodyReaderAsync"/>.</summary>

@@ -397,6 +397,12 @@ public static class GraphQLAggregationService
             throw new BBT.Workflow.ExceptionHandling.SchemaFilterValidationException(
                 $"Field '{path}' is encrypted (x-encryption type 'encrypt') and cannot be grouped or aggregated.");
 
+        // Same reason for a path the caller may not read (x-roles / x-masking): the raw value would come back as a key
+        // or an aggregate. The message names the field only, never the keyword or grant that protects it.
+        if (context?.IsQueryRefused(path) == true)
+            throw new BBT.Workflow.ExceptionHandling.SchemaFilterValidationException(
+                $"Field '{path}' cannot be grouped or aggregated.");
+
         return column == "Data" ? AttributeSqlExpression.Resolve(path, numeric ? "numeric" : "text", fallback, context) : fallback;
     }
 
