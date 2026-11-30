@@ -179,10 +179,11 @@ and DirectTrigger tasks:
 
 | Code | HTTP | When |
 |---|---|---|
-| `Instance:100041` | 400 | a request introduces a value starting with `ENCRYPTED:AES256:` (anywhere) or `HASHED:` (on a hash path) that is not the value already stored there. Checked before admission, so the instance is not faulted |
+| `Instance:100041` | 400 | a request introduces a value starting with `ENCRYPTED:AES256:` (anywhere) or `HASHED:` (on a hash path) that is not a value stored under the same field — inside an array, another element's value is allowed, at most as often as it is stored. Checked before admission, so the instance is not faulted |
 | `Instance:100043` | 503 | the schema cannot be resolved while the instance already carries protected values; the write is refused rather than stored in plaintext |
 | `Instance:100040` | 503 | a write would carry forward a value whose secret is gone (secret row deleted outside the runtime, or token tampered). Reads never fail on such a value; they serve the token |
-| `Validation:900010` | 400 | a list query filters, sorts or groups on an `encrypt` path |
+| `Validation:900010` | 400 | a list query filters, sorts, groups or aggregates on an `encrypt` path, on an `x-masking` / `x-encryption` path inside array items, or on an ancestor of one (the array itself included) |
+| `Instance:100056` | 400 | a Manual transition without a data mapping writes an array whose element fields the caller cannot see (`x-roles`) or sees masked (`x-masking`); an array is replaced whole, so the write would overwrite them. Checked before admission; the message names the array only (vnext#1261) |
 
 ---
 

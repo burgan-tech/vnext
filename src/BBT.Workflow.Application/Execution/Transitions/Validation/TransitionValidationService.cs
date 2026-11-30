@@ -1,5 +1,7 @@
+using BBT.Workflow.Authorization;
 using BBT.Workflow.Caching;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Definitions.Schemas;
 using BBT.Workflow.Definitions.Policies;
 using BBT.Workflow.Execution.Pipeline;
 using BBT.Workflow.Execution.Transitions;
@@ -10,6 +12,7 @@ using BBT.Workflow.Shared;
 using BBT.Workflow.Validation;
 using BBT.Workflow.Versions;
 using System.Diagnostics;
+using System.Text.Json;
 using BBT.Aether.Results;
 
 namespace BBT.Workflow.Execution.Validation;
@@ -21,6 +24,7 @@ public class TransitionValidationService(
     IComponentCacheStore componentCacheStore,
     IVersionRegistryWriteGuard versionRegistryWriteGuard,
     ITransitionSchemaResolver schemaResolver,
+    ISchemaFieldFilterService schemaFieldFilterService,
     IInstanceDataWriteService? instanceDataWriteService = null) : ITransitionValidationService
 {
     /// <inheritdoc />
@@ -43,7 +47,11 @@ public class TransitionValidationService(
         if (result.IsSuccess)
             result = await ValidatePolicyAsync(context, cancellationToken);
 
-        // 3. Master schema over the body merged onto the stored data. After the policy on purpose:
+        // 3. An array whose elements this caller reads incompletely may not be written back by it (vnext#1261).
+        if (result.IsSuccess)
+            result = await GuardProtectedArrayWriteAsync(context, cancellationToken);
+
+        // 4. Master schema over the body merged onto the stored data. After the policy on purpose:
         // it reads the stored document and its cost grows with it, so a request the policy refuses
         // (wrong state, unauthorized actor) never reaches it and never sees a master-schema message.
         if (result.IsSuccess)
@@ -94,13 +102,7 @@ public class TransitionValidationService(
         TransitionExecutionContext context,
         CancellationToken cancellationToken)
     {
-        if (instanceDataWriteService is null
-            || context.Data is null
-            || context.Trigger != TriggerType.Manual
-            || context.Workflow?.Schema is null
-            || context.Instance is null
-            || context.Transition?.HasDataMapping == true
-            || SubflowForwardRule.WillForward(context))
+        if (instanceDataWriteService is null || !IsDirectClientMerge(context))
             return Task.FromResult(Result.Ok());
 
         return instanceDataWriteService.PreviewAppendAsync(
@@ -109,6 +111,108 @@ public class TransitionValidationService(
             context.Workflow,
             ResolveCulture(context.Headers),
             cancellationToken);
+    }
+
+    /// <summary>
+    /// The caller's own body merged straight onto the stored data: Manual trigger, a body, an existing instance with
+    /// a master schema, no transition mapping, not relayed to an active SubFlow (see <see cref="PreviewMasterSchemaAsync"/>).
+    /// </summary>
+    private static bool IsDirectClientMerge(TransitionExecutionContext context)
+        => context.Data is not null
+           && context.Trigger == TriggerType.Manual
+           && context.Workflow?.Schema is not null
+           && context.Instance is not null
+           && context.Transition?.HasDataMapping != true
+           && !SubflowForwardRule.WillForward(context);
+
+    /// <summary>
+    /// vnext#1261: <c>x-roles</c> and <c>x-masking</c> act on every element of an array, and a merge replaces an array
+    /// whole. A caller that is shown an element without a field (or with it masked) and sends the array back would erase
+    /// that field — or store the mask — in every element. Refused here, before admission, as a 400 whatever the array
+    /// holds (so the answer says nothing about the hidden values). Same scope as the master-schema preview: a mapping
+    /// reads the stored data unfiltered and loses nothing, and a System hop's payload is not a client error.
+    /// </summary>
+    /// <remarks>
+    /// <para>Costs a role resolution only when the body carries an array with a guarded or masked path inside its items;
+    /// the schema walk is memoized per schema object and shared with the plan. An unreadable master schema is left to
+    /// the write funnel, which refuses to write protected values without it.</para>
+    /// <para>The plan is built from the request's headers and route values. A transition carries no query parameters, so
+    /// a grant reading <c>$.context.QueryParameters</c> evaluates without them here, as at the long-poll gate — a grant
+    /// on caller-chosen query parameters protects nothing anyway.</para>
+    /// <para>Counted: a field hidden inside the items, a mask on an item field or on scalar items. Not counted: the
+    /// array's own <c>x-roles</c> (an <c>x-roles</c> stored on a scalar <c>items</c> schema guards the array the same
+    /// way) — <c>x-roles</c> does not govern writes of a whole field, here as for any hidden property.</para>
+    /// </remarks>
+    private async Task<Result> GuardProtectedArrayWriteAsync(
+        TransitionExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        // A start (root, or a SubFlow child's) has no stored data yet: the body creates the array, nothing is overwritten.
+        if (!IsDirectClientMerge(context) || context.Instance!.LatestData is null ||
+            context.DataElement is not { ValueKind: JsonValueKind.Object } payload)
+            return Result.Ok();
+
+        var arrays = new List<string>();
+        CollectArrayPaths(payload, string.Empty, arrays);
+        if (arrays.Count == 0)
+            return Result.Ok();
+
+        var schema = await componentCacheStore.GetSchemaAsync(context.Workflow!.Schema!, cancellationToken);
+        if (!schema.IsSuccess)
+            return Result.Ok();
+
+        var itemPaths = SchemaRolesParser.ExposureOf(schema.Value!).ItemPaths;
+        var candidates = arrays.Where(array => HoldsItemPath(itemPaths, array)).ToList();
+        if (candidates.Count == 0)
+            return Result.Ok();
+
+        var plan = await schemaFieldFilterService.PrepareAsync(
+            context.Workflow, context.Instance,
+            new AuthorizationRequestContext(context.Headers, null, context.RouteValues), cancellationToken);
+        if (plan.Outcome != SchemaExposureOutcome.Ready)
+            return Result.Ok();
+
+        foreach (var array in candidates)
+        {
+            if (plan.ObscuresElementsOf(array))
+                return Result.Fail(WorkflowErrors.ProtectedArrayWriteRefused(array));
+        }
+
+        return Result.Ok();
+    }
+
+    /// <summary>True when a rule inside items sits at <paramref name="arrayPath"/> (scalar items) or below it.</summary>
+    private static bool HoldsItemPath(IReadOnlySet<string> itemPaths, string arrayPath)
+    {
+        if (itemPaths.Contains(arrayPath))
+            return true;
+
+        var below = arrayPath + ".";
+        foreach (var path in itemPaths)
+        {
+            if (path.StartsWith(below, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>The outermost arrays of the body, by dot path through objects (an array inside an array is part of it).</summary>
+    private static void CollectArrayPaths(JsonElement node, string path, List<string> arrays)
+    {
+        foreach (var property in node.EnumerateObject())
+        {
+            var childPath = path.Length == 0 ? property.Name : $"{path}.{property.Name}";
+            switch (property.Value.ValueKind)
+            {
+                case JsonValueKind.Array:
+                    arrays.Add(childPath);
+                    break;
+                case JsonValueKind.Object:
+                    CollectArrayPaths(property.Value, childPath, arrays);
+                    break;
+            }
+        }
     }
 
     /// <inheritdoc />

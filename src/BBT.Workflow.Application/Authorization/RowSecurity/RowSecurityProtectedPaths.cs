@@ -95,13 +95,17 @@ public static class RowSecurityProtectedPaths
         _ => null
     };
 
+    /// <summary>
+    /// Related as given or under its rule key: an element position (<c>documents.0.ssn</c>) names the same protected
+    /// path as <c>documents.ssn</c>, because exposure rules inside array items carry no position (vnext#1261).
+    /// </summary>
     private static bool AnyRelated(string field, IEnumerable<string> paths)
     {
+        var key = ExposurePath.ToRuleKey(field);
+        var checkKey = !string.Equals(key, field, StringComparison.Ordinal);
         foreach (var path in paths)
         {
-            if (field.Equals(path, StringComparison.Ordinal) ||
-                field.StartsWith(path + ".", StringComparison.Ordinal) ||
-                path.StartsWith(field + ".", StringComparison.Ordinal))
+            if (ExposurePath.IsRelated(field, path) || (checkKey && ExposurePath.IsRelated(key, path)))
                 return true;
         }
 

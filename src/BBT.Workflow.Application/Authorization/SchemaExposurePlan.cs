@@ -72,4 +72,36 @@ public sealed class SchemaExposurePlan
 
         return InstanceDataRoleFilter.Apply(data, _pathsWithRoles, _visiblePaths, _activeMaskRules, _maskingEngine, storedTokens);
     }
+
+    /// <summary>
+    /// True when this caller reads the elements of the array at <paramref name="arrayPath"/> incompletely (vnext#1261): a
+    /// field inside its items is hidden from it (<c>x-roles</c>), or an element value is masked for it (<c>x-masking</c>,
+    /// including on scalar items, keyed under the array's own path). A merge replaces an array whole, so such a caller
+    /// cannot write the array back without overwriting what it was not shown. <c>x-encryption</c> rules do not count:
+    /// a token or digest sent back is written as the stored value. The array's own <c>x-roles</c> does not count either
+    /// — <c>x-roles</c> does not govern writes of a whole field, as for any hidden property.
+    /// Valid only when <see cref="Outcome"/> is <see cref="SchemaExposureOutcome.Ready"/>.
+    /// </summary>
+    /// <param name="arrayPath">The array's rule key (dot path, no positions).</param>
+    public bool ObscuresElementsOf(string arrayPath)
+    {
+        if (Outcome != SchemaExposureOutcome.Ready)
+            throw new InvalidOperationException($"An exposure plan with outcome {Outcome} cannot be queried.");
+
+        var below = arrayPath + ".";
+        foreach (var guarded in _pathsWithRoles)
+        {
+            if (guarded.StartsWith(below, StringComparison.Ordinal) && !_visiblePaths.Contains(guarded))
+                return true;
+        }
+
+        foreach (var (rulePath, rule) in _activeMaskRules)
+        {
+            if (!rule.IsEncryption &&
+                (rulePath.Equals(arrayPath, StringComparison.Ordinal) || rulePath.StartsWith(below, StringComparison.Ordinal)))
+                return true;
+        }
+
+        return false;
+    }
 }

@@ -58,6 +58,7 @@ public class TransitionValidationServiceMasterSchemaPreviewTests
             _componentCacheStore,
             Substitute.For<IVersionRegistryWriteGuard>(),
             _schemaResolver,
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>(),
             _dataWriteService);
     }
 
