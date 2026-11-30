@@ -1,0 +1,7 @@
+{
+  "releaseNote": {
+    "summary": "Starting a SubFlow reloads the parent in one query instead of three.",
+    "breaking": false,
+    "docs": []
+  }
+}

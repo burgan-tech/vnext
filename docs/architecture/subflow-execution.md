@@ -32,7 +32,9 @@ same-domain child is stamped with are in
 1. `HandleSubFlowStep` creates the correlation and queues `StartSubflowJob` as post-commit work.
 2. `TransitionRunner` commits and disposes the parent stage.
 3. `StartSubflowJobHandler` reloads the parent through `FindForSubflowStartAsync`, builds the mapping
-   context, and enters a child trace lane.
+   context, and enters a child trace lane. The reload is one statement: the parent row joined with its
+   latest data row and the one correlation by id, both at most one row, so a split query would only add
+   two round trips.
 4. `SubflowStarter` evaluates input mapping and calls `IInstanceCommandGateway.StartSubAsync` with
    `sync=true` and `StrictIdempotency=true`.
 5. The routed gateway executes locally for the same domain or uses Dapr service invocation for a

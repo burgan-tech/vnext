@@ -10,6 +10,7 @@ using BBT.Aether.Users;
 using BBT.Workflow.BackgroundJobs.Options;
 using BBT.Workflow.Data;
 using BBT.Workflow.DataSink;
+using BBT.Workflow.Definitions;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Security;
@@ -380,6 +381,55 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
             .ShouldBeFalse();
 
         ctx.Entry(created).State.ShouldBe(EntityState.Detached);
+    }
+
+    [Fact]
+    public async Task Subflow_start_load_is_one_command_with_the_latest_data_and_the_one_correlation()
+    {
+        // StartSubflowJobHandler's reload: both filtered includes are at most one row, so one joined
+        // statement replaces the split query's three without repeating anything.
+        var seeded = await SeedAsync("subflow-start-load");
+        var target = seeded.ChildCorrelations.First(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true);
+
+        var loaded = await repository.FindForSubflowStartAsync(seeded.Id, target.Id, CancellationToken.None);
+
+        loaded.ShouldNotBeNull();
+        recorder.Commands.Count.ShouldBe(1);
+        loaded!.DataList.ShouldHaveSingleItem().Id.ShouldBe(seeded.DataList.Single(d => d.IsLatest).Id);
+        loaded.LatestData.ShouldNotBeNull();
+        loaded.ChildCorrelations.ShouldHaveSingleItem().Id.ShouldBe(target.Id);
+        ctx.Entry(loaded).State.ShouldBe(EntityState.Unchanged);
+        ctx.Entry(loaded.ChildCorrelations.Single()).State.ShouldBe(EntityState.Unchanged);
+    }
+
+    [Fact]
+    public async Task Subflow_start_load_finds_the_correlation_by_id_whatever_its_state()
+    {
+        // Same filter as before the single query: by id only, so a correlation a sync child already
+        // closed is still the one the handler pins.
+        var seeded = await SeedAsync("subflow-start-load-closed");
+        var closed = seeded.ChildCorrelations.Single(c => c.IsCompleted);
+        await using var ctx = CreateContext();
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindForSubflowStartAsync(seeded.Id, closed.Id, CancellationToken.None);
+
+        loaded!.ChildCorrelations.ShouldHaveSingleItem().Id.ShouldBe(closed.Id);
+        loaded.DataList.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Subflow_start_load_answers_null_for_an_unknown_instance()
+    {
+        await using var ctx = CreateContext();
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindForSubflowStartAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None);
+
+        loaded.ShouldBeNull();
     }
 
     private static string OrderByClause(string sql) => sql[sql.IndexOf("ORDER BY", StringComparison.Ordinal)..];
