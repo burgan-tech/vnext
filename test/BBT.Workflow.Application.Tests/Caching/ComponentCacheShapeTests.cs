@@ -43,6 +43,7 @@ public sealed class ComponentCacheShapeTests
                     "versionStrategy": "Minor",
                     "labels": [{"label": "Review", "language": "en"}],
                     "transitions": []
+                    __WAKE__
                 }
             ],
             "sharedTransitions": [],
@@ -63,9 +64,16 @@ public sealed class ComponentCacheShapeTests
         }
         """;
 
-    private static FlowDefinition CreateWorkflow(bool withRowSecurity)
+    /// <summary>The SubProcess wake declaration (vnext#1259) — a member an older runtime does not know.</summary>
+    private const string WakeMember = """
+        ,"wakeOnSubProcessEnd": ["child-flow"]
+        """;
+
+    private static FlowDefinition CreateWorkflow(bool withRowSecurity, bool withWake = true)
     {
-        var json = WorkflowJson.Replace("__ROW_SECURITY__", withRowSecurity ? RowSecurityMember : "");
+        var json = WorkflowJson
+            .Replace("__ROW_SECURITY__", withRowSecurity ? RowSecurityMember : "")
+            .Replace("__WAKE__", withWake ? WakeMember : "");
         var workflow = JsonSerializer.Deserialize<FlowDefinition>(json, JsonSerializerConstants.JsonOptions)!;
         workflow.SetReference(new Reference(FlowKey, Domain, ComponentType, FullVersion));
         return workflow;
@@ -114,7 +122,18 @@ public sealed class ComponentCacheShapeTests
                 Key = FlowKey,
                 Version = FullVersion,
                 Flow = ComponentType,
-                Entity = CreateWorkflow(withRowSecurity: false),
+                Entity = CreateWorkflow(withRowSecurity: false, withWake: false),
+            });
+
+        /// <summary>Writes an entry the way a pre-#1259 runtime did: shape <c>s3</c>, no <c>wakeOnSubProcessEnd</c>.</summary>
+        public Task WritePreWakeAsync(string key)
+            => Cache.SetAsync(key, new CacheEnvelope<FlowDefinition>
+            {
+                Domain = Domain,
+                Key = FlowKey,
+                Version = FullVersion,
+                Flow = ComponentType,
+                Entity = CreateWorkflow(withRowSecurity: true, withWake: false),
             });
     }
 
@@ -173,5 +192,34 @@ public sealed class ComponentCacheShapeTests
         result.IsSuccess.ShouldBeTrue();
         result.Value!.RowSecurity.ShouldNotBeNull();
         await fixture.Backend.Received(1).LoadAsync(Domain, FlowKey, Arg.Any<string?>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task APreWakeEntry_IsNotRead_SoTheWakeDeclarationSurvivesARollingUpgrade()
+    {
+        // vnext#1259: a pod without State.wakeOnSubProcessEnd re-wrote the shared entry under shape s3, without the
+        // declaration. A pod of this release must not read it — it would never wake the waiting state.
+        var fixture = new Fixture();
+        await fixture.WritePreWakeAsync($"{ComponentType}:{Domain}:{FlowKey}:s3:full:1.0.0-pkg.1.0.0");
+
+        var result = await fixture.Sut.GetByVersionAsync(Domain, FlowKey, FullVersion);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.FindState("review")!.WakeOnSubProcessEnd.ShouldBe(["child-flow"]);
+        await fixture.Backend.Received(1).LoadAsync(Domain, FlowKey, Arg.Any<string?>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task TheWakeDeclaration_SurvivesThisReleasesOwnCacheRoundTrip()
+    {
+        // The other half: what this release writes to the shared cache, it reads back with the declaration — a pod
+        // restarted with an empty L1 serves it from L2 unchanged.
+        var writer = new Fixture();
+        (await writer.Sut.GetByVersionAsync(Domain, FlowKey, FullVersion)).IsSuccess.ShouldBeTrue();
+        var entryKey = writer.Cache.Keys.Single(k => k.Contains(":full:"));
+        var entry = await writer.Cache.GetAsync<CacheEnvelope<FlowDefinition>>(entryKey);
+
+        entry.ShouldNotBeNull();
+        entry.Entity!.FindState("review")!.WakeOnSubProcessEnd.ShouldBe(["child-flow"]);
     }
 }

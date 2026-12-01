@@ -236,7 +236,7 @@ public sealed class SubflowFaultService(
 
                 if (closedSubProcess)
                 {
-                    // A sync relay leaves the wake to the Inbox backup; the end stays unsettled until a wake covers it.
+                    // The wake runs on a sync relay too; the end stays unsettled until a wake covers it.
                     if (wakeParent)
                         await WakeParentAsync(input, cancellationToken);
 
@@ -400,19 +400,17 @@ public sealed class SubflowFaultService(
     }
 
     /// <summary>
-    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock; a sync relay leaves it to
-    /// the Inbox backup.
+    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock, on every delivery (a sync
+    /// relay included).
     /// </summary>
     private Task WakeParentAsync(SubFlowFaultedInput input, CancellationToken cancellationToken) =>
-        input.Sync
-            ? Task.CompletedTask
-            : subProcessWake.WakeAsync(
-                new SubProcessWakeRequest(
-                    input.Domain,
-                    input.Flow,
-                    input.InstanceId,
-                    carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
-                cancellationToken);
+        subProcessWake.WakeAsync(
+            new SubProcessWakeRequest(
+                input.Domain,
+                input.Flow,
+                input.InstanceId,
+                carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
+            cancellationToken);
 
     private async Task MarkSettlementBestEffortAsync(
         Guid subInstanceId,

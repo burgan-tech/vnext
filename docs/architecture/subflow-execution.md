@@ -209,10 +209,12 @@ transition. Without `wakeOnSubProcessEnd` nothing changes: a `P` end only closes
 1. **Doorbell.** A `P` end whose flow is named by a state of the live parent's flow closes the correlation but leaves
    `SettledAt` null — a wake is owed. Any other `P` end is settled at close, as before. The duplicate probe answers
    `WakeOwed` for a closed-but-unsettled `P` end, and a redelivery only runs the wake again — before the terminal lock,
-   and also after a lock wait the holder ended (the Inbox backup of a sync relay that closed the end and left the wake
-   to it).
-2. **Wake**, after the terminal lock and only on an asynchronous delivery (a sync relay leaves it to the Inbox
-   backup, so the child's caller never waits for the parent's chain). Per pass, from one snapshot of the parent:
+   and also after a lock wait the holder ended (the other delivery of the same end closed it).
+2. **Wake**, after the terminal lock, on every delivery — a sync relay included, as the `S` resume does. A child's
+   sync caller therefore waits for the parent's evaluation and, when a transition fires, for its chain. Leaving the
+   wake of a sync end to the Inbox backup was measured unsafe: a cross-domain end has no backup (the child domain's
+   Inbox drops an event whose parent is hosted elsewhere, [event publish modes § Failure semantics](../runtime/event-publish-modes.md)),
+   and a same-domain backup is lost while the Inbox worker is down. Per pass, from one snapshot of the parent:
    - parent Completed / Faulted / Passive → settle every owed end;
    - ends the current state does not wait on → settle them (a later hop's step 80 reads them, already closed — hop
      writes commit at once);
@@ -227,8 +229,9 @@ transition. Without `wakeOnSubProcessEnd` nothing changes: a `P` end only closes
    A pass that evaluated settles the ends it covered; after a handoff it looks again for ends that closed while the
    winner's chain ran. After five passes with ends still owed the wake fails (log 10289), so the delivery is retried
    rather than acknowledged with no trigger left. The evaluation runs under an empty transition key and passes the
-   state-machine policy through `ResumeModeSpecification`, like the `S` resume; a fan-in rule that throws faults the
-   parent, as on any other evaluation of it.
+   state-machine policy through `ResumeModeSpecification`, like the `S` resume. A fan-in rule that throws counts as not
+   satisfied, as on any automatic transition (log 10270 `Condition script failed`): the gate stays shut, the end is
+   settled, the parent is neither faulted nor given an incident, and it can still be cancelled.
 3. **Rest re-check.** When a run of the transition runner that owned the parent of a flow declaring
    `wakeOnSubProcessEnd` ends — on every exit: rest, post-commit settle or fault, or a failed stage that released or
    faulted the parent — the runner runs the wake once more for any end a wake deferred while that run owned the parent.
@@ -248,14 +251,22 @@ closes and the gate can count it. The completion and cancel events carry no sub-
 end such a parent receives. The Inbox retry budget bounds it (`AetherInboxOptions.MaxRetryCount`, 5 by default, with
 exponential backoff); a correlation that never comes — the parent's hop crashed between the child's start and the
 write — dead-letters the end. Every other flow acknowledges it, as before. A parent definition that cannot be read
-counts as opted in, both for the doorbell (the wake then decides once it can read it) and for this retry.
+counts as opted in, both for the doorbell (the wake then decides once it can read it) and for this retry. Across domains
+there is no redelivery: the child domain's Inbox drops an end whose parent is hosted elsewhere, so a child in another
+domain that ends inside its own start (started synchronously, all-automatic) leaves its correlation open — the gate
+never opens and `updateData` does not open it; only cancel ends the parent (measured 2026-12-01, known issue
+`subprocess-wake-cross-domain-early-end`).
 
 **Known windows.** A crash between an owner's rest and its re-check, with every delivery of the deferred end already
 spent, leaves the gate shut until something else moves the parent (`updateData`, cancel) — a reconciler is a follow-up.
+A cross-domain end has one delivery, the relay: a wake that fails there (or a relay that fails) leaves the end owed
+until the parent's next rest re-check or another end's wake, as for any cross-domain terminal relay.
 A runner exit by exception (not a returned failure) skips the re-check; the caller's own retry re-runs the hop.
 During a rolling upgrade an older pod settles `P` ends at close and parks without the marker; enable
 `wakeOnSubProcessEnd` once every pod runs this release. An instance parked before the upgrade carries no marker until
-its next rest.
+its next rest. The component cache shape is `s4` from this release (`ComponentCacheShape`): an older pod re-writes a
+cached definition without `wakeOnSubProcessEnd`, and without the separate shape a newer pod reading that entry would
+silently stop waking the state (measured with a master pod on the same Redis).
 
 ## Carried Headers from the Child
 

@@ -25,10 +25,13 @@ namespace BBT.Workflow.Caching;
 /// </para>
 /// <para>History: no segment — before row security; <c>s2</c> — <c>Workflow.RowSecurity</c> (row security, vnext#1107);
 /// <c>s3</c> — resolution entries written from a version list that ran out of memory part-way (an older version
-/// cached as the answer for a floating request) are left behind.</para>
+/// cached as the answer for a floating request) are left behind; <c>s4</c> — <c>State.wakeOnSubProcessEnd</c>
+/// (vnext#1259): an older pod re-writes the entry without it, and a newer pod reading that entry no longer wakes the
+/// waiting state when a SubProcess child ends — the gate stays shut with no error (measured: a master pod run against
+/// the same Redis stripped the declaration from three lab flows for the next pods).</para>
 /// </remarks>
 public static class ComponentCacheShape
 {
     /// <summary>The current shape segment, written between the component key and the entry kind.</summary>
-    public const string Version = "s3";
+    public const string Version = "s4";
 }

@@ -64,8 +64,8 @@ public static class SubProcessWakeRules
 
     /// <summary>
     /// Answers a terminal probe that leaves nothing to close — before the terminal lock, or after a lock wait the holder
-    /// ended: an owed wake runs the wake (<paramref name="wakeParent"/>; a no-op on a sync relay, which leaves it to the
-    /// Inbox backup), an already-settled or conflicting end is acknowledged. Returns false for
+    /// ended: an owed wake runs the wake (<paramref name="wakeParent"/>), an already-settled or conflicting end is
+    /// acknowledged. Returns false for
     /// <see cref="SubItemTerminalProbe.Proceed"/>: the caller closes the end.
     /// </summary>
     /// <param name="probe">The probe's answer.</param>
@@ -85,8 +85,8 @@ public static class SubProcessWakeRules
 
             case SubItemTerminalProbe.WakeOwed:
                 // The end is closed and its parent's wake still owed (vnext#1259): nothing to close, only the wake runs.
-                // After a lock wait this is the backup of a sync relay that closed it (the relay leaves the wake to the
-                // backup), or a redelivery after a wake that failed.
+                // After a lock wait this is the other delivery of the same end (relay or Inbox backup) that closed it,
+                // or a redelivery after a wake that failed.
                 activity?.SetTag("vnext.subflow.result", $"subprocess_wake_owed_{phase}");
                 await wakeParent();
                 break;

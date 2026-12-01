@@ -483,7 +483,7 @@ public sealed class SubflowFaultServiceTests
     }
 
     [Fact]
-    public async Task FaultAsync_SubProcessAWaitingStateNames_OnASyncRelay_LeavesTheWakeToTheInbox()
+    public async Task FaultAsync_SubProcessAWaitingStateNames_OnASyncRelay_WakesTheParentInline()
     {
         var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
         SetupParentInstance(parent);
@@ -492,13 +492,13 @@ public sealed class SubflowFaultServiceTests
         await CreateService().FaultAsync(CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}"), sync: true));
 
         parent.FindCorrelationBySubInstanceId(subInstanceId)!.SettledAt.ShouldBeNull();
-        _subProcessWake.VerifyNoOtherCalls();
+        VerifyWokeParent(parent.Id, Times.Once());
     }
 
     [Fact]
     public async Task FaultAsync_WhenTheLockWaitEndsOnAnOwedWake_RunsTheWake()
     {
-        // The backup that collided with a sync relay: the relay closed the end and left the wake to it.
+        // The other delivery of the same end closed it while this one waited: this delivery runs the wake too.
         var input = CreateInput(Guid.NewGuid(), Guid.NewGuid(), CreateJsonElement("{}"));
         _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
         _terminalGuard

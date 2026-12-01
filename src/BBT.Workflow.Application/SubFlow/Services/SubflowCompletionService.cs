@@ -314,8 +314,8 @@ public sealed class SubflowCompletionService(
 
                 if (closedSubProcess)
                 {
-                    // A sync relay leaves the wake to the Inbox backup, so the child's caller never waits for the parent's
-                    // chain; the Inbox delivery is never sync, and the end stays unsettled until a wake covers it.
+                    // The wake runs on a sync relay too (the child's caller waits, as for the S resume); the end stays
+                    // unsettled until a wake covers it.
                     if (wakeParent)
                         await WakeParentAsync(completedInput, cancellationToken);
 
@@ -454,20 +454,18 @@ public sealed class SubflowCompletionService(
     }
 
     /// <summary>
-    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock. A sync relay leaves it to
-    /// the Inbox backup (never sync), so the child's caller never waits for the parent's chain; the end stays unsettled
-    /// until a wake covers it.
+    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock, on every delivery — a
+    /// sync relay included, as the <c>S</c> resume does: a cross-domain end has no Inbox backup to leave it to. The end
+    /// stays unsettled until a wake covers it.
     /// </summary>
     private Task WakeParentAsync(FlowCompletedInput input, CancellationToken cancellationToken) =>
-        input.Sync
-            ? Task.CompletedTask
-            : subProcessWake.WakeAsync(
-                new SubProcessWakeRequest(
-                    input.Domain,
-                    input.Flow,
-                    input.InstanceId,
-                    carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
-                cancellationToken);
+        subProcessWake.WakeAsync(
+            new SubProcessWakeRequest(
+                input.Domain,
+                input.Flow,
+                input.InstanceId,
+                carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
+            cancellationToken);
 
     private Task WarmCallerRolesBeforeLockAsync(
         Result<SubflowOutputMappingPlan>? preparedMapping,

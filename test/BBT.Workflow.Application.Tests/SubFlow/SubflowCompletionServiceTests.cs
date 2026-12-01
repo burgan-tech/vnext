@@ -468,10 +468,10 @@ public sealed class SubflowCompletionServiceTests
     }
 
     [Fact]
-    public async Task CompletionAsync_SubProcessAWaitingStateNames_OnASyncRelay_LeavesTheWakeToTheInbox()
+    public async Task CompletionAsync_SubProcessAWaitingStateNames_OnASyncRelay_WakesTheParentInline()
     {
-        // The child's sync caller must not wait for the parent's chain: the sync relay closes the end and leaves it
-        // owed; the Inbox backup (never sync) runs the wake.
+        // A sync relay wakes the parent too, as the S resume does: a cross-domain end has no Inbox backup, and a
+        // same-domain backup is lost while the Inbox is down — leaving the wake to it left the gate shut.
         var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
         _instanceRepository
             .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
@@ -480,8 +480,9 @@ public sealed class SubflowCompletionServiceTests
 
         await CreateService().CompletionAsync(CreateInput(parent.Id, subInstanceId, sync: true));
 
-        parent.FindCorrelationBySubInstanceId(subInstanceId)!.SettledAt.ShouldBeNull();
-        _subProcessWake.VerifyNoOtherCalls();
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.SettledAt.ShouldBeNull(); // the wake settles it, not the close
+        VerifyWokeParent(parent.Id, Times.Once());
+        _workflowExecutionService.VerifyNoOtherCalls(); // never the S resume
     }
 
     [Fact]
@@ -541,8 +542,9 @@ public sealed class SubflowCompletionServiceTests
     [Fact]
     public async Task CompletionAsync_WhenTheLockWaitEndsOnAnOwedWake_RunsTheWake()
     {
-        // The backup that collided with a sync relay: the relay closed the end and left the wake to it. The wait stops
-        // once the holder committed, and the late probe answers WakeOwed — the backup must run the wake, not acknowledge.
+        // The other delivery of the same end (relay or Inbox backup) closed it while this one waited. The wait stops once
+        // the holder committed, and the late probe answers WakeOwed — this delivery runs the wake too (the holder's wake
+        // may have failed); a second wake of a covered end finds nothing owed.
         var input = CreateInput(Guid.NewGuid(), Guid.NewGuid());
         _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
         _terminalGuard
@@ -557,7 +559,7 @@ public sealed class SubflowCompletionServiceTests
     }
 
     [Fact]
-    public async Task CompletionAsync_WhenTheLockWaitEndsOnAnOwedWake_OnASyncRelay_LeavesItToTheInbox()
+    public async Task CompletionAsync_WhenTheLockWaitEndsOnAnOwedWake_OnASyncRelay_RunsTheWake()
     {
         var input = CreateInput(Guid.NewGuid(), Guid.NewGuid(), sync: true);
         _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
@@ -568,7 +570,7 @@ public sealed class SubflowCompletionServiceTests
 
         await CreateService().CompletionAsync(input);
 
-        _subProcessWake.VerifyNoOtherCalls();
+        VerifyWokeParent(input.InstanceId, Times.Once());
         _instanceRepository.VerifyNoOtherCalls();
     }
 
