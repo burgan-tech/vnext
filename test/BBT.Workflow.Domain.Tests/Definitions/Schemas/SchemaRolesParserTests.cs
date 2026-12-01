@@ -182,11 +182,10 @@ public sealed class SchemaRolesParserTests
     }
 
     [Fact]
-    public void ParseExposure_DoesNotDescendIntoItemsOrDefs()
+    public void ParseExposure_DoesNotDescendIntoDefs()
     {
-        var schema = JsonDocument.Parse(@"{ ""properties"": {
-            ""accounts"": { ""type"": ""array"", ""items"": { ""type"": ""object"", ""properties"": {
-                ""iban"": { ""type"": ""string"", ""x-masking"": { ""operator"": ""mask"" } } } } } },
+        // Array items are walked since vnext#1261 (SchemaRolesParserArrayItemsTests); $defs never are.
+        var schema = JsonDocument.Parse(@"{ ""properties"": { ""plain"": { ""type"": ""string"" } },
             ""$defs"": { ""x"": { ""properties"": { ""y"": { ""type"": ""string"", ""x-masking"": { ""operator"": ""mask"" } } } } } }").RootElement;
 
         SchemaRolesParser.ParseExposure(schema).IsEmpty.ShouldBeTrue();

@@ -114,6 +114,62 @@ public sealed class StartInstanceOutput : InstanceOutputBase
     /// answers with the concrete version it landed on. Null from a runtime that predates the field.
     /// </summary>
     public string? FlowVersion { get; set; }
+
+    /// <summary>
+    /// The SubFlow child's latest <c>sub:state-changed</c> notification, as of this response. Set only on
+    /// a runtime-internal sync child start (<c>sub/instances/start</c>) of a SubFlow child that has
+    /// published one; null everywhere else, so a client start never carries it. Lets a parent in
+    /// another domain record the state its child rests in when the outbox copy cannot reach it — the
+    /// child domain's Inbox drops a notification whose parent lives elsewhere. Null from a runtime that
+    /// predates the field: the parent then behaves as before.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public SubStateSnapshot? SubState { get; set; }
+}
+
+/// <summary>
+/// The values of a SubFlow child's <c>InstanceSubStateChangedEvent</c>, carried on its runtime start
+/// response. Same meaning field for field as the event.
+/// </summary>
+public sealed class SubStateSnapshot
+{
+    /// <summary>The child's effective state.</summary>
+    public string State { get; set; } = string.Empty;
+
+    /// <summary>Type of <see cref="State"/>.</summary>
+    public StateType StateType { get; set; }
+
+    /// <summary>Subtype of <see cref="State"/>.</summary>
+    public StateSubType StateSubType { get; set; }
+
+    /// <summary>The child's effective status code at rest.</summary>
+    public string? Status { get; set; }
+
+    /// <summary>The child's notification counter for this notification (the ordering authority).</summary>
+    public long NotificationSeq { get; set; }
+
+    /// <summary>When the child last changed.</summary>
+    public DateTime ChangedAt { get; set; }
+
+    /// <summary>
+    /// The child's latest notification, or null when it is not a SubFlow child or has published none.
+    /// </summary>
+    public static SubStateSnapshot? From(Instance? instance)
+    {
+        if (instance is not { IsSubFlow: true, SubStateNotificationSeq: > 0 } || instance.EffectiveState is null)
+            return null;
+
+        return new SubStateSnapshot
+        {
+            State = instance.EffectiveState,
+            // Same fallbacks as Instance.PublishSubStateChangedEvent.
+            StateType = instance.EffectiveStateType ?? StateType.Intermediate,
+            StateSubType = instance.EffectiveStateSubType ?? StateSubType.None,
+            Status = instance.EffectiveStatus.Code,
+            NotificationSeq = instance.SubStateNotificationSeq,
+            ChangedAt = instance.ModifiedAt ?? instance.CreatedAt
+        };
+    }
 }
 
 /// <summary>

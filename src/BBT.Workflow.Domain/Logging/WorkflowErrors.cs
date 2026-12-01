@@ -393,6 +393,19 @@ public static class WorkflowErrors
             target: state);
 
     /// <summary>
+    /// A client body writes the array at <paramref name="path"/>, whose elements carry fields this caller cannot see or sees
+    /// masked (vnext#1261). An array is replaced whole on write, so the write would overwrite them in every element. The
+    /// message names the array only — never which element fields are hidden.
+    /// </summary>
+    public static Error ProtectedArrayWriteRefused(string path)
+        => Error.Validation(
+            WorkflowErrorCodes.ProtectedArrayWriteRefused,
+            $"The request writes \"{path}\", whose elements carry fields this caller cannot see or sees masked; an array is " +
+            "replaced whole when it is written, so this would overwrite them. Change it through a transition with a mapping, " +
+            "or as a caller that sees every element field.",
+            target: path);
+
+    /// <summary>
     /// A request introduced a value carrying the reserved <c>ENCRYPTED:AES256:</c> prefix at <paramref name="path"/>
     /// that is not the token already stored there. The value is never echoed.
     /// </summary>

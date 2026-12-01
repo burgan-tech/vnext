@@ -32,7 +32,9 @@ same-domain child is stamped with are in
 1. `HandleSubFlowStep` creates the correlation and queues `StartSubflowJob` as post-commit work.
 2. `TransitionRunner` commits and disposes the parent stage.
 3. `StartSubflowJobHandler` reloads the parent through `FindForSubflowStartAsync`, builds the mapping
-   context, and enters a child trace lane.
+   context, and enters a child trace lane. The reload is one statement: the parent row joined with its
+   latest data row and the one correlation by id, both at most one row, so a split query would only add
+   two round trips.
 4. `SubflowStarter` evaluates input mapping and calls `IInstanceCommandGateway.StartSubAsync` with
    `sync=true` and `StrictIdempotency=true`.
 5. The routed gateway executes locally for the same domain or uses Dapr service invocation for a
@@ -95,6 +97,10 @@ from the `flowVersion` of the start response, not the authored reference (`1.0` 
 remote runtime, or a SubProcess started through the remote-invoker path, returns no version and keeps
 the authored reference. The pin is best-effort: it lands right after the start returns (a sync child's
 own resume inside the start still sees the authored value), and a failed pin only logs a warning.
+The pin is one single-column `UPDATE` (`TryPinSubFlowVersionAsync`), because a sync child has already
+closed this correlation in its own scope by then. The handler pins its tracked copy too, so a later
+whole-graph save cannot put the authored value back; the repository then accepts that copy's two
+pinned columns as persisted, so the unit of work's final save does not write them a second time.
 
 The council session `2026-09-22-sync-subprocess-continuation-admission` closed `VOID` on this rule:
 the sync/async divergence was a **symptom of the invalid definition**, not a runtime defect to patch
@@ -137,11 +143,25 @@ The same short-circuit applies to an **intermediate level of a nested start chai
 `StartSubflowJob`. The hop that entered the SubFlow state was marked terminal, so no status was
 deferred (`ContinuationSet.ResolvedStatus` is null; every inline hop gets fresh directives), and the
 settle could schedule no notification, flip nothing and publish nothing — whether the child is still
-running or completed inline and resumed this parent in its own scope. The client-facing root still
-settles from the authoritative reload, because its response projects the aggregate. `StartSubflowJobHandler`
+running or completed inline and resumed this parent in its own scope. `StartSubflowJobHandler`
 no longer re-reads the parent after a sync child either: that `ClientResponse` had no reader past the
 barrier. Measured on morph-idm `zeebe-approval` (test, 2026-11-03): nine `PostCommit.Settle` spans of
 58 ms average and four discarded re-reads of ~100 ms in one depth-4 start request.
+
+The **client-facing root** of such a handoff skips its settlement too
+(`TransitionRunner.IsSettleFreeClientHandoff`) when its only post-commit jobs are `StartSubflowJob` /
+`ForwardToSubflowJob` and no status was resolved — the same reason it could write nothing — and the
+caller builds its response from its own re-read of the row (`WorkflowExecutionContext.ResponseRereadsInstance`:
+a client `sync=true` start or transition without `SuppressResponseEnrichment`). The runner hands back a
+placeholder `Busy` marked `InstanceOutputBase.StatusFromResponseRead`, and the sync enrichment — which
+re-read a Busy parent anyway — takes the status from that read. The response's `status` therefore comes
+from the same read as the rest of its body (before, it came from the settlement's earlier reload and
+could say `B` beside a `currentState` the child had already moved on), and the request no longer takes
+the status lock after its commit, so it cannot answer `409 InstanceLockConflict` for work that is
+already committed. Jobs, runtime relays and async accepts keep the locked settle: they read the output's
+status themselves. Measured on the core suite (council session 2026-11-29, item 4): 148 such settles,
+every one `vnext.settle.cas=skipped`; skipping them removed the status lock pair, the settlement reload
+and an empty commit from each such request, with identical suite results.
 
 ## Completion and Parent Resume
 

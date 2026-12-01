@@ -144,7 +144,10 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 
 - Order `x-roles → x-masking → x-encryption` in ONE pass (`SchemaFieldFilterService` →
   `InstanceDataRoleFilter.Apply`), one evaluator. Never add a second masking stage — the data-function
-  cache stores the filtered body (generation `v3` + `-nomask` in key AND ETag; token rows never cached).
+  cache stores the filtered body (generation `v4` + `-nomask` in key AND ETag; token rows never cached).
+- Inside array `items` (#1261) a rule key is the array path + field, no position, any depth; tokens are keyed by the
+  concrete path (`documents[0].ssn`) and bound to `documents[].ssn` (`InstanceDataPath`). A direct client merge writing an
+  array the caller reads incompletely is 400 `Instance:100056` (`SchemaExposurePlan.ObscuresElementsOf`).
 - `x-masking.roles` / `x-encryption.roles` are allow-only exemption lists; `deny` is rejected at publish;
   a role-less caller never satisfies a role-bound grant (`IsUnprovableRoleBoundGrant`).
 - ONE read path: `IInstanceDataReadService` (GET, list, data function, sync response, Get* tasks). Do not
@@ -398,7 +401,8 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 
 - Built by `TransitionContextFactory` (workflow from `IComponentCacheStore`, instance from `GetActiveAsync`).
 - Inline hops reuse via `CreateFromPreloaded(previous.Workflow, previous.Instance)`; never carry a
-  tracked instance across post-commit, subflow callback or retry boundaries.
+  tracked instance across post-commit, subflow callback or retry boundaries. Sole exception: a sync start
+  hop takes the instance its request just created, attached Unchanged (`TryAttachCreatedAsync`), never detached.
 - `Cache` is cleared at Finalize; `Directives` accumulate mutations; payload overlays `input.Data?.Attributes`.
 - Full guide: `docs/architecture/inline-chain-context-reuse.md`.
 

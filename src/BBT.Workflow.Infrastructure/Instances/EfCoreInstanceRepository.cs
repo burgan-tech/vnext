@@ -232,10 +232,13 @@ public sealed class EfCoreInstanceRepository(
     {
         using var activity = PipelineStepActivityHelper.StartOperationActivity("Instance.Query.Execute");
         var dbSet = await GetDbSetAsync();
+        // One statement, not three: both filtered includes resolve to at most one row (the latest data
+        // row; the correlation by its primary key), so joining them repeats nothing — no jsonb copy, no
+        // cartesian growth — and the split query's two extra round trips buy nothing here.
         var instance = await dbSet
             .Include(i => i.DataList.Where(d => d.IsLatest))
             .Include(i => i.ChildCorrelations.Where(c => c.Id == correlationId))
-            .AsSplitQuery()
+            .AsSingleQuery()
             .FirstOrDefaultAsync(i => i.Id == instanceId, cancellationToken);
         instance?.MarkDataPartiallyLoaded();
         return instance;
@@ -657,6 +660,36 @@ public sealed class EfCoreInstanceRepository(
         if (effectiveStatus is not null)
             instance.SetEffectiveStatus(effectiveStatus);
         await AlignStatusBaselineAsync(instance);
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> TryAttachCreatedAsync(Instance instance, CancellationToken cancellationToken = default)
+    {
+        // Events left on the aggregate would ride this unit of work's next save and be published again.
+        if (instance.GetDomainEvents().Count > 0)
+            return false;
+
+        var context = await GetDbContextAsync();
+        if (context.Entry(instance).State != EntityState.Detached)
+            return true;
+
+        // A second tracked copy of any key in the graph would make Attach throw half way through.
+        var dataIds = instance.DataList.Select(d => d.Id).ToHashSet();
+        var correlationIds = instance.ChildCorrelations.Select(c => c.Id).ToHashSet();
+        var conflict = context.ChangeTracker.Entries().Any(e => e.Entity switch
+        {
+            Instance tracked => tracked.Id == instance.Id,
+            InstanceData row => dataIds.Contains(row.Id),
+            InstanceCorrelation correlation => correlationIds.Contains(correlation.Id),
+            _ => false
+        });
+        if (conflict)
+            return false;
+
+        // Attach walks the graph and marks every entity with a set key Unchanged; their current values,
+        // which are the committed ones, become the baseline the next save compares against.
+        context.Attach(instance);
         return true;
     }
 
@@ -1464,11 +1497,12 @@ public sealed class EfCoreInstanceRepository(
     /// fixed-shape single-row projections executed on every state/data poll.
     /// <para>
     /// The cache is keyed per <see cref="IModel"/> and never shared across models: a compiled
-    /// query binds to the model of the first context it executes against, and schema-per-flow
-    /// bakes the schema name into each compiled model (<see cref="Data.SchemaAwareModelCacheKeyFactory"/>).
-    /// One static delegate would therefore silently run every tenant's polls against the first
-    /// tenant's schema. Keyed weakly so an entry is dropped together with its model if EF evicts
-    /// the model from its own cache; the table is bounded by the live schema count.
+    /// query binds to the model of the first context it executes against. Runtime (unit-of-work)
+    /// contexts all share the one schema-placeholder model, so they share one entry; a migration,
+    /// design-time or directly resolved context still bakes its schema into its own model
+    /// (<see cref="Data.SchemaAwareModelCacheKeyFactory"/>), and one static delegate would run its
+    /// polls against whichever model compiled first. Keyed weakly so an entry is dropped together
+    /// with its model if EF evicts the model from its own cache.
     /// </para>
     /// <para>
     /// The projections below MUST mirror <see cref="ProjectStateFingerprint"/> /

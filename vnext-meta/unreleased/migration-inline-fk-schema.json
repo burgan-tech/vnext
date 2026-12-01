@@ -1,0 +1,7 @@
+{
+  "releaseNote": {
+    "summary": "DbMigrator: foreign keys declared inside CreateTable now reference the flow schema, so upgrading through a transaction-mode pooler no longer fails with 42P01.",
+    "breaking": false,
+    "docs": []
+  }
+}

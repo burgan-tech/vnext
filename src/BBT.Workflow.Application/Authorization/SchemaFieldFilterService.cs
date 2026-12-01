@@ -82,7 +82,7 @@ public sealed class SchemaFieldFilterService(
         {
             var schemaResult = await componentCacheStore.GetSchemaAsync(reference, cancellationToken);
             if (!schemaResult.IsSuccess) return SchemaExposurePlan.Unreadable;
-            metadata = SchemaRolesParser.ParseExposure(schemaResult.Value!.Schema);
+            metadata = SchemaRolesParser.ExposureOf(schemaResult.Value!);
             _listMetadata?.Add(key, metadata);
         }
 

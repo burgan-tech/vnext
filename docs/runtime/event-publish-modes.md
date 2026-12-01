@@ -147,6 +147,20 @@ Implementation notes for the coalescing:
   its own initial state (e.g. `subflow-orchestration-grandchild` → `grandchild-initial`) nothing
   moves afterwards, so the pipeline's rest point has nothing to publish and this is the parent's
   ONLY notification for that child. Removing it silently strands the parent's `effectiveState`.
+- **A cross-domain parent gets the creation notification from the start response.** The flush is
+  never relayed, so it travels the outbox alone, on the CHILD domain's topic, and that domain's Inbox
+  drops it (the parent lives elsewhere). Usually harmless: the child's start hop flips Busy → Active
+  and that settlement publishes again, through the relay, across the boundary. A child that comes to
+  rest in Busy (a Busy-subtype initial state, a parked chain) publishes nothing more, so the parent
+  would project its own SubFlow state until the child next moved. The runtime child start
+  (`sub/instances/start`) therefore answers with the child's latest notification
+  (`StartInstanceOutput.SubState`), and `SubflowStarter` applies it through `SubflowStateService` —
+  only when it is the creation notification (`NotificationSeq == 1`) and the child's domain is not
+  hosted here, so a same-domain start or a child that published again costs nothing. Span tags:
+  `vnext.subflow.creation_state_from_response` on `SubFlow.Start`, `vnext.subflow.delivery =
+  start-response` on `SubFlow.StateChange`. A child runtime that predates the field answers without
+  it and the parent behaves as before; best effort, a failed apply is logged (40999), never a failed
+  start. Pinned by vnext-example `BusyRestNotificationCrossDomainTests`.
 - The coalescing state is two unmapped private fields on the aggregate. Their lifetime is the
   tracked instance's, which is exactly one episode: the inline auto-chain reuses it
   (`CreateFromPreloaded`), every post-commit / retry / subflow-callback boundary loads a fresh one.

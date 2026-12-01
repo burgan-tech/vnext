@@ -394,6 +394,64 @@ public class SchemaComponentValidatorTests
         result.ValidationErrors.ShouldContain(e => e.MemberNames.Contains("schema.x-roles"));
     }
 
+    /// <summary>
+    /// vnext#1261: grants inside array items were never validated (the walk followed properties only); they are now,
+    /// under the same member, and the message names the item path with its array marker.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"grant":"allow"}""")]
+    [InlineData("""{"role":"$user.$CreatedBy","grant":"allow"}""")]
+    public void Validate_WhenAnItemFieldsXRolesIsMalformed_ShouldFailUnderSchemaXRoles(string entry)
+    {
+        var result = _validator.Validate(MasterSchema(
+            "\"documents\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" +
+            "\"addedBy\":{\"type\":\"string\",\"x-roles\":[" + entry + "]}}}}"));
+
+        result.IsValid.ShouldBeFalse();
+        result.ValidationErrors.ShouldContain(e => e.MemberNames.Contains("schema.x-roles") &&
+                                                   e.ErrorMessage!.Contains("documents[].addedBy"));
+    }
+
+    [Fact]
+    public void Validate_WhenXRolesSitsOnAnItemsSchema_ShouldPublishWithAWarning()
+    {
+        // vnext#1261: an x-roles the runtime never reads always published; it is reported, not refused.
+        var result = _validator.Validate(MasterSchema(
+            "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-roles\":[{\"role\":\"a\",\"grant\":\"allow\"}]}}"));
+
+        result.IsValid.ShouldBeTrue(string.Join(" | ", result.ValidationErrors.Select(e => e.ErrorMessage)));
+        result.Warnings.ShouldContain(w => w.MemberNames.Contains("schema.x-roles"));
+    }
+
+    [Fact]
+    public void Validate_WhenAPlacementWarningMeetsAnEngineRefusal_ShouldStillRunTheEngineCheck()
+    {
+        // A warning is not an error: the engine check (where a host without a hash salt refuses a hash rule) still runs.
+        var engine = NSubstitute.Substitute.For<BBT.Workflow.Authorization.IFieldMaskingEngine>();
+        NSubstitute.SubstituteExtensions.Returns(
+            engine.Validate(NSubstitute.Arg.Any<BBT.Workflow.Definitions.Schemas.FieldMaskRule>()),
+            (System.Collections.Generic.IReadOnlyList<string>)new[] { "engine says no" });
+
+        var result = new SchemaComponentValidator(engine).Validate(MasterSchema(
+            "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-roles\":[{\"role\":\"a\",\"grant\":\"allow\"}]}}," +
+            "\"iban\":{\"type\":\"string\",\"x-masking\":{\"operator\":\"mask\"}}"));
+
+        result.IsValid.ShouldBeFalse();
+        result.ValidationErrors.ShouldContain(e => e.ErrorMessage == "Field 'iban': engine says no");
+        result.Warnings.ShouldContain(w => w.MemberNames.Contains("schema.x-roles"));
+    }
+
+    [Fact]
+    public void Validate_WhenXRolesAndMaskingSitInsideArrayItems_ShouldPass()
+    {
+        var result = new SchemaComponentValidator(new BBT.Workflow.Authorization.FakeFieldMaskingEngine()).Validate(MasterSchema(
+            "\"documents\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" +
+            "\"addedBy\":{\"type\":\"string\",\"x-roles\":[{\"role\":\"a\",\"grant\":\"allow\"}]}," +
+            "\"iban\":{\"type\":\"string\",\"x-masking\":{\"operator\":\"mask\",\"params\":{\"keepLast\":4}}}}}}"));
+
+        result.IsValid.ShouldBeTrue(string.Join(" | ", result.ValidationErrors.Select(e => e.ErrorMessage)));
+    }
+
     [Fact]
     public void Validate_WhenXMaskingExemptionUsesACombinator_ShouldFailWithTheExemptionRule()
     {

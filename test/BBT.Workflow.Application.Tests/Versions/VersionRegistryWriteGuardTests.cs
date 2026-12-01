@@ -201,7 +201,8 @@ public class VersionRegistryWriteGuardTests
             Substitute.For<IJsonSchemaValidator>(),
             Substitute.For<IComponentCacheStore>(),
             guard,
-            NoSchemaResolver());
+            NoSchemaResolver(),
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
         var context = CreateContext(RuntimeSysSchemaInfo.VersionRegistry, Flow, """{"defaultVersion":"2.4"}""");
 
         var result = await service.ValidateAsync(context, CancellationToken.None);
@@ -224,7 +225,8 @@ public class VersionRegistryWriteGuardTests
             Substitute.For<IJsonSchemaValidator>(),
             Substitute.For<IComponentCacheStore>(),
             guard,
-            NoSchemaResolver());
+            NoSchemaResolver(),
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
         var context = CreateContext("customer-onboarding", "abc", """{"defaultVersion":"zzz"}""");
 
         var result = await service.ValidateSchemaAsync(context, CancellationToken.None);
@@ -245,7 +247,8 @@ public class VersionRegistryWriteGuardTests
             Substitute.For<IJsonSchemaValidator>(),
             Substitute.For<IComponentCacheStore>(),
             guard,
-            NoSchemaResolver());
+            NoSchemaResolver(),
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
         var context = CreateContext(RuntimeSysSchemaInfo.VersionRegistry, Flow, """{"defaultVersion":"2.1"}""");
 
         var result = await service.ValidateSchemaAsync(context, CancellationToken.None);
@@ -288,6 +291,8 @@ public class VersionRegistryWriteGuardTests
         services.AddSingleton(Substitute.For<IJsonSchemaValidator>());
         services.AddSingleton(Substitute.For<IComponentCacheStore>());
         services.AddSingleton(NoSchemaResolver());
+        // vnext#1261: the array-write guard's plan builder is required too; the Application module registers it.
+        services.AddSingleton(Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
 
         using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true });
         using var scope = provider.CreateScope();
@@ -298,6 +303,8 @@ public class VersionRegistryWriteGuardTests
         scope.ServiceProvider.GetRequiredService<IVersionRegistryWriteGuard>().ShouldBeOfType<VersionRegistryWriteGuard>();
         typeof(TransitionValidationService).GetConstructors().Single().GetParameters()
             .Single(p => p.ParameterType == typeof(IVersionRegistryWriteGuard)).IsOptional.ShouldBeFalse();
+        typeof(TransitionValidationService).GetConstructors().Single().GetParameters()
+            .Single(p => p.ParameterType == typeof(BBT.Workflow.Authorization.ISchemaFieldFilterService)).IsOptional.ShouldBeFalse();
     }
 
     private void Publish(params string[] versions)

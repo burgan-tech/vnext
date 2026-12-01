@@ -9,8 +9,8 @@ namespace BBT.Workflow.Instances;
 /// (opened on load for the engine);</item>
 /// <item><c>hash</c> → <c>HASHED:SHA256:&lt;hex&gt;</c> / <c>HASHED:SHA512:&lt;hex&gt;</c> (irreversible, the engine sees it too).</item>
 /// </list>
-/// Both prefixes are reserved: a request may not introduce a string carrying one of them, except by sending back the very
-/// value already stored at the same path (a client that read the form and posts it back unchanged).
+/// Both prefixes are reserved: a request may not introduce a string carrying one of them, except by sending back a value
+/// already stored under the same rule key (a client that read the form and posts it back), at most as often as it is stored.
 /// </summary>
 public static class EncryptedValueFormat
 {
@@ -54,40 +54,48 @@ public static class EncryptedValueFormat
                              json.Contains(QuotedHashPrefix, StringComparison.Ordinal));
 
     /// <summary>
-    /// First dot path of <paramref name="payload"/> holding a string with a reserved prefix that is NOT the value
-    /// already stored at that path in <paramref name="storedRoot"/> (the current row's stored form), or null. A value
-    /// inside an array is always reported (stored forms never live in arrays) with a <c>[]</c> suffix.
+    /// First concrete path of <paramref name="payload"/> (a request body) holding a string with a reserved prefix that is
+    /// not an echo of the stored row <paramref name="storedRoot"/>, or null.
+    /// <para>
+    /// An echo is a value stored under the same rule key — the path without array positions (vnext#1261) — and the body may
+    /// carry it at most as many times as the row stores it there. For a path without arrays that is exactly "the value
+    /// stored at that path". Inside an array the position may differ: a merge replaces an array whole, so a client that
+    /// deletes, inserts or reorders elements sends the others' tokens and digests back at new positions. The cap keeps a
+    /// client from multiplying a protected value it cannot read across elements.
+    /// </para>
     /// </summary>
     public static string? FindIntroducedToken(JsonElement payload, JsonElement? storedRoot)
     {
-        return Walk(payload, string.Empty, insideArray: false);
+        var stored = storedRoot is { } root ? CountReserved(root) : new Dictionary<(string, string), int>(0);
+        var sent = new Dictionary<(string, string), int>();
+        return Walk(payload, string.Empty, string.Empty);
 
-        string? Walk(JsonElement node, string path, bool insideArray)
+        string? Walk(JsonElement node, string path, string ruleKey)
         {
             switch (node.ValueKind)
             {
                 case JsonValueKind.Object:
                     foreach (var property in node.EnumerateObject())
                     {
-                        var childPath = path.Length == 0 ? property.Name : $"{path}.{property.Name}";
-                        if (Walk(property.Value, childPath, insideArray) is { } hit)
+                        if (Walk(property.Value, InstanceDataPath.Property(path, property.Name),
+                                InstanceDataPath.Property(ruleKey, property.Name)) is { } hit)
                             return hit;
                     }
                     return null;
 
                 case JsonValueKind.Array:
+                    var index = 0;
                     foreach (var item in node.EnumerateArray())
-                        if (Walk(item, path, insideArray: true) is { } hit)
+                    {
+                        if (Walk(item, InstanceDataPath.Element(path, index++), ruleKey) is { } hit)
                             return hit;
+                    }
                     return null;
 
                 case JsonValueKind.String when IsReserved(node.GetString()):
-                    if (insideArray)
-                        return path + "[]";
-                    return storedRoot is { } root &&
-                           string.Equals(StringAt(root, path), node.GetString(), StringComparison.Ordinal)
-                        ? null
-                        : path;
+                    var key = (ruleKey, node.GetString()!);
+                    sent[key] = sent.GetValueOrDefault(key) + 1;
+                    return sent[key] <= stored.GetValueOrDefault(key) ? null : path;
 
                 default:
                     return null;
@@ -95,16 +103,52 @@ public static class EncryptedValueFormat
         }
     }
 
-    /// <summary>String value at a dot path of <paramref name="root"/>, or null.</summary>
-    public static string? StringAt(JsonElement root, string path)
-    {
-        var current = root;
-        foreach (var segment in path.Split('.'))
-        {
-            if (current.ValueKind != JsonValueKind.Object || !current.TryGetProperty(segment, out current))
-                return null;
-        }
+    /// <summary>
+    /// How many times each reserved value is stored under each rule key of <paramref name="stored"/> (a stored row) — the
+    /// echoes a body or a mapping may send back. Skips the walk when the serialized row holds no reserved prefix.
+    /// </summary>
+    public static Dictionary<(string RuleKey, string Value), int> CountReserved(JsonData stored) =>
+        MayContainReserved(stored.Json) ? CountReserved(stored.JsonElement) : new Dictionary<(string, string), int>(0);
 
-        return current.ValueKind == JsonValueKind.String ? current.GetString() : null;
+    /// <summary>
+    /// <see cref="CountReserved(JsonData)"/> over a parsed row, walked without a pre-check (the request side calls it only
+    /// for a body that already carries a reserved prefix, so the row nearly always holds one too).
+    /// </summary>
+    public static Dictionary<(string RuleKey, string Value), int> CountReserved(JsonElement root)
+    {
+        var counts = new Dictionary<(string, string), int>();
+        Count(root, string.Empty);
+        return counts;
+
+        void Count(JsonElement node, string ruleKey)
+        {
+            switch (node.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var property in node.EnumerateObject())
+                        Count(property.Value, InstanceDataPath.Property(ruleKey, property.Name));
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in node.EnumerateArray())
+                        Count(item, ruleKey);
+                    break;
+                case JsonValueKind.String when IsReserved(node.GetString()):
+                    var key = (ruleKey, node.GetString()!);
+                    counts[key] = counts.GetValueOrDefault(key) + 1;
+                    break;
+                default:
+                    // Any other value is no reserved value.
+                    break;
+            }
+        }
     }
+
+    /// <summary>
+    /// String value at a concrete path of <paramref name="root"/> (<see cref="InstanceDataPath"/>: dot-joined properties,
+    /// <c>[index]</c> for an array element), or null.
+    /// </summary>
+    public static string? StringAt(JsonElement root, string path)
+        => InstanceDataPath.TryResolve(root, path, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
 }

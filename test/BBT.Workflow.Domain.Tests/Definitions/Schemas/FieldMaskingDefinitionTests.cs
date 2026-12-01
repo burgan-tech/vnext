@@ -87,9 +87,10 @@ public sealed class FieldMaskingDefinitionTests
         => Only(properties, keyword: "x-encryption").ShouldContain(expected);
 
     [Fact]
-    public void EncryptUnderItems_IsRejected()
-        => Only("""  "list": { "type": "array", "items": { "type": "object", "properties": { "e": { "type": "string", "x-encryption": { "type": "encrypt" } } } } }  """, keyword: "x-encryption")
-            .ShouldContain("reachable through nested 'properties'");
+    public void EncryptUnderItems_IsAccepted_BecauseEveryElementIsSealed()
+        // vnext#1261: the write path seals every element; more cases in FieldMaskingDefinitionArrayItemsTests.
+        => FieldMaskingDefinition.Validate(Schema("""  "list": { "type": "array", "items": { "type": "object", "properties": { "e": { "type": "string", "x-encryption": { "type": "encrypt" } } } } }  """), "master")
+            .ShouldBeEmpty();
 
     [Fact]
     public void HashWithXIndexed_IsRejected()
@@ -164,15 +165,12 @@ public sealed class FieldMaskingDefinitionTests
             .ShouldContain("does not support 'salt'");
 
     [Fact]
-    public void MaskingUnderItems_IsRejectedBecauseTheReadPathWouldIgnoreIt()
-    {
-        var errors = FieldMaskingDefinition.Validate(Schema("""
+    public void MaskingUnderItems_IsAccepted_BecauseTheReadPathMasksEveryElement()
+        // vnext#1261: the read filter masks the field in every element; more cases in FieldMaskingDefinitionArrayItemsTests.
+        => FieldMaskingDefinition.Validate(Schema("""
             "accounts": { "type": "array", "items": { "type": "object", "properties": {
                 "iban": { "type": "string", "x-masking": { "operator": "mask" } } } } }
-            """), "master");
-
-        errors.Single().Message.ShouldContain("reachable through nested 'properties'");
-    }
+            """), "master").ShouldBeEmpty();
 
     [Fact]
     public void MaskingInsideDefaultOrExamples_IsNotMistakenForADeclaration()

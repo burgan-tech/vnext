@@ -40,8 +40,8 @@ public sealed class EncryptedValueFormatTests
         => EncryptedValueFormat.FindIntroducedToken(Body($$$"""{"vault":{"email":"{{{StoredToken}}}"}}"""), null).ShouldBe("vault.email");
 
     [Fact]
-    public void APrefixInsideAnArray_IsReported()
-        => EncryptedValueFormat.FindIntroducedToken(Body("""{"tags":["x","HASHED:SHA256:z"]}"""), Stored).ShouldBe("tags[]");
+    public void APrefixInsideAnArray_ThatIsNotStoredThere_IsReportedAtItsPosition()
+        => EncryptedValueFormat.FindIntroducedToken(Body("""{"tags":["x","HASHED:SHA256:z"]}"""), Stored).ShouldBe("tags[1]");
 
     [Fact]
     public void ABodyWithoutThePrefixes_IsClean()

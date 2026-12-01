@@ -52,6 +52,7 @@ public sealed class TransitionLockScopeFactory(
 
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
+            activity?.SetTag(TelemetryConstants.TagNames.LockAttempts, attempt);
             var handle = await distributedLockService.TryAcquireLockAsync(
                 lockKey,
                 _leaseSeconds,

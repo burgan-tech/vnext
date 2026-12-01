@@ -36,7 +36,7 @@ public sealed class EncryptedPathQueryRejectionTests
     {
         var context = Context(enforce: false);
 
-        context.IsEncryptedOrAncestor("customer").ShouldBeTrue();
+        context.IsProtectedOrAncestor("customer").ShouldBeTrue();
         context.IsFieldFilterable("customer").ShouldBeFalse();
     }
 
@@ -46,8 +46,8 @@ public sealed class EncryptedPathQueryRejectionTests
         var context = Context(enforce: false);
 
         context.IsFieldFilterable("customer.name").ShouldBeTrue();
-        context.IsEncryptedOrAncestor("cust").ShouldBeFalse();
-        context.IsEncryptedOrAncestor("customer.emailVerified").ShouldBeFalse();
+        context.IsProtectedOrAncestor("cust").ShouldBeFalse();
+        context.IsProtectedOrAncestor("customer.emailVerified").ShouldBeFalse();
     }
 
     [Fact]
