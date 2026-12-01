@@ -1,6 +1,6 @@
 ---
 product: vnext-docs
-milestone: v0.0.107
+milestone: v0.0.108
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: to be linked when the pull request is opened (branch `sprint24-26/StopReturnProtectedValues`)
-- Milestone: v0.0.107
+- Milestone: v0.0.108
 - Issue: <https://github.com/burgan-tech/vnext/issues/1262>
 
 ## What changed in the runtime
