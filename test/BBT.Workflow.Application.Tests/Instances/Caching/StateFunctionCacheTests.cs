@@ -375,6 +375,23 @@ public class StateFunctionCacheTests
     }
 
     [Fact]
+    public void ComputeEtag_ChangesWhenOnlyTheLongPollAckTokenClears()
+    {
+        // An ack-timeout resume commits the status flip first and clears the ack token in a later
+        // commit. A poll that rebuilt the body between the two cached the still-armed interaction
+        // block under the final ETag; observed in e2e as 45 s of hits on a stale body. With status,
+        // state and everything else unchanged, the token clear alone must move the ETag.
+        var sut = CreateSut();
+        var input = CreateInput();
+        var resumed = CreateFingerprint();
+
+        var tokenStillArmed = sut.ComputeEtag(input, resumed with { IsAwaitingLongPollAck = true });
+        var tokenCleared = sut.ComputeEtag(input, resumed with { IsAwaitingLongPollAck = false });
+
+        tokenCleared.ShouldNotBe(tokenStillArmed);
+    }
+
+    [Fact]
     public void ComputeEtag_ChangesWhenOnlyTheEffectiveStatusMoves()
     {
         // The reported defect in one assertion: an accept that reserves a SubFlow chain flips the
@@ -396,7 +413,9 @@ public class StateFunctionCacheTests
     /// Byte-identity pin: the key and both ETag variants for fixed inputs. A cache key or ETag that
     /// moves for an unchanged instance and caller would make every parked poller refetch (key) or,
     /// worse, never match again (ETag) — an observable contract change. Literals captured from the
-    /// implementation before the caller-scope hash was memoised and the material join stopped boxing.
+    /// implementation before the caller-scope hash was memoised and the material join stopped boxing;
+    /// the two ETags were re-captured once when <c>IsAwaitingLongPollAck</c> joined the material (the
+    /// key did not move).
     /// </summary>
     [Fact]
     public void BuildKey_and_ComputeEtag_are_byte_identical_for_fixed_inputs()
@@ -424,8 +443,8 @@ public class StateFunctionCacheTests
             new GetInstanceStateOutput { State = "sub-review", Status = InstanceStatus.Busy });
 
         key.ShouldBe("state-fn:v15:test-domain:test-flow:instance-1:b543189985b3b2e3");
-        etag.ShouldBe("bb0b4aef2d71c9eb1d926485d1ffffb6");
-        subFlowEtag.ShouldBe("52eb4dfbd9b3f86cbe3b4db9c829282e");
+        etag.ShouldBe("ddb3fe14209e4aaad95aacde0043a3e2");
+        subFlowEtag.ShouldBe("29a7879742f32f7fdcb8be778d5a0305");
 
         // Same answers on repeated calls with the same request (the per-request memo) ...
         sut.BuildKey(input).ShouldBe(key);

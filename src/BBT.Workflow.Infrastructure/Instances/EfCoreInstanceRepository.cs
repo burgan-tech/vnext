@@ -1276,7 +1276,8 @@ public sealed class EfCoreInstanceRepository(
             i.ChildCorrelations.Count(c => c.IsCompleted),
             i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
             i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
-            i.HasActiveIncident));
+            i.HasActiveIncident,
+            i.LongPollAckToken != null));
 
     /// <inheritdoc />
     public async Task<InstanceExecutionSnapshot?> GetExecutionSnapshotAsync(
@@ -1438,7 +1439,8 @@ public sealed class EfCoreInstanceRepository(
                         i.ChildCorrelations.Count(c => c.IsCompleted),
                         i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
                         i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
-                        i.HasActiveIncident))
+                        i.HasActiveIncident,
+                        i.LongPollAckToken != null))
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, string, CancellationToken, Task<InstanceStateFingerprint?>> StateByKey =
@@ -1459,7 +1461,8 @@ public sealed class EfCoreInstanceRepository(
                         i.ChildCorrelations.Count(c => c.IsCompleted),
                         i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
                         i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
-                        i.HasActiveIncident))
+                        i.HasActiveIncident,
+                        i.LongPollAckToken != null))
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, Guid, CancellationToken, Task<InstanceDataFingerprint?>> DataById =
