@@ -2,15 +2,27 @@ using System.Text.Json;
 
 namespace BBT.Workflow.Definitions.Schemas;
 
-/// <summary>A publish-time violation, tagged with the keyword it belongs to (<c>x-masking</c> or <c>x-encryption</c>).</summary>
-/// <param name="Keyword">The vocabulary keyword the error is reported under.</param>
+/// <summary>A publish-time finding, tagged with the keyword it belongs to (<c>x-roles</c>, <c>x-masking</c> or <c>x-encryption</c>).</summary>
+/// <param name="Keyword">The vocabulary keyword the finding is reported under.</param>
 /// <param name="Message">Human-readable message naming the property path.</param>
-public sealed record FieldExposureError(string Keyword, string Message);
+/// <param name="IsWarning">
+/// True for a finding that does not fail the publish: an <c>x-roles</c> placed where the runtime never reads it. Such a
+/// declaration was always accepted and silently ignored; it is reported, not refused, so no schema that published before
+/// stops publishing (vnext#1261).
+/// </param>
+public sealed record FieldExposureError(string Keyword, string Message, bool IsWarning = false);
 
 /// <summary>
-/// Publish-time rules for the field-exposure transforms — <c>x-masking</c> and <c>x-encryption</c>.
-/// Everything the runtime relies on when it transforms a value is enforced here, once, so the read path can
-/// stay lenient (see <see cref="SchemaRolesParser"/>).
+/// Publish-time rules for the field-exposure transforms — <c>x-masking</c> and <c>x-encryption</c> — and for where
+/// <c>x-roles</c> may be declared. Everything the runtime relies on when it transforms or hides a value is enforced
+/// here, once, so the read path can stay lenient (see <see cref="SchemaRolesParser"/>).
+/// <para><b>Placement, all three keywords</b> (vnext#1261): a property reachable through nested <c>properties</c> and
+/// object-form <c>items</c>, at any depth — an array adds no segment, so an element's property is the array's path plus
+/// its name. Under <c>$defs</c>/<c>$ref</c>, combinators, conditionals, <c>additionalProperties</c>,
+/// <c>patternProperties</c>, <c>prefixItems</c> or a tuple <c>items</c> a keyword would be silently ignored, so it is
+/// rejected — for <c>x-roles</c> as a warning, since it always published. <c>x-roles</c> on an <c>items</c> schema itself
+/// and two declarations that land on one runtime path are reported too, and a transform inside items may not sit below an ancestor
+/// that declares a filter keyword (a containment filter matches element fields).</para>
 /// <para><b>Shared by <c>x-masking</c> and <c>x-encryption</c> of type <c>hash</c> / <c>encrypt</c></b>:</para>
 /// <list type="bullet">
 /// <item>Any schema component type. The transforms take effect only where the schema is a workflow's data
@@ -18,9 +30,7 @@ public sealed record FieldExposureError(string Keyword, string Message);
 /// resolves; elsewhere (a transition input schema) the declaration is inert. The component's
 /// <c>attributes.type</c> is deliberately NOT checked: domains publish their data schemas as <c>workflow</c>,
 /// <c>schema</c> or <c>master</c>, and gating on one spelling (as <c>x-indexed</c> does) would reject them.</item>
-/// <item>Only on a property reachable through nested <c>properties</c> — the same reachability the
-/// <c>x-roles</c> filter has. Under <c>items</c>, <c>$defs</c>, combinators or conditionals it would be
-/// silently ignored, so it is rejected instead.</item>
+/// <item>Only on a reachable property (see Placement above), never the root.</item>
 /// <item>Only on <c>type: "string"</c> (optionally with <c>"null"</c>): the output is a string.</item>
 /// <item>Not together with <c>x-filterOperators</c>, <c>x-sortable</c> or <c>x-indexed</c> — list filters,
 /// sorting and attribute indexes run on the stored value in SQL, so the field would stay probeable through
@@ -47,6 +57,8 @@ public static class FieldMaskingDefinition
 {
     private const string Masking = SchemaRolesParser.MaskingKey;
     private const string Encryption = SchemaRolesParser.EncryptionKey;
+    private const string RolesKey = SchemaRolesParser.RolesKey;
+    private const string ItemsKey = "items";
     private static readonly HashSet<string> MaskParams = new(StringComparer.Ordinal) { "maskingChar", "keepFirst", "keepLast" };
     private static readonly HashSet<string> ReplaceParams = new(StringComparer.Ordinal) { "value" };
     private static readonly HashSet<string> MaskingKeys = new(StringComparer.Ordinal) { "operator", "params", "roles" };
@@ -78,7 +90,8 @@ public static class FieldMaskingDefinition
         if (root.ValueKind != JsonValueKind.Object)
             return errors;
 
-        Visit(root, string.Empty, reachable: true, errors);
+        Visit(root, Placement.Root, new ValidationWalk(
+            errors, new Dictionary<string, string>(StringComparer.Ordinal), new Dictionary<string, string>(StringComparer.Ordinal)));
         return errors;
     }
 
@@ -92,68 +105,204 @@ public static class FieldMaskingDefinition
            source.ValueKind == JsonValueKind.String &&
            source.GetString() == ClientSource;
 
-    private static void Visit(JsonElement node, string path, bool reachable, List<FieldExposureError> errors)
+    /// <summary>
+    /// Where a schema node sits. <paramref name="Display"/> names it in messages, an array level as <c>[]</c>
+    /// (<c>documents[].ssn</c>); the rule key the runtime uses (<see cref="SchemaRolesParser"/>) is the same path without
+    /// the markers. <paramref name="FilteredAncestor"/> is the nearest ancestor that declares a filter keyword.
+    /// </summary>
+    private sealed record Placement(
+        string Path,
+        string Display,
+        bool Reachable,
+        bool InArray,
+        bool IsItemsSchema,
+        string? FilteredAncestor)
+    {
+        public static readonly Placement Root = new(string.Empty, string.Empty, true, false, false, null);
+
+        public Placement Unreachable() => this with { Reachable = false, IsItemsSchema = false };
+    }
+
+    /// <summary>Errors plus the rule keys already declared, so two declarations on one key are caught.</summary>
+    private sealed record ValidationWalk(
+        List<FieldExposureError> Errors,
+        Dictionary<string, string> RoleKeys,
+        Dictionary<string, string> TransformKeys);
+
+    private static void Visit(JsonElement node, Placement at, ValidationWalk walk)
     {
         if (node.ValueKind == JsonValueKind.Array)
         {
             foreach (var child in node.EnumerateArray())
-                Visit(child, path, reachable: false, errors);
+                Visit(child, at.Unreachable(), walk);
             return;
         }
 
         if (node.ValueKind != JsonValueKind.Object)
             return;
 
+        ValidateNodeKeywords(node, at, walk);
+        VisitChildren(node, at, walk);
+    }
+
+    /// <summary>The three keywords this node itself declares, and the rule key its transform claims.</summary>
+    private static void ValidateNodeKeywords(JsonElement node, Placement at, ValidationWalk walk)
+    {
+        var errors = walk.Errors;
+        if (node.TryGetProperty(RolesKey, out var roles))
+            ValidateRolesPlacement(roles, at, walk);
+
+        var hasTransform = false;
         if (node.TryGetProperty(Masking, out var masking))
-            ValidateMasking(node, masking, path, reachable, errors);
+        {
+            ValidateMasking(node, masking, at, errors);
+            hasTransform = true;
+        }
 
         if (node.TryGetProperty(Encryption, out var encryption))
         {
             if (IsClientSourced(encryption))
-                ValidateClientEncryption(encryption, path, errors);
+                ValidateClientEncryption(encryption, at.Display, errors);
             else
-                ValidateEncryption(node, encryption, path, reachable, errors);
+                ValidateEncryption(node, encryption, at, errors);
+
+            hasTransform |= IsActiveEncryption(encryption);
         }
 
+        if (hasTransform && at.Reachable && at.Path.Length > 0)
+            ClaimKey(walk.TransformKeys, at, Masking + " / " + Encryption, walk);
+    }
+
+    private static void VisitChildren(JsonElement node, Placement at, ValidationWalk walk)
+    {
+        var filteredAncestor = at.FilteredAncestor ?? (DeclaresFilterKeyword(node) ? at.Display : null);
         foreach (var property in node.EnumerateObject())
         {
             if (property.Name == "properties" && property.Value.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var child in property.Value.EnumerateObject())
+                VisitProperties(property.Value, at, filteredAncestor, walk);
+            else if (property.Name == ItemsKey && property.Value.ValueKind == JsonValueKind.Object && at.Path.Length > 0)
+                // An array's elements, at the array's own path (vnext#1261): reachable whenever the array is.
+                Visit(property.Value, at with
                 {
-                    var childPath = path.Length == 0 ? child.Name : $"{path}.{child.Name}";
-                    Visit(child.Value, childPath, reachable, errors);
-                }
-            }
-            else if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array &&
-                     !property.Name.StartsWith("x-", StringComparison.Ordinal) &&
-                     property.Name is not ("default" or "examples" or "enum" or "const"))
-            {
-                // items, prefixItems, $defs, definitions, combinators, conditionals, patternProperties, …:
-                // the read path never resolves a path through them.
-                if (property.Name is "$defs" or "definitions" or "patternProperties" or "dependentSchemas" &&
-                    property.Value.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var child in property.Value.EnumerateObject())
-                        Visit(child.Value, path, reachable: false, errors);
-                }
-                else
-                {
-                    Visit(property.Value, path, reachable: false, errors);
-                }
-            }
+                    Display = at.Display + "[]", InArray = true, IsItemsSchema = true, FilteredAncestor = filteredAncestor
+                }, walk);
+            else if (IsSubschema(property))
+                VisitUnreachable(property, at, walk);
         }
     }
+
+    private static void VisitProperties(JsonElement properties, Placement at, string? filteredAncestor, ValidationWalk walk)
+    {
+        foreach (var child in properties.EnumerateObject())
+        {
+            var childPath = at.Path.Length == 0 ? child.Name : $"{at.Path}.{child.Name}";
+            var childDisplay = at.Display.Length == 0 ? child.Name : $"{at.Display}.{child.Name}";
+            Visit(child.Value, at with
+            {
+                Path = childPath, Display = childDisplay, IsItemsSchema = false, FilteredAncestor = filteredAncestor
+            }, walk);
+        }
+    }
+
+    private static bool IsSubschema(JsonProperty property)
+        => property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array &&
+           !property.Name.StartsWith("x-", StringComparison.Ordinal) &&
+           property.Name is not ("default" or "examples" or "enum" or "const");
+
+    /// <summary>
+    /// prefixItems, a tuple items, $defs, definitions, combinators, conditionals, additionalProperties,
+    /// patternProperties, …: the read path never resolves a path through them, so a keyword there is rejected.
+    /// </summary>
+    private static void VisitUnreachable(JsonProperty property, Placement at, ValidationWalk walk)
+    {
+        if (property.Name is "$defs" or "definitions" or "patternProperties" or "dependentSchemas" &&
+            property.Value.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var child in property.Value.EnumerateObject())
+                Visit(child.Value, at.Unreachable(), walk);
+        }
+        else
+        {
+            Visit(property.Value, at.Unreachable(), walk);
+        }
+    }
+
+    // ── x-roles placement ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// <c>x-roles</c> takes effect only where the runtime resolves a path. Anywhere else it would be published and
+    /// silently ignored — the field served to every caller (vnext#1261) — so it is rejected instead. Its grants are
+    /// checked by the application-layer validator (<see cref="SchemaRolesParser.EnumerateRoleArrays"/>).
+    /// </summary>
+    private static void ValidateRolesPlacement(JsonElement roles, Placement at, ValidationWalk walk)
+    {
+        if (at.Path.Length == 0)
+            return;
+
+        // Warnings, not errors: every placement below published (and was ignored) before vnext#1261.
+        void Error(string message) =>
+            walk.Errors.Add(new FieldExposureError(RolesKey, $"Field '{Where(at.Display)}': {message}", IsWarning: true));
+
+        if (!at.Reachable)
+        {
+            Error("x-roles is only applied on properties reachable through nested 'properties' and object 'items'; " +
+                  "under $defs/$ref, combinators, conditional schemas, additionalProperties, patternProperties, " +
+                  "prefixItems or a tuple 'items' it would be ignored and the field served to every caller.");
+            return;
+        }
+
+        if (at.IsItemsSchema)
+        {
+            Error("x-roles cannot be declared on an array's 'items' schema. Declare it on the array property " +
+                  $"('{at.Display[..^2]}') to hide the array, or on an item property to hide that field in every element.");
+            return;
+        }
+
+        if (roles.ValueKind != JsonValueKind.Array)
+        {
+            Error("x-roles must be an array of grants.");
+            return;
+        }
+
+        ClaimKey(walk.RoleKeys, at, RolesKey, walk);
+    }
+
+    /// <summary>
+    /// A rule key names one property. An array adds no segment, so a node that declares both <c>properties</c> and
+    /// <c>items</c> (<c>type: ["object", "array"]</c>) can map two declarations onto one key; the runtime would keep
+    /// only one of them.
+    /// </summary>
+    private static void ClaimKey(Dictionary<string, string> keys, Placement at, string keyword, ValidationWalk walk)
+    {
+        if (keys.TryGetValue(at.Path, out var first))
+        {
+            // Only a node that is both an object and an array can land two declarations on one key. For x-roles that shape
+            // published before vnext#1261 (the items side was ignored), so it is a warning; a transform there is new.
+            var isRoles = keyword.StartsWith(RolesKey, StringComparison.Ordinal);
+            if (!string.Equals(first, at.Display, StringComparison.Ordinal))
+                walk.Errors.Add(new FieldExposureError(isRoles ? RolesKey : Masking,
+                    $"Field '{Where(at.Display)}': {keyword} is also declared at '{first}', which is the same path at runtime " +
+                    "(an array level adds no segment); declare it once.", IsWarning: isRoles));
+            return;
+        }
+
+        keys[at.Path] = at.Display;
+    }
+
+    private static bool DeclaresFilterKeyword(JsonElement node)
+        => (node.TryGetProperty("x-filterOperators", out var ops) && ops.ValueKind == JsonValueKind.Array && ops.GetArrayLength() > 0) ||
+           (node.TryGetProperty("x-sortable", out var sortable) && sortable.ValueKind == JsonValueKind.True) ||
+           (node.TryGetProperty("x-indexed", out var indexed) && indexed.ValueKind == JsonValueKind.True);
 
     // ── x-masking ────────────────────────────────────────────────────────────
 
     private static void ValidateMasking(
-        JsonElement property, JsonElement masking, string path, bool reachable, List<FieldExposureError> errors)
+        JsonElement property, JsonElement masking, Placement at, List<FieldExposureError> errors)
     {
-        var where = Where(path);
+        var where = Where(at.Display);
         void Error(string message) => errors.Add(new FieldExposureError(Masking, $"Field '{where}': {message}"));
 
-        if (!ValidatePlacement(property, path, reachable, Masking, Error))
+        if (!ValidatePlacement(property, at, Masking, Error))
             return;
 
         if (property.TryGetProperty(Encryption, out var encryption) && IsActiveEncryption(encryption))
@@ -239,9 +388,9 @@ public static class FieldMaskingDefinition
     // ── x-encryption ─────────────────────────────────────────────────────────
 
     private static void ValidateEncryption(
-        JsonElement property, JsonElement encryption, string path, bool reachable, List<FieldExposureError> errors)
+        JsonElement property, JsonElement encryption, Placement at, List<FieldExposureError> errors)
     {
-        var where = Where(path);
+        var where = Where(at.Display);
         void Error(string message) => errors.Add(new FieldExposureError(Encryption, $"Field '{where}': {message}"));
 
         if (encryption.ValueKind != JsonValueKind.Object)
@@ -274,7 +423,7 @@ public static class FieldMaskingDefinition
                 break;
 
             case FieldMaskRule.HashOperator:
-                if (ValidatePlacement(property, path, reachable, Encryption, Error))
+                if (ValidatePlacement(property, at, Encryption, Error))
                 {
                     ValidateHashParams(encryption, Error);
 
@@ -293,7 +442,7 @@ public static class FieldMaskingDefinition
                 break;
 
             case FieldMaskRule.EncryptOperator:
-                if (ValidatePlacement(property, path, reachable, Encryption, Error) &&
+                if (ValidatePlacement(property, at, Encryption, Error) &&
                     encryption.TryGetProperty("params", out _))
                     Error("x-encryption.params is not supported for type 'encrypt'; the algorithm is fixed (AES-256-GCM) and the key is generated per instance by the runtime, never taken from a schema.");
                 break;
@@ -407,15 +556,21 @@ public static class FieldMaskingDefinition
 
     // ── shared ───────────────────────────────────────────────────────────────
 
-    private static bool ValidatePlacement(
-        JsonElement property, string path, bool reachable, string keyword, Action<string> error)
+    private static bool ValidatePlacement(JsonElement property, Placement at, string keyword, Action<string> error)
     {
-        if (!reachable || path.Length == 0)
+        if (!at.Reachable || at.Path.Length == 0)
         {
-            error($"{keyword} is only supported on properties reachable through nested 'properties'; " +
-                  "it is not applied under items, $defs, combinators or conditional schemas.");
+            error($"{keyword} is only supported on properties reachable through nested 'properties' and object 'items'; " +
+                  "it is not applied under $defs/$ref, combinators, conditional schemas, additionalProperties, " +
+                  "patternProperties, prefixItems or a tuple 'items'.");
             return false;
         }
+
+        // A containment filter on the array, or on anything above it, matches part of an element: `includes` with a
+        // guessed value would confirm the value this rule hides.
+        if (at.InArray && at.FilteredAncestor is not null)
+            error($"{keyword} inside array items cannot sit below '{at.FilteredAncestor}', which declares " +
+                  "x-filterOperators, x-sortable or x-indexed: a filter on it matches element fields and would expose the value.");
 
         if (!IsStringType(property))
             error($"{keyword} requires the property to declare type \"string\" (optionally with \"null\").");

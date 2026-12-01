@@ -225,7 +225,8 @@ public sealed class TransitionContextSpanTests : IDisposable
             Substitute.For<IJsonSchemaValidator>(),
             Substitute.For<IComponentCacheStore>(),
             Substitute.For<BBT.Workflow.Versions.IVersionRegistryWriteGuard>(),
-            NoSchemaResolver());
+            NoSchemaResolver(),
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
 
         var context = CreateValidTransitionContext();
 
@@ -269,7 +270,8 @@ public sealed class TransitionContextSpanTests : IDisposable
             schemaValidator,
             componentCacheStore,
             Substitute.For<BBT.Workflow.Versions.IVersionRegistryWriteGuard>(),
-            schemaResolver);
+            schemaResolver,
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
 
         var context = CreateValidTransitionContext();
         typeof(Transition).GetProperty(nameof(Transition.Schema))!.SetValue(context.Transition, schemaRef);

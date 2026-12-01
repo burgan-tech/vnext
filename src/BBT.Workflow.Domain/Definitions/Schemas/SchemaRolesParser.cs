@@ -18,9 +18,18 @@ namespace BBT.Workflow.Definitions.Schemas;
 public static class SchemaRolesParser
 {
     private const string PropertiesKey = "properties";
-    private const string RolesKey = "x-roles";
+    private const string ItemsKey = "items";
+    internal const string RolesKey = "x-roles";
     internal const string MaskingKey = "x-masking";
     internal const string EncryptionKey = "x-encryption";
+
+    /// <summary>
+    /// What an item-level <c>x-roles</c> becomes when it cannot be read as a whole: hidden from every caller. Item
+    /// grants were never validated at publish before vnext#1261, so a malformed one may already be stored; dropping
+    /// the entry that does not parse would turn an allow-list into a blacklist (a lone deny) and widen access.
+    /// </summary>
+    private static readonly IReadOnlyList<RoleGrant> DenyEveryone =
+        [new RoleGrant(PredefinedInstanceRoles.Everyone, GrantKind.Deny)];
 
     /// <summary>
     /// Parses the schema and returns a map of property path to role grants.
@@ -33,29 +42,48 @@ public static class SchemaRolesParser
         => ParseExposure(schemaRoot).PathRoleGrants;
 
     /// <summary>
-    /// Parses both <c>x-roles</c> and <c>x-masking</c> in one walk. Only properties reachable through
-    /// nested <c>properties</c> objects are considered — the same reachability the <c>x-roles</c> filter
-    /// has always had, and the only one the publish-time validator admits for <c>x-masking</c>.
+    /// Parses <c>x-roles</c>, <c>x-masking</c> and <c>x-encryption</c> in one walk over the properties reachable
+    /// through nested <c>properties</c> and object-form <c>items</c>, at any depth (vnext#1261). An array adds no
+    /// segment: a property of an element is keyed under the array's own path (<c>documents.addedBy</c>), and a rule on
+    /// a scalar <c>items</c> schema under the array's path (<c>phones</c>) — the path the read filter gives every
+    /// element. <c>$defs</c>/<c>$ref</c>, combinators, conditionals, <c>prefixItems</c>, tuple <c>items</c> and
+    /// <c>additionalProperties</c> are not walked; the publish-time validator rejects a keyword there.
     /// </summary>
     public static SchemaExposureMetadata ParseExposure(JsonElement schemaRoot)
     {
         if (schemaRoot.ValueKind != JsonValueKind.Object)
             return SchemaExposureMetadata.Empty;
 
-        var roles = new Dictionary<string, IReadOnlyList<RoleGrant>>(StringComparer.Ordinal);
-        var masks = new Dictionary<string, FieldMaskRule>(StringComparer.Ordinal);
-        ParseRecursive(schemaRoot, string.Empty, roles, masks);
+        var walk = new ExposureWalk(
+            new Dictionary<string, IReadOnlyList<RoleGrant>>(StringComparer.Ordinal),
+            new Dictionary<string, FieldMaskRule>(StringComparer.Ordinal),
+            new HashSet<string>(StringComparer.Ordinal));
+        ParseRecursive(schemaRoot, string.Empty, insideArray: false, walk);
 
-        return roles.Count == 0 && masks.Count == 0
+        return walk.Roles.Count == 0 && walk.Masks.Count == 0
             ? SchemaExposureMetadata.Empty
-            : new SchemaExposureMetadata(roles, masks);
+            : new SchemaExposureMetadata(walk.Roles, walk.Masks, walk.ItemPaths);
     }
 
-    private static void ParseRecursive(
-        JsonElement node,
-        string pathPrefix,
-        Dictionary<string, IReadOnlyList<RoleGrant>> roles,
-        Dictionary<string, FieldMaskRule> masks)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SchemaDefinition, SchemaExposureMetadata>
+        ExposureMemo = new();
+
+    /// <summary>
+    /// <see cref="ParseExposure(JsonElement)"/> of a resolved schema component, parsed once per schema object (the
+    /// component cache hands out the same object), so the write guard and the read plan of one request walk it once.
+    /// Sound because a <see cref="SchemaDefinition"/> is immutable once built (<c>Schema</c> has no public setter) and a
+    /// published version is never changed in place — a republish yields a new object, hence a new parse. A lost race
+    /// only parses twice.
+    /// </summary>
+    public static SchemaExposureMetadata ExposureOf(SchemaDefinition schema)
+        => ExposureMemo.GetValue(schema, static s => ParseExposure(s.Schema));
+
+    private sealed record ExposureWalk(
+        Dictionary<string, IReadOnlyList<RoleGrant>> Roles,
+        Dictionary<string, FieldMaskRule> Masks,
+        HashSet<string> ItemPaths);
+
+    private static void ParseRecursive(JsonElement node, string pathPrefix, bool insideArray, ExposureWalk walk)
     {
         if (node.ValueKind != JsonValueKind.Object)
             return;
@@ -70,26 +98,84 @@ public static class SchemaRolesParser
             if (propValue.ValueKind != JsonValueKind.Object)
                 continue;
 
-            if (propValue.TryGetProperty(RolesKey, out var rolesElement) && rolesElement.ValueKind == JsonValueKind.Array)
+            if (propValue.TryGetProperty(RolesKey, out var rolesElement))
             {
-                var grants = ParseRoleGrants(rolesElement);
+                var grants = insideArray ? ParseItemRoleGrants(rolesElement) : ParsePropertyRoleGrants(rolesElement);
                 if (grants.Count > 0)
-                    roles[path] = grants;
+                    AddRule(walk.Roles, path, grants, insideArray, walk);
             }
 
-            if (propValue.TryGetProperty(MaskingKey, out var maskingElement))
-                masks[path] = ParseMaskRule(maskingElement);
-
-            // x-encryption is the later stage, so on a property that carries both (a shape the publish
-            // validator rejects) the encryption rule replaces the mask — either way the caller never sees
-            // the value in clear unless exempt.
-            if (propValue.TryGetProperty(EncryptionKey, out var encryptionElement) &&
-                TryParseEncryptionRule(encryptionElement, out var encryptionRule))
-                masks[path] = encryptionRule;
+            ParseTransforms(propValue, path, insideArray, walk);
 
             if (propValue.TryGetProperty(PropertiesKey, out _))
-                ParseRecursive(propValue, path, roles, masks);
+                ParseRecursive(propValue, path, insideArray, walk);
+
+            if (propValue.TryGetProperty(ItemsKey, out var items))
+                ParseItems(items, path, walk);
         }
+    }
+
+    /// <summary>
+    /// The schema of an array's elements, at <paramref name="arrayPath"/>. Object elements continue through their
+    /// <c>properties</c>; an element that is itself an array continues through its own <c>items</c>; a scalar element
+    /// can carry a transform keyed under the array's path. A tuple (<c>items</c> as an array) is not walked.
+    /// </summary>
+    private static void ParseItems(JsonElement items, string arrayPath, ExposureWalk walk)
+    {
+        if (items.ValueKind != JsonValueKind.Object)
+            return;
+
+        // x-roles on the items schema itself is refused at publish ("declare it on the array property"); one stored
+        // before that guards the array when the array property itself declares none — the only path it can name.
+        if (!walk.Roles.ContainsKey(arrayPath) && items.TryGetProperty(RolesKey, out var itemRoles))
+        {
+            var grants = ParseItemRoleGrants(itemRoles);
+            if (grants.Count > 0)
+                AddRule(walk.Roles, arrayPath, grants, insideArray: true, walk);
+        }
+
+        ParseTransforms(items, arrayPath, insideArray: true, walk);
+        ParseRecursive(items, arrayPath, insideArray: true, walk);
+
+        if (items.TryGetProperty(ItemsKey, out var nested))
+            ParseItems(nested, arrayPath, walk);
+    }
+
+    private static void ParseTransforms(JsonElement node, string path, bool insideArray, ExposureWalk walk)
+    {
+        if (node.TryGetProperty(MaskingKey, out var maskingElement))
+            AddRule(walk.Masks, path, ParseMaskRule(maskingElement), insideArray, walk);
+
+        // x-encryption is the later stage, so on a property that carries both (a shape the publish
+        // validator rejects) the encryption rule replaces the mask — either way the caller never sees
+        // the value in clear unless exempt.
+        if (node.TryGetProperty(EncryptionKey, out var encryptionElement) &&
+            TryParseEncryptionRule(encryptionElement, out var encryptionRule))
+            AddRule(walk.Masks, path, encryptionRule, insideArray, walk);
+    }
+
+    private static void AddRule<T>(Dictionary<string, T> rules, string path, T rule, bool insideArray, ExposureWalk walk)
+    {
+        rules[path] = rule;
+        if (insideArray)
+            walk.ItemPaths.Add(path);
+    }
+
+    /// <summary>The lenient read of a property's <c>x-roles</c>: a non-array is ignored, an entry that does not parse is skipped.</summary>
+    private static IReadOnlyList<RoleGrant> ParsePropertyRoleGrants(JsonElement rolesElement)
+        => rolesElement.ValueKind == JsonValueKind.Array ? ParseRoleGrants(rolesElement) : [];
+
+    /// <summary>
+    /// The fail-closed read of an item-level <c>x-roles</c>: a non-array, or any entry that does not parse, hides the
+    /// field from everyone (<see cref="DenyEveryone"/>). An empty array guards nothing, as on a property.
+    /// </summary>
+    private static IReadOnlyList<RoleGrant> ParseItemRoleGrants(JsonElement rolesElement)
+    {
+        if (rolesElement.ValueKind != JsonValueKind.Array)
+            return DenyEveryone;
+
+        var grants = ParseRoleGrants(rolesElement);
+        return grants.Count == rolesElement.GetArrayLength() ? grants : DenyEveryone;
     }
 
     /// <summary>
@@ -243,7 +329,8 @@ public static class SchemaRolesParser
     /// <summary>
     /// Every role array a schema declares, with the path of its property: <c>x-roles</c> (a full grant list) and the
     /// <c>roles</c> of <c>x-masking</c> / <c>x-encryption</c> (exemption lists, which take no combinators). Same walk
-    /// as the parser, so the publish-time validator and the runtime see the same arrays.
+    /// as the parser — through object-form <c>items</c> too — so the publish-time validator and the runtime see the
+    /// same arrays. The path is for messages: an array level shows as <c>[]</c> (<c>documents[].addedBy</c>).
     /// </summary>
     public static IEnumerable<(string Path, string Member, JsonElement Array, bool Exemption)> EnumerateRoleArrays(
         JsonElement schemaRoot)
@@ -263,22 +350,41 @@ public static class SchemaRolesParser
         foreach (var property in properties.EnumerateObject())
         {
             var path = string.IsNullOrEmpty(pathPrefix) ? property.Name : $"{pathPrefix}.{property.Name}";
-            var propValue = property.Value;
-            if (propValue.ValueKind != JsonValueKind.Object)
+            if (property.Value.ValueKind != JsonValueKind.Object)
                 continue;
 
-            if (propValue.TryGetProperty(RolesKey, out var xRoles) && xRoles.ValueKind == JsonValueKind.Array)
-                found.Add((path, $"schema.{RolesKey}", xRoles, false));
+            CollectDeclaredRoleArrays(property.Value, path, found);
+            CollectRoleArrays(property.Value, path, found);
 
-            foreach (var keyword in new[] { MaskingKey, EncryptionKey })
-            {
-                if (propValue.TryGetProperty(keyword, out var declaration) && declaration.ValueKind == JsonValueKind.Object &&
-                    declaration.TryGetProperty("roles", out var exempt) && exempt.ValueKind == JsonValueKind.Array)
-                    found.Add((path, $"schema.{keyword}.roles", exempt, true));
-            }
+            if (property.Value.TryGetProperty(ItemsKey, out var items))
+                CollectItemRoleArrays(items, path + "[]", found);
+        }
+    }
 
-            if (propValue.TryGetProperty(PropertiesKey, out _))
-                CollectRoleArrays(propValue, path, found);
+    private static void CollectItemRoleArrays(
+        JsonElement items, string arrayPath, List<(string, string, JsonElement, bool)> found)
+    {
+        if (items.ValueKind != JsonValueKind.Object)
+            return;
+
+        CollectDeclaredRoleArrays(items, arrayPath, found);
+        CollectRoleArrays(items, arrayPath, found);
+
+        if (items.TryGetProperty(ItemsKey, out var nested))
+            CollectItemRoleArrays(nested, arrayPath + "[]", found);
+    }
+
+    private static void CollectDeclaredRoleArrays(
+        JsonElement node, string path, List<(string, string, JsonElement, bool)> found)
+    {
+        if (node.TryGetProperty(RolesKey, out var xRoles) && xRoles.ValueKind == JsonValueKind.Array)
+            found.Add((path, $"schema.{RolesKey}", xRoles, false));
+
+        foreach (var keyword in new[] { MaskingKey, EncryptionKey })
+        {
+            if (node.TryGetProperty(keyword, out var declaration) && declaration.ValueKind == JsonValueKind.Object &&
+                declaration.TryGetProperty("roles", out var exempt) && exempt.ValueKind == JsonValueKind.Array)
+                found.Add((path, $"schema.{keyword}.roles", exempt, true));
         }
     }
 
