@@ -141,14 +141,40 @@ public sealed class EfCoreInstanceCorrelationRepository(
         string resolvedVersion,
         CancellationToken cancellationToken = default)
     {
-        var affected = await (await GetDbSetAsync())
+        var dbSet = await GetDbSetAsync();
+
+        // The caller usually also pins its tracked copy (so a later whole-graph save cannot put the
+        // authored value back). Left as a pending change, that copy is written a second time by the
+        // unit of work's final save: same two columns, same value, one more UPDATE per SubFlow start.
+        // The database row gets the tracked copy's own timestamp, and after the write the copy's two
+        // columns are accepted as persisted, so the final save has nothing left to write for them.
+        var tracked = dbSet.Local.FindEntry(correlationId);
+        var modifiedAt = tracked is not null && tracked.Entity.SubFlowVersion == resolvedVersion
+            ? tracked.Entity.ModifiedAt ?? DateTime.UtcNow
+            : DateTime.UtcNow;
+
+        var affected = await dbSet
             .Where(c => c.Id == correlationId)
             .ExecuteUpdateAsync(setters => setters
                     .SetProperty(c => c.SubFlowVersion, resolvedVersion)
-                    .SetProperty(c => c.ModifiedAt, DateTime.UtcNow),
+                    .SetProperty(c => c.ModifiedAt, modifiedAt),
                 cancellationToken);
 
+        if (affected == 1 && tracked is not null && tracked.Entity.SubFlowVersion == resolvedVersion)
+        {
+            tracked.Entity.ModifiedAt = modifiedAt;
+            AcceptAsPersisted(tracked.Property(c => c.SubFlowVersion));
+            AcceptAsPersisted(tracked.Property(c => c.ModifiedAt));
+        }
+
         return affected == 1;
+    }
+
+    private static void AcceptAsPersisted<TProperty>(
+        Microsoft.EntityFrameworkCore.ChangeTracking.PropertyEntry<InstanceCorrelation, TProperty> property)
+    {
+        property.OriginalValue = property.CurrentValue;
+        property.IsModified = false;
     }
 
     /// <inheritdoc />

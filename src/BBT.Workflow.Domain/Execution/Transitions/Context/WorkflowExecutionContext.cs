@@ -66,6 +66,39 @@ public sealed class WorkflowExecutionContext
     public bool PayloadSchemaValidated { get; set; }
 
     /// <summary>
+    /// Set by the START path when creating the instance already stored this request's payload as the
+    /// initial data version, unchanged: the start transition maps nothing (no script, no output block),
+    /// so the payload it carries is byte for byte the delta that was just appended. The start hop then
+    /// skips its own append, which could only ever find "no change" — after a transaction, the
+    /// per-instance row lock, a head read and a commit.
+    /// <para>
+    /// A mapped start transition never sets it: its script runs again in the pipeline and may produce
+    /// something else (it sees the initial data the first run did not), so that append stays.
+    /// Transport-only, like <see cref="PayloadSchemaValidated"/>: never serialized, never mapped into
+    /// <c>TransitionJobPayload</c> (an async start's job re-entry appends as before) and never copied
+    /// onto a continuation hop.
+    /// </para>
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool InitialDataPersisted { get; set; }
+
+    /// <summary>
+    /// The instance this request has just created and committed, handed to its own sync start hop so
+    /// the hop does not read the row back. The context factory attaches it Unchanged to the hop's unit
+    /// of work (<c>IInstanceRepository.TryAttachCreatedAsync</c>) and clears this field, so it is used
+    /// once; when it cannot be attached the hop loads the row as before.
+    /// <para>
+    /// Set only by the start path, and only where nothing outside the mapped columns differs between
+    /// the created and a loaded instance: not for a <c>history: none</c> flow (its creation leaves the
+    /// payload in an in-memory buffer a load would not have). Transport-only like
+    /// <see cref="ResolvedWorkflow"/>: never serialized, never mapped into <c>TransitionJobPayload</c>
+    /// (an async start's job loads), never copied onto a continuation hop.
+    /// </para>
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Instances.Instance? CreatedInstance { get; set; }
+
+    /// <summary>
     /// The payload was produced by the runtime itself (subflow input mapping, trigger task), not by a
     /// client; <c>x-storage</c> references in it are kept as is. Copied from the input's server-only
     /// <c>TrustedPayload</c> flag. Transport-only, never serialized: a hop must not inherit another's trust.
@@ -90,6 +123,17 @@ public sealed class WorkflowExecutionContext
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool ChainReservedRelay { get; set; }
+
+    /// <summary>
+    /// Set by the transition pipeline when this instance did not admit the request payload: the condition
+    /// under which the file admission skips the <c>x-storage</c> swap (<c>SubflowForwardRule.WillForward</c>,
+    /// whatever the pipeline profile — the payload belongs to the active SubFlow, which swaps it against its
+    /// own master schema). <see cref="Data"/> then keeps the unswapped request payload and is not this
+    /// instance's hop input, so the sync response's declarative output block reads <c>input</c> as null.
+    /// Read only by <c>InstanceCommandAppService</c>. Transport-only, never serialized.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HopPayloadNotAdmitted { get; set; }
 
     /// <summary>Gets or sets the transition key to execute.</summary>
     [Enrich(Name = "vnext.transition.key")]
@@ -158,6 +202,15 @@ public sealed class WorkflowExecutionContext
     /// post-commit settlement reload.
     /// </summary>
     public bool IdentityOnlyResponse { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the caller builds its response from its own re-read of the instance — a
+    /// client-facing sync start or transition, whose enrichment reloads the row unless the run hands it a
+    /// non-Busy instance. Server-only, set by <c>InstanceCommandAppService</c>; false for jobs, runtime
+    /// relays and async accepts. Read by <c>TransitionRunner.IsSettleFreeClientHandoff</c>: only such a
+    /// caller may take the status from that re-read instead of from a settlement.
+    /// </summary>
+    public bool ResponseRereadsInstance { get; set; }
 
     /// <summary>
     /// Gets or sets whether this execution owns the instance's Busy lifecycle. Set by the

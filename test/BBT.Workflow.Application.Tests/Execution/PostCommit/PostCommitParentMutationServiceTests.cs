@@ -640,6 +640,60 @@ public sealed class PostCommitParentMutationServiceTests
         return instance;
     }
 
+    public enum ReloadedParent { ParkedOnOpenSubflow, ResumedToActive, ResumedIntoBusyRest }
+
+    private static Instance CreateReloaded(ReloadedParent shape)
+    {
+        var instance = CreateBusyInstance();
+        switch (shape)
+        {
+            case ReloadedParent.ParkedOnOpenSubflow:
+                instance.AddCorrelation(InstanceCorrelation.Create(
+                    Guid.NewGuid(), instance.Id, "waiting-child", Guid.NewGuid(),
+                    SubFlowType.SubFlow.Code, "child-domain", "child-flow", WorkflowVersion));
+                break;
+            case ReloadedParent.ResumedToActive:
+                instance.Active();
+                break;
+            case ReloadedParent.ResumedIntoBusyRest:
+                break;
+        }
+
+        return instance;
+    }
+
+    /// <summary>
+    /// The premise of the client settle skip (TransitionRunner.IsSettleFreeClientHandoff): with no resolved
+    /// status the settlement writes nothing — no Busy release, no row update, no notification, no stamp —
+    /// whatever the reload found. A new write input in TransitionSettlement must make this fail.
+    /// </summary>
+    [Theory]
+    [InlineData(ReloadedParent.ParkedOnOpenSubflow)]
+    [InlineData(ReloadedParent.ResumedToActive)]
+    [InlineData(ReloadedParent.ResumedIntoBusyRest)]
+    public async Task SettleAsync_WithoutAResolvedStatus_WritesNothing(ReloadedParent shape)
+    {
+        var authoritative = CreateReloaded(shape);
+        var statusBefore = authoritative.Status;
+        var modifiedBefore = authoritative.ModifiedAt;
+        var workflow = CreateWorkflow(CreateNotifyingState("state", StateSubType.None));
+        var fixture = CreateFixture(authoritative, workflow: workflow);
+
+        var result = await fixture.Service.SettleAsync(
+            CreateSnapshot(authoritative.Id, workflow),
+            CreateContinuations(resolvedStatus: null),
+            CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.Status.ShouldBe(statusBefore);
+        authoritative.Status.ShouldBe(statusBefore);
+        authoritative.ModifiedAt.ShouldBe(modifiedBefore);
+        authoritative.GetDomainEvents().ShouldBeEmpty();
+        await fixture.Repository.DidNotReceiveWithAnyArgs().TryReleaseBusyAsync(default!, default);
+        await fixture.Repository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
+        await fixture.NotificationScheduler.DidNotReceiveWithAnyArgs().ScheduleAsync(default!, default);
+    }
+
     private static Fixture CreateFixture(
         Instance authoritative,
         List<string>? calls = null,

@@ -1036,6 +1036,23 @@ public static partial class WorkflowLogs
         string errorMessage);
 
     /// <summary>
+    /// Logs when a function's <c>output</c> — the <c>IOutputHandler</c> script or the declarative block — fails while
+    /// the response is built. The call answers <c>ExtensionExecutionFailed</c>. <paramref name="exception"/> is the
+    /// script's exception (or the block's thrown one); null for a block failure reported as a result.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10280,
+        Level = LogLevel.Error,
+        Message = "Function '{FunctionKey}' output mapping failed. Domain={Domain}, InstanceId={InstanceId}, Error={ErrorMessage}")]
+    public static partial void FunctionOutputMappingFailed(
+        this ILogger logger,
+        string functionKey,
+        string domain,
+        Guid? instanceId,
+        string errorMessage,
+        Exception? exception);
+
+    /// <summary>
     /// Logs when a declarative task mapping skips an entry because its source is missing (RF-1): a <c>select</c> path
     /// that reads nothing, or a <c>set</c> expression that reads through a missing intermediate. Carries the path or
     /// <c>set</c> key, never the value. The mapping continues; nothing is written for that entry.
@@ -2176,6 +2193,21 @@ public static partial class WorkflowLogs
         Guid correlationId,
         Guid parentInstanceId,
         string resolvedVersion,
+        string reason);
+
+    /// <summary>
+    /// Logs when the creation state a cross-domain SubFlow child reported on its start response could not
+    /// be applied to the parent. The child start itself succeeded; the parent keeps projecting its own
+    /// SubFlow state until the child next publishes.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40999,
+        Level = LogLevel.Warning,
+        Message = "SubFlow {SubInstanceId} creation state from the start response not applied to parent {ParentInstanceId}: {Reason}")]
+    public static partial void SubFlowCreationStateFromResponseFailed(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
         string reason);
 
     /// <summary>

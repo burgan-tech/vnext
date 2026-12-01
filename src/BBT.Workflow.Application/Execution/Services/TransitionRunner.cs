@@ -117,6 +117,20 @@ public sealed class TransitionRunner(
                 });
             }
 
+            if (IsSettleFreeClientHandoff(context, coreOutput))
+            {
+                // The Status is a placeholder: the caller's response enrichment re-reads the row and
+                // takes the status from that read (InstanceOutputBase.StatusFromResponseRead).
+                Activity.Current?.SetTag(TelemetryConstants.TagNames.SettleSkipped, true);
+                return Result<TransitionOutput>.Ok(new TransitionOutput
+                {
+                    Id = parentSnapshot.InstanceId,
+                    Status = InstanceStatus.Busy,
+                    ExecutedAsync = coreOutput.Output.ExecutedAsync,
+                    StatusFromResponseRead = true
+                });
+            }
+
             // HandoffToChild (and a ContinueParent job with no remaining continuation) settles
             // from a fresh authoritative reload. The old outer NextTransition is never executed.
             return await MutateParentAsync(
@@ -199,6 +213,45 @@ public sealed class TransitionRunner(
 
         var jobs = coreOutput.Continuations.PostCommitJobs;
         return jobs.Count > 0 && jobs.All(job => job is StartSubflowJob);
+    }
+
+    /// <summary>
+    /// Whether a client-facing caller's post-commit settlement provably cannot write, so it is skipped and
+    /// the response's own re-read of the instance supplies the status. Same reasoning as
+    /// <see cref="IsSettleFreeStartSubflowHandoff"/>, for the caller that builds its response from its own
+    /// re-read of the instance:
+    /// <list type="bullet">
+    ///   <item><b>Every post-commit job a SubFlow start or forward</b>: the hop entered a SubFlow (order 70,
+    ///   skip to Finalize) or forwarded to one (order 10, skip to Finalize).</item>
+    ///   <item><b>No resolved status</b>: <c>TransitionSettlement</c> then cannot flip Busy→Active and
+    ///   <c>SettleAsync</c> schedules no notification. The fresh settlement context carries default
+    ///   directives (no pending <c>ModifiedAt</c> stamp) and a freshly loaded aggregate has no pending
+    ///   <c>sub:state-changed</c>, so nothing else can be written either.</item>
+    ///   <item><b><see cref="WorkflowExecutionContext.ResponseRereadsInstance"/></b>: only that caller may
+    ///   take the status from its re-read. Jobs and inline continuations also run with
+    ///   <c>Mode = Sync</c> and read the output's status themselves.</item>
+    /// </list>
+    /// The one thing a settlement could still produce is a telemetry-only <c>BusyParked</c>/<c>BusySubtype</c>
+    /// verdict for a parent that an inline child resumed into another Busy rest, which the resume stage
+    /// already emitted (same trade as <see cref="IsSettleFreeStartSubflowHandoff"/>).
+    /// <para>
+    /// Measured on the core suite before the switch was removed (council session
+    /// 2026-11-29-subflow-cost-remaining-items, item 4): 148 such settles, every one <c>vnext.settle.cas=skipped</c>
+    /// and none writing; skipping them took a status lock, a reload and an empty commit off each request and
+    /// left the suite's results unchanged.
+    /// </para>
+    /// </summary>
+    internal static bool IsSettleFreeClientHandoff(WorkflowExecutionContext requestContext, TransitionCoreOutput coreOutput)
+    {
+        if (!requestContext.ResponseRereadsInstance || requestContext.IdentityOnlyResponse)
+            return false;
+
+        var continuations = coreOutput.Continuations;
+        if (continuations.ResolvedStatus is not null)
+            return false;
+
+        var jobs = continuations.PostCommitJobs;
+        return jobs.Count > 0 && jobs.All(job => job is StartSubflowJob or ForwardToSubflowJob);
     }
 
     private async Task<Result<PostCommitCoordinationResult>> CoordinatePostCommitAsync(

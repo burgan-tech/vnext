@@ -27,11 +27,11 @@ of a tasks item). Missing or non-GUID → `400` (`Instance:100039`).
 
 ## Authorization
 
-Both functions are gated by the same `queryRoles` check as the state function
-(`ITransitionAuthorizationManager.IsQueryAllowedAsync`, caller roles resolved through
-`ICallerRoleResolver` inside the handler): a caller who may poll an instance's state may read what
-ran on it. Failing the gate is `403`, so "nothing ran" stays distinguishable from "not allowed to
-know".
+Both functions behave like the state function: since the read gates were removed (2026-09-23) there
+is **no `queryRoles` gate on the read itself** — `queryRoles` is answered by
+`GET …/functions/authorize?queryRoles=true`, which the gateway consults before forwarding
+([role-grant-authorization](../domain/role-grant-authorization.md)). The handlers do not call
+`IsQueryAllowedAsync` and never answer `403`.
 
 ## Task-history response
 
@@ -103,8 +103,8 @@ cost) and is out of scope here.
   execution order (unpaged); `GET …/functions/actions?taskId={id}` returns one row's
   `InstanceActions` (400 `Instance:100039` without a valid `taskId`, 404 `Instance:100038` when the
   task isn't the instance's own). Both are `IInstanceFunctionHandler` registrations (keys in
-  `FunctionTypeConst.TaskHistory/ActionHistory`) under the same `queryRoles` gate as the state
-  function. No state-body involvement — no `ResponseShapeVersion` or fingerprint change.
+  `FunctionTypeConst.TaskHistory/ActionHistory`) with, like the state
+  function, no `queryRoles` read gate. No state-body involvement — no `ResponseShapeVersion` or fingerprint change.
 - **Metadata only, deliberately.** The journal's `Request`/`Response`/`InvocationResult` payloads
   carry mapping-built headers (auth material included) and are served by NO API since the Monitor
   host's removal (#982); the one payload-derived public field is the faulted row's `{"error": …}`
@@ -126,7 +126,7 @@ cost) and is out of scope here.
   `GetRefForInstanceAsync` (join to `InstanceTransitions` for transition context, served by
   `IX_InstanceTransitions_Instance_StartedAt`), `EfCoreInstanceActionRepository.GetByTaskIdAsync`.
 - Application: `InstanceQueryAppService.GetInstanceTasksAsync` / `GetInstanceTaskActionsAsync`,
-  following the incidents pattern (resolve instance → resolve flow → `queryRoles` gate → read → DTO).
+  following the incidents pattern (resolve instance → resolve flow → read → DTO).
 - No state-function involvement: the state body carries no task links, so `ResponseShapeVersion`
   is untouched and nothing new participates in the fingerprint ETag.
 - No gateway/remote plumbing and no subflow descent: like the incident history, the functions
@@ -143,3 +143,33 @@ interrupted by a crash leaves no row and is re-executed, which is also what the 
 Under `WorkflowExecution:Bookkeeping:AsynchronousCommit` the write commits with
 `synchronous_commit = off` (visible immediately, flushed by the WAL writer or the connection's next
 synchronous commit); see `BookkeepingWriteOptions`.
+
+### A task with data output: one commit for its data row and its journal row
+
+When the task's output is appended to the instance's data, the journal row is written **inside that
+append's transaction** (`IInstanceDataWriteService.AppendWithAsync`), right after the data row and under
+the same `Instances` row lock, and both commit together: one commit and one WAL flush per task instead
+of two.
+
+```
+Task.Invoke                     no connection, no transaction, no lock — the task's duration holds nothing
+── one transaction
+   SET LOCAL + Instances FOR UPDATE + head read      (Db.LockAndReadHead)
+   demote + INSERT InstancesData                     (Db.InsertInstanceData)
+   INSERT InstanceTasks  — or the set-based UPDATE of a retry's reused row   (Task.Journal.Complete)
+   COMMIT
+```
+
+- The transaction opens only after the task has returned; nothing is held while it runs. Do not widen
+  it to the invocation: a connection and the instance row lock would then be held for the length of an
+  HTTP call.
+- The journal statement goes to the shared context's connection without `SaveChanges`
+  (`IInstanceTaskRepository.InsertCompletedAsync`, `MarkCompletedAsync`): a `SaveChanges` there would
+  also flush the hop's other pending changes into this transaction. `TaskJournalCoCommitTests` pins the
+  hand-written insert against EF's mapping column by column.
+- Atomic: a crash or a failed journal write leaves neither row, and the retry re-executes the task.
+  Before, the data row could commit without its journal row.
+- `Bookkeeping:AsynchronousCommit` does not apply to these rows: the caller's transaction owns the
+  commit, and it is synchronous.
+- Unchanged, still one commit of its own: a task without data output (or whose output is collected by
+  a FanOut), a task that fails, an Extension/Function task, and `history: none` (no journal).

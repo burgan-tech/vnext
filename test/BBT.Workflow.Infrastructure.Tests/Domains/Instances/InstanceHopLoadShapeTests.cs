@@ -10,6 +10,7 @@ using BBT.Aether.Users;
 using BBT.Workflow.BackgroundJobs.Options;
 using BBT.Workflow.Data;
 using BBT.Workflow.DataSink;
+using BBT.Workflow.Definitions;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Security;
@@ -322,6 +323,113 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
 
         recorder.Commands.Single(c => c.StartsWith("UPDATE", StringComparison.Ordinal))
             .ShouldContain("\"Status\"");
+    }
+
+    /// <summary>
+    /// The start hop takes the instance its request has just committed instead of loading it
+    /// (<c>TryAttachCreatedAsync</c>). Attached Unchanged in the next unit of work, it must behave as a
+    /// loaded one: no read, and a later save writes only the column the hop changed — never the data
+    /// rows or correlations reachable from it.
+    /// </summary>
+    [Fact]
+    public async Task Created_instance_attached_in_the_next_unit_of_work_writes_only_what_the_hop_changes()
+    {
+        var created = await SeedAsync("attach-created", withCorrelations: false);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true);
+
+        (await repository.TryAttachCreatedAsync(created, CancellationToken.None)).ShouldBeTrue();
+
+        recorder.Commands.ShouldBeEmpty();
+        ctx.ChangeTracker.Entries().ShouldAllBe(e => e.State == EntityState.Unchanged);
+        ctx.ChangeTracker.Entries<InstanceData>().Count().ShouldBe(2);
+
+        created.SetStage("after-attach");
+        await repository.UpdateAsync(created, true, CancellationToken.None);
+
+        recorder.Commands.Count.ShouldBe(1);
+        recorder.Commands[0].ShouldStartWith("UPDATE");
+        recorder.Commands[0].ShouldContain("\"Stage\"");
+        recorder.Commands[0].ShouldNotContain("InstancesData");
+        await using var verify = CreateContext();
+        (await verify.Instances.AsNoTracking().SingleAsync(i => i.Id == created.Id)).Stage.ShouldBe("after-attach");
+    }
+
+    [Fact]
+    public async Task Created_instance_is_not_attached_over_a_copy_the_unit_of_work_already_tracks()
+    {
+        var created = await SeedAsync("attach-conflict", withCorrelations: false);
+        await using var ctx = CreateContext();
+        var repository = CreateRepository(ctx, latestOnly: true);
+        (await repository.FindByIdentifierAsync(created.Id.ToString(), CancellationToken.None)).ShouldNotBeNull();
+
+        (await repository.TryAttachCreatedAsync(created, CancellationToken.None)).ShouldBeFalse();
+
+        ctx.Entry(created).State.ShouldBe(EntityState.Detached);
+    }
+
+    [Fact]
+    public async Task Created_instance_with_events_left_on_it_is_not_attached()
+    {
+        // A save in this unit of work would publish them a second time.
+        var created = await SeedAsync("attach-events", withCorrelations: false);
+        created.Complete("test-domain");
+        await using var ctx = CreateContext();
+
+        (await CreateRepository(ctx, latestOnly: true).TryAttachCreatedAsync(created, CancellationToken.None))
+            .ShouldBeFalse();
+
+        ctx.Entry(created).State.ShouldBe(EntityState.Detached);
+    }
+
+    [Fact]
+    public async Task Subflow_start_load_is_one_command_with_the_latest_data_and_the_one_correlation()
+    {
+        // StartSubflowJobHandler's reload: both filtered includes are at most one row, so one joined
+        // statement replaces the split query's three without repeating anything.
+        var seeded = await SeedAsync("subflow-start-load");
+        var target = seeded.ChildCorrelations.First(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true);
+
+        var loaded = await repository.FindForSubflowStartAsync(seeded.Id, target.Id, CancellationToken.None);
+
+        loaded.ShouldNotBeNull();
+        recorder.Commands.Count.ShouldBe(1);
+        loaded!.DataList.ShouldHaveSingleItem().Id.ShouldBe(seeded.DataList.Single(d => d.IsLatest).Id);
+        loaded.LatestData.ShouldNotBeNull();
+        loaded.ChildCorrelations.ShouldHaveSingleItem().Id.ShouldBe(target.Id);
+        ctx.Entry(loaded).State.ShouldBe(EntityState.Unchanged);
+        ctx.Entry(loaded.ChildCorrelations.Single()).State.ShouldBe(EntityState.Unchanged);
+    }
+
+    [Fact]
+    public async Task Subflow_start_load_finds_the_correlation_by_id_whatever_its_state()
+    {
+        // Same filter as before the single query: by id only, so a correlation a sync child already
+        // closed is still the one the handler pins.
+        var seeded = await SeedAsync("subflow-start-load-closed");
+        var closed = seeded.ChildCorrelations.Single(c => c.IsCompleted);
+        await using var ctx = CreateContext();
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindForSubflowStartAsync(seeded.Id, closed.Id, CancellationToken.None);
+
+        loaded!.ChildCorrelations.ShouldHaveSingleItem().Id.ShouldBe(closed.Id);
+        loaded.DataList.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Subflow_start_load_answers_null_for_an_unknown_instance()
+    {
+        await using var ctx = CreateContext();
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindForSubflowStartAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None);
+
+        loaded.ShouldBeNull();
     }
 
     private static string OrderByClause(string sql) => sql[sql.IndexOf("ORDER BY", StringComparison.Ordinal)..];
