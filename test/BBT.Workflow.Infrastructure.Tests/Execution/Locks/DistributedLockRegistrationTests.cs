@@ -27,11 +27,12 @@ public sealed class DistributedLockRegistrationTests
     }
 
     [Fact]
-    public void AddDistributedLock_keeps_dapr_as_default_and_registers_postgres_separately()
+    public void AddDistributedLock_dapr_opt_out_registers_postgres_separately()
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
+                ["DistributedLock:Provider"] = "dapr",
                 ["DAPR_LOCK_STORE_NAME"] = "lock-store",
                 ["WorkflowExecution:LockProvider"] = "Postgres",
                 ["ConnectionStrings:Default"] =

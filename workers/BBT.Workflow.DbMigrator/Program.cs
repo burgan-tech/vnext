@@ -26,6 +26,10 @@ builder.Configuration.ApplyDatabaseConnectionDefaults(
     "vnext-db-migrator",
     DatabaseConnectionDefaultsConfigurationExtensions.MigratorRole);
 
+// After the secret store: the native Redis connection reads the same redis-password /
+// sentinel-password secret keys the Dapr Redis components use, unless Redis:* sets its own.
+builder.Configuration.ApplyRedisSecretDefaults();
+
 var configuration = builder.Configuration;
 
 builder.Services

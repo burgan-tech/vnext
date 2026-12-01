@@ -371,23 +371,135 @@ public static class WorkflowApiBaseServiceCollectionExtensions
         };
     }
 
+    /// <summary>Configuration key choosing the platform's own distributed cache: <c>redis</c> (default) or <c>dapr</c> (deprecated).</summary>
+    public const string DistributedCacheProviderKey = "DistributedCache:Provider";
+
+    /// <summary>Configuration key choosing the platform's own distributed lock: <c>redis</c> (default) or <c>dapr</c> (deprecated).</summary>
+    public const string DistributedLockProviderKey = "DistributedLock:Provider";
+
+    private const string DaprProvider = "dapr";
+    private const string RedisProvider = "redis";
+    private const string PostgresProvider = "postgres";
+
+    /// <summary>
+    /// Registers the platform's own <c>IDistributedCacheService</c> — component cache, generation
+    /// stamps, instance function caches, discovery, idempotency, file staging. <c>DistributedCache:Provider</c>
+    /// picks the store: <c>redis</c> (default — native StackExchange.Redis connection from the <c>Redis</c>
+    /// section) or <c>dapr</c> (deprecated — the <c>DAPR_STATE_STORE_NAME</c> component).
+    /// <para>
+    /// Domain-facing caches are NOT affected: the State Store task, the CacheAside task and a function's
+    /// <c>cache</c> block keep going through the Dapr state store they name — the domain writes their
+    /// generation stamps with its own State Store tasks, so they must share one store.
+    /// </para>
+    /// <para>
+    /// Every host and worker of a domain must use the same provider: invalidation written through one
+    /// store is invisible to a reader on the other.
+    /// </para>
+    /// </summary>
     public static IServiceCollection AddDistributedCache(this IServiceCollection services, IConfiguration configuration)
     {
+        if (ResolveSystemProvider(configuration, DistributedCacheProviderKey) == RedisProvider)
+        {
+            services.AddNativeRedisConnection(configuration);
+            services.AddRedisDistributedCache();
+            BBT.Workflow.Caching.CacheActivityHelper.SystemStore = BBT.Workflow.Caching.CacheActivityHelper.StoreRedis;
+            return services;
+        }
+
         services.AddDaprDistributedCache(configuration["DAPR_STATE_STORE_NAME"]!);
+        BBT.Workflow.Caching.CacheActivityHelper.SystemStore = BBT.Workflow.Caching.CacheActivityHelper.StoreDapr;
         return services;
     }
 
+    /// <summary>
+    /// Registers the platform's own <c>IDistributedLockService</c> (status lock, transition lock scope,
+    /// discovery refresh, schema migration) and the transition resource lock.
+    /// <c>DistributedLock:Provider</c> picks <c>redis</c> (default) or <c>dapr</c> (deprecated); the resource lock follows
+    /// it unless <c>ResourceLock:Provider</c> names its own store.
+    /// </summary>
     public static IServiceCollection AddDistributedLock(this IServiceCollection services, IConfiguration configuration)
     {
         var lockStoreName = configuration["DAPR_LOCK_STORE_NAME"]!;
+        var systemProvider = ResolveSystemProvider(configuration, DistributedLockProviderKey);
 
-        services.AddDaprDistributedLock(lockStoreName);
+        if (systemProvider == RedisProvider)
+        {
+            services.AddNativeRedisConnection(configuration);
+            services.AddRedisDistributedLock();
+        }
+        else
+        {
+            services.AddDaprDistributedLock(lockStoreName);
+        }
+
         services.AddSingleton<
             BBT.Workflow.Infrastructure.Execution.Locks.IPostgreSqlDistributedLockService,
             BBT.Workflow.Infrastructure.Execution.Locks.NpgsqlDistributedLockService>();
 
         services.AddResourceLock(configuration, lockStoreName);
         return services;
+    }
+
+    /// <summary>
+    /// Registers one shared <see cref="StackExchange.Redis.IConnectionMultiplexer"/> from the Aether
+    /// <c>Redis</c> section, once, however many native providers ask for it.
+    /// </summary>
+    private static void AddNativeRedisConnection(this IServiceCollection services, IConfiguration configuration)
+    {
+        if (services.Any(d => d.ServiceType == typeof(StackExchange.Redis.IConnectionMultiplexer)))
+        {
+            return;
+        }
+
+        // Fail at startup, not on the first cache read: without an endpoint the multiplexer would
+        // connect to nothing and every cache read and lock acquire would fail at runtime instead.
+        if (!HasRedisEndpoint(configuration.GetSection("Redis")))
+        {
+            throw new InvalidOperationException(
+                "No Redis endpoint is configured. The platform's own cache and locks use native Redis by " +
+                $"default ({DistributedCacheProviderKey} / {DistributedLockProviderKey} unset or 'redis'): set " +
+                "Redis:Mode with Redis:Standalone:EndPoints, Redis:Cluster:EndPoints or Redis:Sentinel:Sentinels " +
+                $"(env Redis__Standalone__EndPoints__0=host:port), or set both providers to the deprecated '{DaprProvider}'.");
+        }
+
+        services.AddRedis();
+    }
+
+    /// <summary>
+    /// Reads a system provider key; unset means <c>redis</c>, <c>dapr</c> is the deprecated opt-out, an
+    /// unknown value fails fast.
+    /// </summary>
+    private static string ResolveSystemProvider(IConfiguration configuration, string key)
+    {
+        var provider = configuration[key];
+        if (string.IsNullOrWhiteSpace(provider) || string.Equals(provider, RedisProvider, StringComparison.OrdinalIgnoreCase))
+        {
+            return RedisProvider;
+        }
+
+        if (string.Equals(provider, DaprProvider, StringComparison.OrdinalIgnoreCase))
+        {
+            return DaprProvider;
+        }
+
+        // A typo must not silently pick a store the operator did not ask for.
+        throw new InvalidOperationException(
+            $"Unknown {key} '{provider}'. Supported values are 'redis' (default) and 'dapr' (deprecated).");
+    }
+
+    /// <summary>True when the Aether <c>Redis</c> section names at least one endpoint for its mode.</summary>
+    private static bool HasRedisEndpoint(IConfigurationSection redis)
+    {
+        var mode = redis["Mode"];
+        var list = string.IsNullOrWhiteSpace(mode) || mode.Equals("Standalone", StringComparison.OrdinalIgnoreCase)
+            ? "Standalone:EndPoints"
+            : mode.Equals("Cluster", StringComparison.OrdinalIgnoreCase) ? "Cluster:EndPoints"
+            : mode.Equals("Sentinel", StringComparison.OrdinalIgnoreCase) ? "Sentinel:Sentinels"
+            : null;
+
+        // An unknown mode is left to Aether's AddRedis, which names the mode it rejects.
+        return list is null
+            || redis.GetSection(list).GetChildren().Any(e => !string.IsNullOrWhiteSpace(e.Value));
     }
 
     /// <summary>
@@ -404,16 +516,16 @@ public static class WorkflowApiBaseServiceCollectionExtensions
 
     /// <summary>
     /// Registers the transition-level resource lock store. <c>ResourceLock:Provider</c> picks the
-    /// implementation: <c>dapr</c> (the default, unchanged behaviour) or <c>postgres</c>.
+    /// implementation: <c>dapr</c>, <c>redis</c> (native) or <c>postgres</c>. Unset, it follows the system
+    /// lock provider (<c>DistributedLock:Provider</c>, default <c>redis</c>).
     /// <para>
-    /// The Postgres lease store is the one that can RENEW a held lock. The Dapr Redis component uses
+    /// The Postgres and native Redis stores can RENEW a held lock. The Dapr Redis component uses
     /// <c>SET NX</c> and rejects a re-acquire even from the owner, so <c>Extend</c> there cannot work
     /// while the lock is held — a protected section longer than its TTL loses the lock mid-flight.
-    /// Opt in per domain when locks must outlive a single short operation.
     /// </para>
     /// </summary>
-    /// <param name="configuration">Reads <c>ResourceLock:Provider</c> and, for postgres, the default connection string.</param>
-    /// <param name="lockStoreName">Dapr lock store component name, used by the default provider.</param>
+    /// <param name="configuration">Reads <c>ResourceLock:Provider</c>, <c>DistributedLock:Provider</c> and the provider's connection settings.</param>
+    /// <param name="lockStoreName">Dapr lock store component name, used by the Dapr provider.</param>
     public static IServiceCollection AddResourceLock(
         this IServiceCollection services, IConfiguration configuration, string lockStoreName)
     {
@@ -422,15 +534,19 @@ public static class WorkflowApiBaseServiceCollectionExtensions
         // A typo must not silently downgrade the store. "postgress" would otherwise fall through to
         // Dapr, where Extend cannot work — the one capability the setting exists to turn on — and the
         // only symptom would be locks quietly lost mid-flight under load.
-        if (!string.IsNullOrWhiteSpace(provider)
-            && !string.Equals(provider, "postgres", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(provider, "dapr", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(provider))
+        {
+            provider = ResolveSystemProvider(configuration, DistributedLockProviderKey);
+        }
+        else if (!string.Equals(provider, PostgresProvider, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(provider, DaprProvider, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(provider, RedisProvider, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
-                $"Unknown ResourceLock:Provider '{provider}'. Supported values are 'dapr' (default) and 'postgres'.");
+                $"Unknown ResourceLock:Provider '{provider}'. Supported values are 'dapr', 'redis' and 'postgres'; unset follows {DistributedLockProviderKey}.");
         }
 
-        if (string.Equals(provider, "postgres", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(provider, PostgresProvider, StringComparison.OrdinalIgnoreCase))
         {
             var connectionString = configuration.GetConnectionString("Default")
                 ?? throw new InvalidOperationException(
@@ -441,6 +557,14 @@ public static class WorkflowApiBaseServiceCollectionExtensions
                     connectionString,
                     sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<
                         BBT.Workflow.Infrastructure.Execution.ResourceLock.NpgsqlResourceLockService>>()));
+            return services;
+        }
+
+        if (string.Equals(provider, RedisProvider, StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddNativeRedisConnection(configuration);
+            services.AddScoped<BBT.Workflow.Execution.IResourceLockService,
+                BBT.Workflow.Infrastructure.Execution.ResourceLock.RedisResourceLockService>();
             return services;
         }
 
