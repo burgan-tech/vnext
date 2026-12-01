@@ -659,6 +659,47 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
 
     #endregion
 
+    #region NextPatch
+
+    [Theory]
+    [InlineData("1.0", "1.0.0")]      // empty line starts at .0
+    [InlineData("1.1", "1.1.4")]      // highest patch + 1, numeric (1.1.3 > 1.1.2)
+    [InlineData("1.1.0", "1.1.4")]    // an authored patch is ignored
+    [InlineData("1.1.99", "1.1.4")]
+    [InlineData("2.0", "2.0.11")]     // 2.0.10 > 2.0.9
+    [InlineData("3.0", "3.0.1")]      // a pre-release counts with its core version
+    public void NextPatch_ShouldReturnOneAboveTheHighestPatchOfTheLine(string line, string expected)
+    {
+        // Arrange
+        var versions = new List<string>
+        {
+            "1.1.0", "1.1.3", "1.1.2", "1.10.7", "2.0.9", "2.0.10", "3.0.0-rc.1", "11.1.50"
+        };
+
+        // Act & Assert
+        Assert.Equal(expected, InstanceDataVersionComparer.NextPatch(versions, line));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("1")]
+    [InlineData("latest")]
+    [InlineData("1.0.0+core")]
+    public void NextPatch_ShouldReturnNull_WhenTheRequestNamesNoLine(string? line)
+    {
+        Assert.Null(InstanceDataVersionComparer.NextPatch(new List<string> { "1.0.0" }, line));
+    }
+
+    [Fact]
+    public void NextPatch_ShouldStartAtZero_WhenNothingIsStored()
+    {
+        Assert.Equal("1.0.0", InstanceDataVersionComparer.NextPatch(null, "1.0"));
+        Assert.Equal("1.0.0", InstanceDataVersionComparer.NextPatch(new List<string>(), "1.0.5"));
+    }
+
+    #endregion
+
     private InstanceData CreateInstanceData(string version)
     {
         var instance = InstanceFactory.CreateDefault();

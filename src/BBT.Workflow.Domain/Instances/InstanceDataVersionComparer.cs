@@ -321,6 +321,36 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     }
 
     /// <summary>
+    /// The next free patch of a <c>MAJOR.MINOR</c> line: <c>MAJOR.MINOR.0</c> when the line holds no
+    /// version yet, otherwise one above its highest patch. Pre-release rows count with their core
+    /// version, so the result never collides with one (<c>1.0.3-rc.1</c> stored → <c>1.0.4</c>).
+    /// </summary>
+    /// <param name="versions">The stored versions of one component.</param>
+    /// <param name="line">
+    /// The line the caller authored: <c>MAJOR.MINOR</c>, or an exact version whose patch is ignored.
+    /// </param>
+    /// <returns>The exact version to store, or null when <paramref name="line"/> names no line.</returns>
+    public static string? NextPatch(IEnumerable<string>? versions, string? line)
+    {
+        var majorMinor = IsPartialVersion(line) ? line : IsExactVersion(line) ? GetMajorMinor(line) : null;
+        if (majorMinor is null)
+            return null;
+
+        var highest = -1L;
+        foreach (var version in versions ?? [])
+        {
+            if (!MatchesPartial(version, majorMinor))
+                continue;
+
+            var core = ParseSemVerParts(version).Core.Split('.');
+            if (core.Length == 3 && long.TryParse(core[2], out var patch) && patch > highest)
+                highest = patch;
+        }
+
+        return $"{majorMinor}.{highest + 1}";
+    }
+
+    /// <summary>
     /// Returns the first version whose spelling equals <paramref name="requestedVersion"/>
     /// (case-insensitive), or null.
     /// </summary>

@@ -1711,8 +1711,10 @@ public sealed class EfCoreInstanceRepository(
 
         // One entry per (key, version), dated by its most recent write — the same grouping as the version
         // page (GetVersionsPagedAsync), so a list and a component's version page count the same versions.
+        // Runtime-owned records ($git-history) live beside the components but are not components.
         return await context.Instances
-            .Where(i => i.Status == InstanceStatus.Active && i.Key != null)
+            .Where(i => i.Status == InstanceStatus.Active && i.Key != null
+                        && !i.Key.StartsWith(InstanceConstants.ReservedKeyPrefix))
             .Join(context.InstancesData,
                 i => i.Id,
                 d => d.InstanceId,

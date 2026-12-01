@@ -98,6 +98,24 @@ public static class WorkflowErrors
             "A record with the same version already exists.");
 
     /// <summary>
+    /// Creates the conflict error of a batch publish, naming the component whose version already exists.
+    /// </summary>
+    public static Error ComponentVersionConflict(string flow, string key, string version)
+        => Error.Conflict(
+            WorkflowErrorCodes.ConflictWorkflow,
+            $"{flow}/{key}@{version} is already published.",
+            target: $"{flow}/{key}");
+
+    /// <summary>
+    /// Creates the error of a batch publish whose items cannot be published together.
+    /// </summary>
+    public static Error InvalidPublishBatch(string message)
+        => Error.Validation(
+            WorkflowErrorCodes.InvalidWorkflow,
+            message,
+            [new System.ComponentModel.DataAnnotations.ValidationResult(message)]);
+
+    /// <summary>
     /// Creates an error when a published component's version is not an exact
     /// <c>MAJOR.MINOR.PATCH[-PRERELEASE]</c>: publish stores the version as given, so a floating
     /// spelling ("1", "1.0", "latest") or one carrying build metadata ("1.0.0+core",

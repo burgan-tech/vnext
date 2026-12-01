@@ -134,6 +134,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
         services.TryAddScoped<IFileStagingStore, DistributedFileStagingStore>();
         services.TryAddScoped<IFileUploadAppService, FileUploadAppService>();
         services.AddScoped<IDefinitionAppService, DefinitionAppService>();
+        services.TryAddSingleton<BBT.Workflow.Definitions.Git.IGitHistoryStore, BBT.Workflow.Definitions.Git.GitHistoryStore>();
         services.AddScoped<RowSecurityPublishCheck>();
         services.AddScoped<MappingBlockValidator>();
         services.AddScoped<BBT.Workflow.Authorization.RowSecurity.IRowSecurityService, BBT.Workflow.Authorization.RowSecurity.RowSecurityService>();

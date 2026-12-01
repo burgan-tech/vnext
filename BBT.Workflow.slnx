@@ -7,6 +7,9 @@
   <Folder Name="/execution/">
     <Project Path="execution/BBT.Workflow.Execution.HttpApi.Host/BBT.Workflow.Execution.HttpApi.Host.csproj" />
   </Folder>
+  <Folder Name="/git/">
+    <Project Path="git/BBT.Workflow.Git.HttpApi.Host/BBT.Workflow.Git.HttpApi.Host.csproj" />
+  </Folder>
   <Folder Name="/modules/">
     <Project Path="modules/BBT.Workflow.Modules.Scripting/BBT.Workflow.Modules.Scripting.csproj" />
     <Project Path="modules/BBT.Workflow.Modules.Agents/BBT.Workflow.Modules.Agents.csproj" />

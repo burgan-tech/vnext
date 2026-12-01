@@ -1,0 +1,7 @@
+{
+  "releaseNote": {
+    "summary": "New git host: a domain's loaded components can be cloned, edited and pushed with a plain git client; the runtime assigns the patch and publishes all changed components or none.",
+    "breaking": false,
+    "docs": []
+  }
+}

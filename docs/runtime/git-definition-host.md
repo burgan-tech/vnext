@@ -1,0 +1,108 @@
+# Git Definition Host
+
+A host that lets a domain team update the components loaded in its domain with a plain git client:
+`git clone`, edit, `git commit`, `git push`. One repository per domain, one branch (`main`), no pull
+requests. Project: `git/BBT.Workflow.Git.HttpApi.Host`. Code is the source of truth: `GitEndpoints`
+(HTTP surface), `GitPushService` (what a push does), `GitRepositoryCache` (local repository),
+`GitHistoryStore` and `RepositoryLayout` (Application), `DefinitionAppService.PublishBatchAsync`.
+
+```
+git clone http://<host>/<domain>.git
+```
+
+## Where things live
+
+Nothing new is stored outside the runtime's existing tables.
+
+| What | Where |
+|---|---|
+| Component versions | As always: an `InstancesData` row per version in the component's `sys-*` schema |
+| Push history | The data rows of ONE instance with the reserved key `$git-history` in `sys-tasks`; revision `n` is the row with version `1.0.n` |
+| Git objects | Inside each history row, as the pack that push added (base64) |
+| The repository on disk | A cache (`Git:CacheRoot`). Every host rebuilds it by replaying the packs in revision order; deleting it loses nothing |
+
+A component file is formatted by its author, and a stored body is `jsonb`, which keeps neither
+whitespace nor member order. A git client needs the commit it pushed back byte for byte, so the objects
+are kept in the history row; the component rows stay the publish target.
+
+Keys starting with `$` are reserved for such runtime records: publish cannot create one and component
+listings leave them out (`InstanceConstants.ReservedKeyPrefix`).
+
+## The repository
+
+```
+Workflows/<key>/<key>.json          one major
+Workflows/<key>/v<major>/<key>.json several majors of the same key
+Tasks/ Views/ Functions/ Extensions/ Schemas/ Mappings/ Agents/
+```
+
+The first request for a domain creates revision 1, the **baseline**: a root commit generated from the
+components already loaded (the highest version of each major). A file is the component's publish
+document with two differences from what the runtime stores:
+
+- `version` is the **line**, `MAJOR.MINOR`. The runtime assigns the patch. `flowVersion` (the version
+  of the `sys-*` flow) is kept as stored.
+- a reference to another component of the same domain names its line too (`1.0`, not `1.0.3`), so it
+  follows new patches.
+
+A component is identified by `flow` + `key` + major, read from the file's content. The path is free:
+files can be moved.
+
+## What a push does
+
+1. Only `refs/heads/main`, only a fast-forward of the current head. Another ref, a tag, a deletion or a
+   rewritten history is refused.
+2. Every component file of the pushed commit is read. The push is refused, with every problem listed,
+   when a file is malformed, names another domain, pins a patch in a same-domain reference, when two
+   files define the same component, or when the file of a published component is gone.
+3. A component whose body hash equals the one at the head revision is unchanged: reformatting or
+   reordering members publishes nothing.
+4. Every changed component gets the next patch of the line its file names
+   (`InstanceDataVersionComparer.NextPatch`): `1.0` → `1.0.0`, then `1.0.1`, ... A new line starts at `.0`.
+5. `PublishBatchAsync` validates all of them, then writes them and the history row in **one
+   transaction**, then casts them into the component cache and runs the publish-completed hooks. One
+   invalid component, or a failure while recording the revision, publishes nothing.
+
+The client sees the outcome as `remote:` lines:
+
+```
+remote: Revision 3 (release/rev-3)
+remote:   sys-tasks/execute-transfer -> 1.0.1 (patch)
+remote:       attributes.config.method: "POST" → "PUT"
+```
+
+A push of several commits is one revision: the difference between the old and the new head.
+
+## Revision packages
+
+Every accepted push is a revision with a manifest and an archive; no npm package, no release page.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /{domain}/revisions` | The revisions, newest first |
+| `GET /{domain}/revisions/latest`, `/{n}` | The manifest: commit, author, and every component with `version`, `hash`, `path`, `changed`, `level` (`none`/`patch`/`minor`/`major`/`new`), `reasons` |
+| `GET /{domain}/revisions/{n}/archive` | `<domain>-runtime-rev-<n>.tgz`: `manifest.json` plus every component as the runtime loaded it (exact version, stored body) |
+| `GET /{domain}/revisions/{n}/files/{path}` | One file as committed at that revision |
+
+Each revision is also the read-only tag `release/rev-<n>`.
+
+## Running it
+
+The host references the Application and Infrastructure modules and publishes in process; it needs the
+domain's database and a Dapr sidecar with the state and lock stores (component cache). It runs no
+flows. The `git` executable must be on the path (the image installs it). Settings, section `Git`:
+`CacheRoot`, `GitExecutable`, `MaxPushBytes` (default 50 MB), `CommandTimeoutSeconds`, `PublicBaseUrl`.
+
+## Not there yet
+
+- **No authentication.** Anyone who reaches the port can clone and push. Keep the host behind the
+  internal gateway.
+- `.csx` files are not split out: a script lives inside its component's JSON as the runtime stores it.
+- A component published outside git (`wf`, a package install) after the baseline is not picked up by
+  the repository.
+- A loaded component that still pins an exact version of a changed component keeps the old one until
+  it is pushed itself.
+- No delete and no rename of a published component.
+- Two hosts are serialized by the revision row, not by a lock: the slower of two concurrent pushes is
+  refused with "fetch and push again".
+- Not wired into `run-docker.sh`, the compose files, the image workflows or the Helm chart.

@@ -6429,4 +6429,28 @@ public static partial class WorkflowLogs
     public static partial void AgentSessionUnreadable(this ILogger logger, string scopeKey, string reason);
 
     #endregion
+
+    #region Git definition host (901xx)
+
+    /// <summary>A domain's git repository got its first revision, generated from the loaded components.</summary>
+    [LoggerMessage(EventId = 90100, Level = LogLevel.Information,
+        Message = "Git baseline of domain {Domain} created at {Commit} with {ComponentCount} component file(s)")]
+    public static partial void GitBaselineCreated(this ILogger logger, string domain, string commit, int componentCount);
+
+    /// <summary>A push was accepted and recorded as a revision.</summary>
+    [LoggerMessage(EventId = 90101, Level = LogLevel.Information,
+        Message = "Git push accepted for domain {Domain}: revision {Revision} at {Commit}, {PublishedCount} component version(s) published")]
+    public static partial void GitPushAccepted(this ILogger logger, string domain, int revision, string commit, int publishedCount);
+
+    /// <summary>A push was refused; nothing was published.</summary>
+    [LoggerMessage(EventId = 90102, Level = LogLevel.Information,
+        Message = "Git push refused for domain {Domain}: {Reason} ({ProblemCount} message(s))")]
+    public static partial void GitPushRefused(this ILogger logger, string domain, string reason, int problemCount);
+
+    /// <summary>The publish-completed hooks failed after a push; the revision itself is published and recorded.</summary>
+    [LoggerMessage(EventId = 90103, Level = LogLevel.Warning,
+        Message = "Publish-completed hooks failed after git revision {Revision} of domain {Domain}")]
+    public static partial void GitPublishCompletedFailed(this ILogger logger, Exception exception, string domain, int revision);
+
+    #endregion
 }

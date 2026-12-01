@@ -3,6 +3,7 @@ using System.Text.Json;
 using BBT.Aether.Application.Services;
 using BBT.Aether.MultiSchema;
 using BBT.Aether.Results;
+using BBT.Aether.Uow;
 using BBT.Workflow.Authorization.RowSecurity;
 using BBT.Workflow.Caching;
 using BBT.Workflow.Definitions.CastHandlers;
@@ -68,6 +69,171 @@ public sealed class DefinitionAppService(
                 ? await SaveNewInstanceAsync(instance, input, cancellationToken)
                 : await HandleExistingInstanceAsync(instance, input, cancellationToken);
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<Result> PublishBatchAsync(
+        string domain,
+        IReadOnlyList<PublishInput> items,
+        Func<IServiceProvider, CancellationToken, Task<Result>>? withinTransaction = null,
+        CancellationToken cancellationToken = default)
+    {
+        runtimeInfoProvider.Check(domain);
+        using var domainScope = runtimeInfoProvider.UseDomain(domain);
+
+        var shape = CheckBatchShape(domain, items);
+        if (!shape.IsSuccess)
+            return shape;
+
+        // 1) Validate everything before anything is written: one bad component refuses the batch.
+        var failures = new List<ValidationResult>();
+        foreach (var item in items)
+        {
+            using (currentSchema.Change(item.Flow))
+            {
+                Result validation;
+                try
+                {
+                    validation = await ValidateComponentAsync(item, cancellationToken);
+                }
+                catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException
+                                               or ArgumentException or FormatException)
+                {
+                    // A body the component type cannot even be read from (unknown task type, wrong
+                    // shape) is that component's authoring error, not a failure of the batch call.
+                    failures.Add(new ValidationResult(
+                        $"the definition could not be read: {ex.Message}", [$"{item.Flow}/{item.Key}"]));
+                    continue;
+                }
+
+                if (validation.IsSuccess)
+                    continue;
+
+                var details = validation.Error.ValidationErrors?.ToList() ?? [];
+                if (details.Count == 0)
+                    failures.Add(new ValidationResult(validation.Error.Message, [$"{item.Flow}/{item.Key}"]));
+                foreach (var detail in details)
+                {
+                    var member = detail.MemberNames.FirstOrDefault();
+                    failures.Add(new ValidationResult(
+                        detail.ErrorMessage,
+                        [member is null ? $"{item.Flow}/{item.Key}" : $"{item.Flow}/{item.Key}: {member}"]));
+                }
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            return Result.Fail(Error.Validation(
+                WorkflowErrorCodes.InvalidWorkflow,
+                $"{failures.Select(f => f.MemberNames.First().Split(':')[0]).Distinct().Count()} component(s) failed validation",
+                failures));
+        }
+
+        // 2) A new flow needs its schema. DDL cannot join the transaction below; an unused schema left
+        //    behind by a batch that then fails is harmless.
+        foreach (var item in items.Where(i => i.Flow == RuntimeSysSchemaInfo.Flows))
+        {
+            var migration = await MigrateSchemaAsync(item.Key, cancellationToken);
+            if (!migration.IsSuccess)
+                return migration;
+        }
+
+        // 3) Write every item in ONE transaction, on a scope of its own so the rows share a DbContext
+        //    that no caller holds. Leaving without a commit rolls everything back.
+        await using (var scope = scopeFactory.CreateAsyncScope())
+        {
+            var services = scope.ServiceProvider;
+            var uowManager = services.GetRequiredService<IUnitOfWorkManager>();
+            // Synchronous Begin on purpose: BeginAsync would not flow the ambient unit of work back here.
+            await using var uow = uowManager.Begin(new UnitOfWorkOptions // NOSONAR S6966
+            {
+                Scope = UnitOfWorkScopeOption.RequiresNew,
+                IsTransactional = true
+            });
+
+            var schema = services.GetRequiredService<ICurrentSchema>();
+            var repository = services.GetRequiredService<IInstanceRepository>();
+            var writer = services.GetRequiredService<IInstanceDataWriteService>();
+
+            foreach (var item in items)
+            {
+                using (schema.Change(item.Flow))
+                {
+                    var instance = await repository.FindByIdentifierForDataAppendAsync(item.Key, cancellationToken);
+                    if (instance is null)
+                    {
+                        instance = Instance.Create(GuidGenerator.Create(), item.Flow, item.FlowVersion, item.Key);
+                        instance.AddTags(item.Tags.ToArray());
+                        await repository.InsertAsync(instance, true, cancellationToken);
+                    }
+                    else
+                    {
+                        if (await repository.FindDataVersionAsync(instance.Id, item.Version, cancellationToken) != null)
+                            return Result.Fail(WorkflowErrors.ComponentVersionConflict(item.Flow, item.Key, item.Version));
+
+                        instance.AddTags(item.Tags.ToArray());
+                        instance.ModifiedAt = DateTime.UtcNow;
+                        await repository.UpdateAsync(instance, true, cancellationToken);
+                    }
+
+                    await writer.AppendExplicitAsync(
+                        instance, GuidGenerator.Create(), item.Version, new JsonData(item.Attributes), cancellationToken);
+                }
+            }
+
+            if (withinTransaction is not null)
+            {
+                var extra = await withinTransaction(services, cancellationToken);
+                if (!extra.IsSuccess)
+                    return extra;
+            }
+
+            await uow.CommitAsync(cancellationToken);
+        }
+
+        // 4) Only now the cache: a rolled-back batch must never have been visible to a reader.
+        foreach (var item in items)
+        {
+            using (currentSchema.Change(item.Flow))
+            {
+                await castProcessor.ProcessAsync(
+                    item.Flow,
+                    new Reference(item.Key, item.Domain, item.Flow, item.Version),
+                    item.Attributes,
+                    cancellationToken);
+            }
+        }
+
+        return Result.Ok();
+    }
+
+    /// <summary>
+    /// Batch-level checks that need no component validator: one domain, exact versions, no seed data and
+    /// no component named twice.
+    /// </summary>
+    private static Result CheckBatchShape(string domain, IReadOnlyList<PublishInput> items)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            if (!string.Equals(item.Domain, domain, StringComparison.Ordinal))
+                return Result.Fail(WorkflowErrors.InvalidPublishBatch(
+                    $"{item.Flow}/{item.Key} belongs to domain \"{item.Domain}\", the batch is for \"{domain}\"."));
+
+            if (!InstanceDataVersionComparer.IsExactVersion(item.Version))
+                return Result.Fail(WorkflowErrors.InvalidComponentVersion(item.Version));
+
+            if (item.Data?.Any() == true)
+                return Result.Fail(WorkflowErrors.InvalidPublishBatch(
+                    $"{item.Flow}/{item.Key} carries seed data, which a batch publish does not accept."));
+
+            if (!seen.Add($"{item.Flow}/{item.Key}@{item.Version}"))
+                return Result.Fail(WorkflowErrors.InvalidPublishBatch(
+                    $"{item.Flow}/{item.Key}@{item.Version} appears more than once in the batch."));
+        }
+
+        return Result.Ok();
     }
 
     private async Task<Result> MigrateSchemaAsync(string flow, CancellationToken cancellationToken = default)
