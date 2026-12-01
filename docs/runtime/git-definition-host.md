@@ -43,8 +43,16 @@ document with two differences from what the runtime stores:
 
 - `version` is the **line**, `MAJOR.MINOR`. The runtime assigns the patch. `flowVersion` (the version
   of the `sys-*` flow) is kept as stored.
-- a reference to another component of the same domain names its line too (`1.0`, not `1.0.3`), so it
-  follows new patches.
+- a script the body refers to by location is a separate `.csx` file.
+
+**References.** A reference to another component is kept as authored, and its form decides how it
+behaves:
+
+| Written | Meaning |
+|---|---|
+| `"version": "1.0.0"` | **Pinned.** The runtime uses exactly that version. When the pinned component gets a new patch in the same line, the runtime moves the pin to it (see below) |
+| `"version": "1.0"` | Not pinned: always the newest `1.0.x`. The file is never touched |
+| `"version": "1"` | Not pinned: always the newest `1.x.y` |
 
 **Scripts.** The runtime stores a script inside the component body (`{ "location": "./src/X.csx",
 "code": "<base64>" }`). In the repository the source is a real file next to the component and the
@@ -61,17 +69,17 @@ files can be moved.
 1. Only `refs/heads/main`, only a fast-forward of the current head. Another ref, a tag, a deletion or a
    rewritten history is refused.
 2. Every component file of the pushed commit is read. The push is refused, with every problem listed,
-   when a file is malformed, names another domain, pins a patch in a same-domain reference, when two
+   when a file is malformed, names another domain, names a script file that does not exist, when two
    files define the same component, or when the file of a published component is gone.
 3. A component whose body hash equals the one at the head revision is unchanged: reformatting or
    reordering members publishes nothing.
 4. Every changed component gets the next patch of the line its file names
    (`InstanceDataVersionComparer.NextPatch`): `1.0` → `1.0.0`, then `1.0.1`, ... A new line starts at `.0`.
-5. A loaded component that references a changed component by an **exact** version (a domain installed
-   from a package pins `1.0.0`) would keep calling the old one, and its file already shows the line, so
-   there is nothing to push. It is published again in the same batch with the body of its file; this
-   repeats for whoever pins that one. It happens once per component: afterwards its references follow
-   new patches. The push output lists it with the reason.
+5. **Pins follow.** Every file that pins a changed component at an exact version of the same line is
+   rewritten to the new version, and its component is published again in the same batch (it gets its
+   own next patch). That component is now changed too, so whoever pins IT follows, until nothing moves.
+   A pin to another line stays (the component went from `1.0` to `1.1`: `1.0.3` is still what was
+   asked for).
 6. `PublishBatchAsync` validates all of them, then writes them and the history row in **one
    transaction**, then casts them into the component cache and runs the publish-completed hooks. One
    invalid component, or a failure while recording the revision, publishes nothing.
@@ -90,6 +98,21 @@ remote:       attributes.config.method: "POST" → "PUT"
 ```
 
 A push of several commits is one revision: the difference between the old and the new head.
+
+**When pins moved, the runtime commits.** Moving a pin changes a file, so the runtime adds one commit of
+its own on top of the pushed one (author `vnext-runtime`) and `main` ends there. The push still
+succeeds; the client is one commit behind and the output says so:
+
+```
+remote:   sys-tasks/pin-task -> 1.0.1 (patch)
+remote:   sys-flows/pin-flow -> 1.0.3 (patch)
+remote:       pinned reference moved: sys-tasks/pin-task: 1.0.0 → 1.0.1
+remote: Pinned references were moved to the new versions in commit 3f2a9c1, on top of yours.
+remote: Run `git pull` before your next change.
+```
+
+`git pull` is a fast-forward. A push made without it is rejected as usual (`fetch first`). An IDE's
+"sync" does both.
 
 ## Revision packages
 
@@ -133,8 +156,10 @@ flows. The `git` executable must be on the path (the image installs it). Setting
   internal gateway.
 - A component published outside git (`wf`, a package install) after the baseline is not picked up by
   the repository.
-- A push that publishes something reads every loaded component body once to find pinned referrers;
-  not measured on a large domain.
+- A pin is not checked against what is published: a reference to a version that does not exist is
+  accepted and fails when the flow runs.
+- A component loaded outside git keeps whatever its body says until it is pushed; pins are moved only
+  in files of the repository.
 - No delete and no rename of a published component.
 - Two hosts are serialized by the revision row, not by a lock: the slower of two concurrent pushes is
   refused with "fetch and push again".

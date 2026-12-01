@@ -98,8 +98,8 @@ public sealed class GitPushService(
                     : Refused("non-fast-forward", "History cannot be rewritten: the pushed commit must descend from the current main.");
             }
 
-            var (files, problems) = await ReadComponentsAsync(quarantine, newId, cancellationToken);
-            var plan = await PlanAsync(domain, head, files, problems, cancellationToken);
+            var (files, problems, contents) = await ReadComponentsAsync(quarantine, newId, cancellationToken);
+            var plan = await PlanAsync(domain, head, files, problems, contents, cancellationToken);
             if (plan.Problems.Count > 0)
             {
                 var lines = new List<string> { $"Push refused: {plan.Problems.Count} problem(s). Nothing was published." };
@@ -108,8 +108,14 @@ public sealed class GitPushService(
                 return new GitPushOutcome(false, "validation failed", lines, null);
             }
 
+            // Pinned references that were moved changed files: the runtime commits them on top of the
+            // pushed commit, so the repository shows exactly what was published.
+            var tip = plan.Rewritten.Count == 0
+                ? newId
+                : await CommitRewrittenAsync(quarantine, newId, plan.Rewritten, cancellationToken);
+
             foreach (var component in plan.Components.Where(c => c.Changed && c.FileCommit.Length == 0))
-                component.FileCommit = newId;
+                component.FileCommit = plan.Rewritten.ContainsKey(component.Path) ? tip : newId;
 
             var commitInfo = (await git.RunAsync(quarantine, ["log", "-1", "--format=%an <%ae>%n%s", newId],
                 cancellationToken: cancellationToken)).Text.Split('\n', 2);
@@ -117,13 +123,13 @@ public sealed class GitPushService(
             var record = new GitPushRecord
             {
                 Revision = head.Revision + 1,
-                Commit = newId,
+                Commit = tip,
                 Parent = oldId,
                 Kind = GitPushKinds.Push,
                 Author = commitInfo[0],
                 Message = commitInfo.Length > 1 ? commitInfo[1] : string.Empty,
                 CreatedAt = timeProvider.GetUtcNow().UtcDateTime,
-                Pack = Convert.ToBase64String(await cache.PackAsync(quarantine, newId, oldId, null, cancellationToken)),
+                Pack = Convert.ToBase64String(await cache.PackAsync(quarantine, tip, oldId, null, cancellationToken)),
                 Components = plan.Components
             };
 
@@ -169,6 +175,12 @@ public sealed class GitPushService(
                 messages.AddRange((component.Reasons ?? []).Select(r => $"      {r}"));
             }
 
+            if (tip != newId)
+            {
+                messages.Add($"Pinned references were moved to the new versions in commit {tip[..7]}, on top of yours.");
+                messages.Add("Run `git pull` before your next change.");
+            }
+
             return new GitPushOutcome(true, null, messages, record);
         }
         finally
@@ -182,7 +194,7 @@ public sealed class GitPushService(
         new(false, reason, messages, null);
 
     /// <summary>Reads every component file of <paramref name="commit"/>.</summary>
-    private async Task<(List<RepositoryComponent> Files, List<string> Problems)> ReadComponentsAsync(
+    private async Task<(List<RepositoryComponent> Files, List<string> Problems, Dictionary<string, byte[]> Contents)> ReadComponentsAsync(
         string repository, string commit, CancellationToken cancellationToken)
     {
         var listing = await git.RunAsync(repository, ["ls-tree", "-r", "-z", commit], cancellationToken: cancellationToken);
@@ -202,13 +214,13 @@ public sealed class GitPushService(
 
         var files = new List<RepositoryComponent>();
         var problems = new List<string>();
+        var contents = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         if (wanted.Count == 0)
-            return (files, problems);
+            return (files, problems, contents);
 
         using var ids = new MemoryStream(Encoding.ASCII.GetBytes(string.Join('\n', wanted.Select(c => c.Blob)) + "\n"));
         var batch = (await git.RunAsync(repository, ["cat-file", "--batch"], ids, cancellationToken: cancellationToken)).Output;
 
-        var contents = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var offset = 0;
         foreach (var (path, _) in wanted)
         {
@@ -227,15 +239,15 @@ public sealed class GitPushService(
                 files.Add(component);
         }
 
-        return (files, problems);
+        return (files, problems, contents);
     }
 
     /// <summary>
     /// Compares the pushed components with the head revision and decides what to publish.
     /// </summary>
-    private async Task<(List<PublishInput> Items, List<GitRevisionComponent> Components, List<string> Problems)> PlanAsync(
+    private async Task<(List<PublishInput> Items, List<GitRevisionComponent> Components, List<string> Problems, Dictionary<string, byte[]> Rewritten)> PlanAsync(
         string domain, GitPushRecord head, List<RepositoryComponent> files, List<string> problems,
-        CancellationToken cancellationToken)
+        Dictionary<string, byte[]> contents, CancellationToken cancellationToken)
     {
         var items = new List<PublishInput>();
         var components = new List<GitRevisionComponent>();
@@ -257,9 +269,6 @@ public sealed class GitPushService(
         {
             if (!string.Equals(file.Domain, domain, StringComparison.Ordinal))
                 problems.Add($"{file.Path}: \"domain\" is \"{file.Domain}\", this repository is \"{domain}\"");
-
-            foreach (var pinned in RepositoryLayout.FindPinnedReferences(file.Attributes, domain))
-                problems.Add($"{file.Path}: reference {pinned} pins a patch. Write the line (MAJOR.MINOR) so it follows new patches.");
 
             var hash = RepositoryLayout.Hash(file.Attributes);
             previous.TryGetValue(file.Identity, out var before);
@@ -293,7 +302,6 @@ public sealed class GitPushService(
             if (beforeJson is not null)
             {
                 var beforeNode = System.Text.Json.Nodes.JsonNode.Parse(beforeJson);
-                RepositoryLayout.NormalizeReferences(beforeNode, domain);
                 reasons = RepositoryLayout.DescribeChanges(beforeNode, file.Attributes);
             }
 
@@ -316,66 +324,113 @@ public sealed class GitPushService(
             });
         }
 
+        var rewritten = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         if (items.Count > 0 && problems.Count == 0)
-            await RepublishPinnedReferrersAsync(domain, files, items, components, assigned, cancellationToken);
+            await BumpPinnedReferencesAsync(domain, files, items, components, assigned, contents, rewritten, cancellationToken);
 
-        return (items, components, problems);
+        return (items, components, problems, rewritten);
     }
 
     /// <summary>
-    /// A loaded component that references a changed component by an EXACT version would keep calling the
-    /// old one: its file already shows the line, so there is nothing for its author to push. Such a
-    /// component is published again in the same batch, with the body of its file (references as lines).
-    /// It happens once per component: afterwards its references follow new patches by themselves.
-    /// Repeats until nothing is added, because a republished component is itself "changed" for whoever
-    /// pins it.
+    /// A reference may pin an exact version (<c>1.0.0</c>). When the component it pins gets a new patch in
+    /// that line, the pin is moved to it: the referring file is rewritten and its component published again
+    /// in the same batch. A republished component is itself "changed" for whoever pins IT, so this repeats
+    /// until nothing moves. A reference that names a line (<c>1.0</c>) or a major is never touched.
     /// </summary>
-    private async Task RepublishPinnedReferrersAsync(
+    private async Task BumpPinnedReferencesAsync(
         string domain, List<RepositoryComponent> files, List<PublishInput> items, List<GitRevisionComponent> components,
-        Dictionary<string, List<string>> assigned, CancellationToken cancellationToken)
+        Dictionary<string, List<string>> assigned, Dictionary<string, byte[]> contents, Dictionary<string, byte[]> rewritten,
+        CancellationToken cancellationToken)
     {
-        var loaded = await history.ReadLoadedComponentsAsync(services, cancellationToken);
-        var pinnedBy = loaded.ToDictionary(
-            c => RepositoryLayout.IdentityOf(c.Flow, c.Key, InstanceDataVersionComparer.GetMajor(c.Version) ?? c.Version),
-            c => (Component: c, Targets: RepositoryLayout.FindPinnedTargets(System.Text.Json.Nodes.JsonNode.Parse(c.AttributesJson), domain)),
-            StringComparer.Ordinal);
+        var schema = services.GetRequiredService<ICurrentSchema>();
+        var repository = services.GetRequiredService<IInstanceRepository>();
+        var published = items.ToDictionary(
+            i => (i.Flow, i.Key, InstanceDataVersionComparer.GetMajorMinor(i.Version)!), i => i.Version);
 
-        var changed = items.Select(i => (i.Flow, i.Key)).ToHashSet();
-        bool added;
+        bool moved;
         do
         {
-            added = false;
-            foreach (var file in files.DistinctBy(f => f.Identity))
+            moved = false;
+            foreach (var file in files.DistinctBy(f => f.Identity).OrderBy(f => f.Path, StringComparer.Ordinal))
             {
-                var entry = components.FirstOrDefault(c => !c.Changed && c.Flow == file.Flow && c.Key == file.Key && c.Path == file.Path);
-                if (entry is null || !pinnedBy.TryGetValue(file.Identity, out var stored))
+                // Rewrite the document as the repository holds it (scripts still in their own files).
+                var document = System.Text.Json.Nodes.JsonNode.Parse(contents[file.Path])!;
+                var bumps = RepositoryLayout.BumpPinnedReferences(document["attributes"], domain, published);
+                if (bumps.Count == 0)
                     continue;
 
-                var targets = stored.Targets.Where(changed.Contains).ToList();
-                if (targets.Count == 0)
-                    continue;
+                var bytes = RepositoryLayout.Serialize(document);
+                contents[file.Path] = bytes;
+                rewritten[file.Path] = bytes;
+                var body = RepositoryLayout.ParseFile(file.Path, bytes, contents.GetValueOrDefault).Component!.Attributes;
+                var reasons = bumps.Select(b => $"pinned reference moved: {b}").ToList();
 
-                var name = $"{file.Flow}/{file.Key}";
-                var known = assigned.TryGetValue(name, out var taken) ? stored.Component.Versions.Concat(taken) : stored.Component.Versions;
-                var version = InstanceDataVersionComparer.NextPatch(known, file.Line)!;
-                (assigned.TryGetValue(name, out var list) ? list : assigned[name] = []).Add(version);
-
-                entry.Version = version;
-                entry.Changed = true;
-                entry.Level = "patch";
-                entry.Reasons = targets
-                    .Select(t => $"reference to {t.Flow}/{t.Key} pinned a patch; it now follows the line")
-                    .ToList();
-                items.Add(new PublishInput
+                var entry = components.First(c => c.Flow == file.Flow && c.Key == file.Key && c.Path == file.Path);
+                var item = items.FirstOrDefault(i => i.Flow == file.Flow && i.Key == file.Key && i.Version == entry.Version);
+                if (item is null)
                 {
-                    Key = file.Key, Flow = file.Flow, Domain = domain, Version = version, FlowVersion = file.FlowVersion,
-                    Tags = [.. file.Tags],
-                    Attributes = JsonSerializer.SerializeToElement(file.Attributes)
-                });
-                changed.Add((file.Flow, file.Key));
-                added = true;
+                    List<string> stored;
+                    using (schema.Change(file.Flow))
+                        stored = await repository.GetActiveVersionsByKeyAsync(file.Key, cancellationToken);
+
+                    var name = $"{file.Flow}/{file.Key}";
+                    var known = assigned.TryGetValue(name, out var taken) ? stored.Concat(taken) : stored;
+                    var version = InstanceDataVersionComparer.NextPatch(known, file.Line)!;
+                    (assigned.TryGetValue(name, out var list) ? list : assigned[name] = []).Add(version);
+
+                    entry.Version = version;
+                    entry.Changed = true;
+                    entry.Level = "patch";
+                    entry.Reasons = reasons;
+                    entry.FileCommit = string.Empty;
+                    item = new PublishInput
+                    {
+                        Key = file.Key, Flow = file.Flow, Domain = domain, Version = version,
+                        FlowVersion = file.FlowVersion, Tags = [.. file.Tags]
+                    };
+                    items.Add(item);
+                    published[(file.Flow, file.Key, file.Line)] = version;
+                }
+                else
+                {
+                    entry.Reasons = [.. entry.Reasons ?? [], .. reasons];
+                }
+
+                entry.Hash = RepositoryLayout.Hash(body);
+                item.Attributes = JsonSerializer.SerializeToElement(body);
+                moved = true;
             }
-        } while (added);
+        } while (moved);
+    }
+
+    /// <summary>
+    /// Commits <paramref name="rewritten"/> files on top of <paramref name="parent"/> as the runtime.
+    /// </summary>
+    /// <returns>The new commit.</returns>
+    private async Task<string> CommitRewrittenAsync(
+        string repository, string parent, Dictionary<string, byte[]> rewritten, CancellationToken cancellationToken)
+    {
+        var index = new Dictionary<string, string> { ["GIT_INDEX_FILE"] = Path.Combine(repository, "vnext-bump-index") };
+        await git.RunAsync(repository, ["read-tree", parent], environment: index, cancellationToken: cancellationToken);
+
+        foreach (var (path, content) in rewritten.OrderBy(p => p.Key, StringComparer.Ordinal))
+        {
+            using var input = new MemoryStream(content);
+            var blob = (await git.RunAsync(repository, ["hash-object", "-w", "--stdin"], input,
+                cancellationToken: cancellationToken)).Text;
+            await git.RunAsync(repository, ["update-index", "--add", "--cacheinfo", $"100644,{blob},{path}"],
+                environment: index, cancellationToken: cancellationToken);
+        }
+
+        var tree = (await git.RunAsync(repository, ["write-tree"], environment: index, cancellationToken: cancellationToken)).Text;
+        var identity = new Dictionary<string, string>
+        {
+            ["GIT_AUTHOR_NAME"] = "vnext-runtime", ["GIT_AUTHOR_EMAIL"] = "runtime@vnext.local",
+            ["GIT_COMMITTER_NAME"] = "vnext-runtime", ["GIT_COMMITTER_EMAIL"] = "runtime@vnext.local"
+        };
+        var message = $"Move pinned references to the published versions ({rewritten.Count} file(s))";
+        return (await git.RunAsync(repository, ["commit-tree", tree, "-p", parent, "-m", message],
+            environment: identity, cancellationToken: cancellationToken)).Text;
     }
 
     private async Task RunPublishCompletedAsync(string domain, GitPushRecord record, CancellationToken cancellationToken)

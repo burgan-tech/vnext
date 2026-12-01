@@ -94,31 +94,52 @@ public sealed class RepositoryLayoutTests
     }
 
     [Fact]
-    public void References_inside_the_domain_are_reduced_to_their_line_and_others_are_left()
+    public void A_rendered_file_keeps_references_as_stored()
+    {
+        var stored = """{"task":{"key":"t","domain":"core","flow":"sys-tasks","version":"1.0.3"},"view":{"key":"v","flow":"sys-views","version":"1.0"}}""";
+
+        var text = Encoding.UTF8.GetString(RepositoryLayout.RenderFile(Domain, Component("sys-flows", "w", "1.0.0", stored)));
+
+        text.ShouldContain("\"version\": \"1.0.3\"");   // a pin stays a pin
+        text.ShouldContain("\"version\": \"1.0\"");     // a line stays a line
+    }
+
+    [Fact]
+    public void A_pin_moves_to_the_new_patch_of_its_line_and_nothing_else_does()
     {
         var node = JsonNode.Parse("""
             {
-              "task": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.0.3"},
-              "noDomain": {"key":"s","flow":"sys-schemas","version":"2.1.0"},
-              "other": {"key":"x","domain":"partner","flow":"sys-flows","version":"1.0.0"},
-              "floating": {"key":"v","domain":"core","flow":"sys-views","version":"1"},
-              "notARef": {"key":"k","version":"1.0.0"},
-              "list": [{"key":"f","domain":"core","flow":"sys-functions","version":"3.2.1"}]
+              "pinned": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.0.0"},
+              "noDomain": {"key":"t","flow":"sys-tasks","version":"1.0.0"},
+              "line": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.0"},
+              "major": {"key":"t","domain":"core","flow":"sys-tasks","version":"1"},
+              "otherLine": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.1.0"},
+              "otherKey": {"key":"u","domain":"core","flow":"sys-tasks","version":"1.0.0"},
+              "otherDomain": {"key":"t","domain":"partner","flow":"sys-tasks","version":"1.0.0"},
+              "already": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.0.1"},
+              "list": [{"key":"s","domain":"core","flow":"sys-schemas","version":"2.3.4"}]
             }
             """)!;
+        var published = new Dictionary<(string, string, string), string>
+        {
+            [("sys-tasks", "t", "1.0")] = "1.0.1",
+            [("sys-schemas", "s", "2.3")] = "2.3.5"
+        };
 
-        RepositoryLayout.FindPinnedReferences(node, Domain)
-            .ShouldBe(["sys-tasks/t@1.0.3", "sys-schemas/s@2.1.0", "sys-functions/f@3.2.1"], ignoreOrder: true);
+        var moved = RepositoryLayout.BumpPinnedReferences(node, Domain, published);
 
-        RepositoryLayout.NormalizeReferences(node, Domain);
+        moved.ShouldBe(["sys-tasks/t: 1.0.0 → 1.0.1", "sys-schemas/s: 2.3.4 → 2.3.5"]);
+        node["pinned"]!["version"]!.GetValue<string>().ShouldBe("1.0.1");
+        node["noDomain"]!["version"]!.GetValue<string>().ShouldBe("1.0.1");
+        node["line"]!["version"]!.GetValue<string>().ShouldBe("1.0");
+        node["major"]!["version"]!.GetValue<string>().ShouldBe("1");
+        node["otherLine"]!["version"]!.GetValue<string>().ShouldBe("1.1.0");
+        node["otherKey"]!["version"]!.GetValue<string>().ShouldBe("1.0.0");
+        node["otherDomain"]!["version"]!.GetValue<string>().ShouldBe("1.0.0");
+        node["already"]!["version"]!.GetValue<string>().ShouldBe("1.0.1");
+        node["list"]![0]!["version"]!.GetValue<string>().ShouldBe("2.3.5");
 
-        node["task"]!["version"]!.GetValue<string>().ShouldBe("1.0");
-        node["noDomain"]!["version"]!.GetValue<string>().ShouldBe("2.1");
-        node["other"]!["version"]!.GetValue<string>().ShouldBe("1.0.0");
-        node["floating"]!["version"]!.GetValue<string>().ShouldBe("1");
-        node["notARef"]!["version"]!.GetValue<string>().ShouldBe("1.0.0");
-        node["list"]![0]!["version"]!.GetValue<string>().ShouldBe("3.2");
-        RepositoryLayout.FindPinnedReferences(node, Domain).ShouldBeEmpty();
+        RepositoryLayout.BumpPinnedReferences(node, Domain, published).ShouldBeEmpty();
     }
 
     [Fact]
@@ -282,19 +303,5 @@ public sealed class RepositoryLayoutTests
 
         error.ShouldBeNull();
         component!.Attributes["script"]!["code"]!.GetValue<string>().ShouldBe(B64("inline"));
-    }
-
-    [Fact]
-    public void Pinned_targets_name_the_components_referenced_by_an_exact_version()
-    {
-        var node = JsonNode.Parse("""
-            {
-              "a": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.0.0"},
-              "b": {"key":"v","domain":"core","flow":"sys-views","version":"1.0"},
-              "c": {"key":"x","domain":"partner","flow":"sys-flows","version":"1.0.0"}
-            }
-            """);
-
-        RepositoryLayout.FindPinnedTargets(node, Domain).ShouldBe([("sys-tasks", "t")]);
     }
 }

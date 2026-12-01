@@ -40,8 +40,9 @@ public sealed record RepositoryComponent(
 /// <remarks>
 /// A file is the publish document of a component — <c>key</c>, <c>version</c>, <c>domain</c>, <c>flow</c>,
 /// <c>flowVersion</c>, <c>tags</c>, <c>attributes</c> — with two differences from what the runtime stores:
-/// <c>version</c> is the line (<c>MAJOR.MINOR</c>, the runtime assigns the patch on push), and a reference
-/// to another component of the same domain names its line too, so it follows new patches.
+/// <c>version</c> is the line (<c>MAJOR.MINOR</c>, the runtime assigns the patch on push), and a script
+/// the body refers to by location is a separate file. References are kept as authored: an exact version
+/// pins, a line or a major floats.
 /// </remarks>
 public static class RepositoryLayout
 {
@@ -125,7 +126,6 @@ public static class RepositoryLayout
     private static List<(string Path, byte[] Content)> Render(string domain, LoadedComponent component, string? directory)
     {
         var attributes = JsonNode.Parse(component.AttributesJson) ?? new JsonObject();
-        NormalizeReferences(attributes, domain);
         var scripts = directory is null ? [] : ExtractScripts(attributes, directory);
 
         var file = new JsonObject
@@ -229,40 +229,45 @@ public static class RepositoryLayout
     }
 
     /// <summary>
-    /// Rewrites every reference to a component of <paramref name="domain"/> that pins an exact version so
-    /// that it names the line instead (<c>1.0.3</c> → <c>1.0</c>).
+    /// Moves the pinned references of a component body to the new versions of what they pin.
     /// </summary>
-    public static void NormalizeReferences(JsonNode? node, string domain)
+    /// <remarks>
+    /// A reference to another component of the domain may name an exact version (<c>1.0.0</c>): it is
+    /// pinned. When that component gets a new patch in the SAME line, the pin is moved to it; a reference
+    /// that names a line (<c>1.0</c>) or a major (<c>1</c>) is not pinned and is never touched, because it
+    /// follows new patches by itself. A pin to another line (the component went from 1.0 to 1.1) stays.
+    /// </remarks>
+    /// <param name="node">The body to rewrite in place.</param>
+    /// <param name="domain">The repository's domain; references into other domains are left alone.</param>
+    /// <param name="published">The version just assigned to each changed component line: (flow, key, line) → version.</param>
+    /// <returns>One line per moved reference, <c>flow/key: old → new</c>.</returns>
+    public static List<string> BumpPinnedReferences(
+        JsonNode? node, string domain, IReadOnlyDictionary<(string Flow, string Key, string Line), string> published)
     {
+        var moved = new List<string>();
         foreach (var reference in References(node, domain))
         {
             var version = reference["version"]!.GetValue<string>();
-            if (InstanceDataVersionComparer.IsExactVersion(version))
-                reference["version"] = InstanceDataVersionComparer.GetMajorMinor(version);
+            if (!InstanceDataVersionComparer.IsExactVersion(version))
+                continue;
+
+            var flow = reference["flow"]!.GetValue<string>();
+            var key = reference["key"]!.GetValue<string>();
+            var line = InstanceDataVersionComparer.GetMajorMinor(version)!;
+            if (!published.TryGetValue((flow, key, line), out var target) || target == version)
+                continue;
+
+            reference["version"] = target;
+            var description = $"{flow}/{key}: {version} → {target}";
+            if (!moved.Contains(description))
+                moved.Add(description);
         }
+
+        return moved;
     }
 
-    /// <summary>
-    /// The references to a component of <paramref name="domain"/> that pin an exact version, as
-    /// <c>flow/key@version</c>. A pushed file must have none: a pinned reference would not follow the
-    /// patch the runtime assigns.
-    /// </summary>
-    public static IReadOnlyList<string> FindPinnedReferences(JsonNode? node, string domain) =>
-        References(node, domain)
-            .Where(r => InstanceDataVersionComparer.IsExactVersion(r["version"]!.GetValue<string>()))
-            .Select(r => $"{r["flow"]!.GetValue<string>()}/{r["key"]!.GetValue<string>()}@{r["version"]!.GetValue<string>()}")
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-
-    /// <summary>
-    /// The components of <paramref name="domain"/> that <paramref name="node"/> references with an exact
-    /// version, as (flow, key).
-    /// </summary>
-    public static IReadOnlySet<(string Flow, string Key)> FindPinnedTargets(JsonNode? node, string domain) =>
-        References(node, domain)
-            .Where(r => InstanceDataVersionComparer.IsExactVersion(r["version"]!.GetValue<string>()))
-            .Select(r => (r["flow"]!.GetValue<string>(), r["key"]!.GetValue<string>()))
-            .ToHashSet();
+    /// <summary>Serializes a component document the way the repository stores it.</summary>
+    public static byte[] Serialize(JsonNode document) => Encoding.UTF8.GetBytes(document.ToJsonString(FileOptions) + "\n");
 
     /// <summary>
     /// Writes the scripts of a component body out of it. A script is a member object with a
