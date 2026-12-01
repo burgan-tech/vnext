@@ -1,6 +1,6 @@
 ---
 product: vnext-docs
-milestone: v0.0.108
+milestone: v0.0.109
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: https://github.com/burgan-tech/vnext/pull/1384 (issue vnext#1259)
-- Milestone: v0.0.108
+- Milestone: v0.0.109
 - Issue: <https://github.com/burgan-tech/vnext/issues/1259> (source: burgan-tech/vnext-client-sdk-core#54)
 
 ## What changed in the runtime
@@ -32,7 +32,7 @@ Source of truth: `docs/architecture/subflow-execution.md` § SubProcess fan-in w
 - Say plainly that reporting back through a parent transition is not the pattern (the parked gate refuses it with 409)
   and that `updateData` remains the way to push data to the parent.
 - Script reference: `SubCorrelationsAsync`, and the `MaxResolutionsPerContext` cap of `SubsAsync`.
-- Release notes for v0.0.108 (not breaking).
+- Release notes for v0.0.109 (not breaking).
 
 ## Contract and examples
 
