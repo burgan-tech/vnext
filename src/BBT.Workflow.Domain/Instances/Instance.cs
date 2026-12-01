@@ -1112,6 +1112,28 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     }
 
     /// <summary>
+    /// Drops the record of a SubProcess child whose start failed (vnext#1259): the SubProcess task records the child
+    /// before it starts it, and withdraws the record when the start fails. The persistence layer deletes the row; this
+    /// keeps the aggregate in step, so the rest of the hop does not see a child that was never started. A closed
+    /// correlation (an end already reached it) and a blocking SubFlow are never dropped.
+    /// </summary>
+    /// <param name="correlationId">The correlation to drop.</param>
+    /// <returns>Whether an open SubProcess correlation was dropped.</returns>
+    public bool RemoveUnstartedSubProcess(Guid correlationId)
+    {
+        var index = _childCorrelations.FindIndex(c => c.Id == correlationId);
+        if (index < 0)
+            return false;
+
+        var correlation = _childCorrelations[index];
+        if (correlation.IsCompleted || !correlation.SubFlowType.Equals(SubFlowType.SubProcess))
+            return false;
+
+        _childCorrelations.RemoveAt(index);
+        return true;
+    }
+
+    /// <summary>
     /// Finds a correlation by SubFlow instance ID.
     /// </summary>
     /// <param name="subInstanceId">The SubFlow instance ID to find</param>

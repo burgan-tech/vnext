@@ -145,6 +145,24 @@ public interface IInstanceCorrelationRepository : IRepository<InstanceCorrelatio
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Deletes a SubProcess correlation whose child's start failed (or whose own record write failed), in one statement
+    /// and only while it is still open: an end that already closed it (a start whose answer was lost although the child
+    /// ran) keeps it. Database only — the tracked copy is left to <see cref="ForgetUnstartedSubProcessAsync"/>.
+    /// </summary>
+    /// <returns>Whether the open correlation was deleted.</returns>
+    Task<bool> TryDeleteOpenSubProcessAsync(
+        Guid correlationId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Takes a SubProcess correlation of a child that was never started out of the hop's context and out of its parent
+    /// aggregate (<see cref="Instance.RemoveUnstartedSubProcess"/>) in one synchronous section, so no later save of the
+    /// shared context writes it (back). Touches no database row: call it after the row was deleted, or after a record
+    /// whose own save failed (pending insert).
+    /// </summary>
+    Task ForgetUnstartedSubProcessAsync(Instance parent, Guid correlationId);
+
+    /// <summary>
     /// Durably marks a completed correlation as fully settled. The terminal outcome predicate
     /// prevents a stale delivery from settling a correlation won by a different outcome.
     /// </summary>

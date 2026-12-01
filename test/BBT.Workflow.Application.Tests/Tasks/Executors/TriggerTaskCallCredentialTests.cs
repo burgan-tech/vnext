@@ -13,6 +13,7 @@ using BBT.Workflow.Instances;
 using BBT.Workflow.Resilience;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Scripting;
+using BBT.Workflow.SubFlow;
 using BBT.Workflow.Tasks;
 using BBT.Workflow.Tasks.Executors;
 using Microsoft.Extensions.Configuration;
@@ -186,8 +187,13 @@ public sealed class TriggerTaskCallCredentialTests
             case Kind.SubProcess:
             {
                 var t = SubProcessTask.Create($$"""{ "key": "sub-proc", "domain": "{{domain}}", "flow": "doc", "version": "1.0.0"{{headersJson}} }""".ToJsonElement());
+                // The child is recorded before it is started (vnext#1259): the recorder lets every start through.
+                var recorder = Substitute.For<ISubProcessCorrelationRecorder>();
+                recorder.RecordAsync(Arg.Any<InstanceCorrelation>(), Arg.Any<CancellationToken>())
+                    .Returns(call => Result<SubProcessCorrelationRecord>.Ok(new SubProcessCorrelationRecord(
+                        Instance.Create(Guid.NewGuid(), "test-flow", "1.0", "ctx-key"), call.Arg<InstanceCorrelation>())));
                 var executor = new SubProcessTaskExecutor(Substitute.For<IScriptEngine>(), runtime, remoteInvoker,
-                    gateway, Substitute.For<IInstanceRepository>(), Substitute.For<IGuidGenerator>(),
+                    gateway, recorder, Substitute.For<IGuidGenerator>(),
                     new ConfigurationBuilder().Build(), endpointResolver, currentUser,
                     NullLogger<SubProcessTaskExecutor>.Instance);
                 task = t;
@@ -217,12 +223,20 @@ public sealed class TriggerTaskCallCredentialTests
             .SetHeaders(Caller)
             .SetWorkflow(WorkflowFactory.CreateDefault())
             .SetTransition(TransitionFactory.CreateDefault())
-            .SetInstance(Instance.Create(Guid.NewGuid(), "test-flow", "1.0", "ctx-key"))
+            .SetInstance(ParentInState())
             .Build();
         await execute(new TaskExecutorContext(
             task, onExecute, scriptContext, null, TaskTrigger.OnExecute, TaskExecutionOrigin.Flow));
 
         return new Observation(localHeaders, userDuringCall, ReadBindingHeaders(envelope));
+    }
+
+    /// <summary>A parent resting in a state: a SubProcess child is recorded against the state that started it.</summary>
+    private static Instance ParentInState()
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "test-flow", "1.0", "ctx-key");
+        parent.ChangeState(State.Create("calling", StateType.Intermediate, StateSubType.None, "Patch"));
+        return parent;
     }
 
     /// <summary>The binding's <c>Headers</c> JSON string, parsed — whatever the binding type, so one reader serves all three.</summary>

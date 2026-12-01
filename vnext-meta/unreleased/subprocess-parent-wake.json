@@ -22,8 +22,30 @@
       "since": "next",
       "severity": "info",
       "title": "SubProcess ends a waiting state names stay unsettled until the parent's wake covers them; Busy rows at rest carry a parked marker",
-      "description": "A SubProcess end whose flow a state of the parent's flow names in wakeOnSubProcessEnd closes its correlation with SettledAt null until a wake evaluated the parent; every other SubProcess end is settled at close, as before. A redelivery of an unsettled end runs only the wake. The wake runs on every delivery of such an end, a sync relay included (as the SubFlow resume does): a sync caller of the child's ending transition waits for the parent's evaluation and, when a transition fires, for its chain. For a parent whose flow declares wakeOnSubProcessEnd (or whose definition cannot be read), an end that finds no correlation while the parent is live — a SubProcess child that ended inside the parent's own start of it, before the correlation was written; completion and cancel carry no sub-item type, so any end of such a parent — is now retried instead of being acknowledged with the correlation left open; the Inbox retry budget bounds it. The additive column Instances.ParkedAt (nullable, no index, migration 20261130120000_AddInstanceParkedMarker) marks a Busy instance that rests with no owner; it is set and cleared set-based and stamps no ModifiedAt.",
-      "action": "None for flows that do not declare wakeOnSubProcessEnd. Declare it on a waiting state only after every orchestration pod runs this release (see the known issue subprocess-wake-rollout-floor), and count children with context.Related.SubCorrelationsAsync rather than SubsAsync, which stops at MaxResolutionsPerContext (10 by default). For flows that declare it, watch log 10287 (an end retried because its correlation was not written yet; past the Inbox retry budget it dead-letters) and 10289 (a wake that still had owed ends after its last pass; the delivery is retried)."
+      "description": "A SubProcess end whose flow a state of the parent's flow names in wakeOnSubProcessEnd closes its correlation with SettledAt null until a wake evaluated the parent; every other SubProcess end is settled at close, as before. A redelivery of an unsettled end runs only the wake. The wake runs on every delivery of such an end, a sync relay included (as the SubFlow resume does): a sync caller of the child's ending transition waits for the parent's evaluation and, when a transition fires, for its chain. For a parent whose flow declares wakeOnSubProcessEnd (or whose definition cannot be read), an end that finds no correlation while the parent is live — a child started by a pod of an older release, which writes the correlation after the start, or one whose start answer was lost and whose record was withdrawn; completion and cancel carry no sub-item type, so any end of such a parent — is retried instead of being acknowledged with the correlation left open; the Inbox retry budget bounds it (within one domain only: across domains the relay is the end's only delivery). The additive column Instances.ParkedAt (nullable, no index, migration 20261130120000_AddInstanceParkedMarker) marks a Busy instance that rests with no owner; it is set and cleared set-based and stamps no ModifiedAt.",
+      "action": "None for flows that do not declare wakeOnSubProcessEnd. Declare it on a waiting state only after every orchestration pod runs this release (see the known issue subprocess-wake-rollout-floor), and count children with context.Related.SubCorrelationsAsync rather than SubsAsync, which stops at MaxResolutionsPerContext (10 by default). For flows that declare it, watch log 10287 (an end retried because its correlation does not exist — expected only during a rolling upgrade or after a start whose answer was lost; past the Inbox retry budget it dead-letters) and 10289 (a wake that still had owed ends after its last pass; the delivery is retried)."
+    },
+    {
+      "id": "subprocess-correlation-recorded-before-start",
+      "type": "behavior",
+      "component": "task",
+      "path": "SubProcessTask · InstancesCorrelations",
+      "since": "next",
+      "severity": "info",
+      "title": "A SubProcess task records the child on its parent before it starts it, and withdraws the record when the start fails",
+      "description": "The SubProcess task (every flow, same-domain and cross-domain) now writes the parent's correlation for the child before it calls the child's start, as the SubFlow step already does for an S child, instead of after the start answered. A child that ends before the start call answers — one that runs to a final state inside a synchronous start, or an asynchronous one faster than the answer — now closes its correlation on the end's first delivery; before, the end found no correlation and was acknowledged with the correlation left open for good (across domains even for a parent that waits on it, since nothing redelivers such an end). A start that succeeded pins the correlation to the child's resolved version with a single-column write (none when it equals the authored reference), so an end that already closed it is never overwritten. A start that failed, threw, was cancelled or timed out withdraws the correlation in one statement while it is still open (log 10291); one an end already closed is kept, since the child ran (10292); a withdraw that fails is logged (10293) and leaves an open correlation of a child that may not exist. A SubProcess task in a start transition's onExecute (before the instance has a state) still fails, now before the child is started rather than after.",
+      "action": "None. Per SubProcess start the database sees the correlation INSERT before the start instead of after it, plus one single-column UPDATE when the child's resolved version differs from the authored reference. Log 10291 is informational; 10292 marks a start whose answer was lost although the child ran; 10293 needs a look (the parent keeps an open correlation of a child that may not exist, so a gate counting its children stays shut until the parent is moved on)."
+    },
+    {
+      "id": "sub-item-step-fault-relayed",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "TransitionPipeline fault path · InstanceSubFaultedEvent",
+      "since": "next",
+      "severity": "info",
+      "title": "A sub-item faulted by a failing hop now relays its fault to the parent, also across domains",
+      "description": "A SubFlow or SubProcess child faulted by its pipeline's fault path — any failing hop the error boundary does not reroute (a task that throws, a mapping that fails, a lock conflict, a history: none stage that cannot rest) — is faulted in a unit of work of its own, outside the transition runner's stage, so its InstanceSubFaultedEvent used to reach the parent through the outbox and the parent domain's Inbox only, and a parent in another domain never received it (the child domain's Inbox drops a terminal event whose parent is hosted elsewhere): a SubFlow parent waited in its SubFlow state, a fan-in gate never counted the child. The fault path now hands the events its fault raised to the stage, and the runner relays them through the same post-commit dispatcher when the stage ends — after the stage's commit and its own relay, or at once when the stage failed or threw — on the run's token (a bounded compensation token when the run was already cancelled). The outbox row stays the durable record and the Inbox handler the backup within one domain. A failed, rejected or timed-out relay is logged by the dispatcher (40125/40126/40133) and the fault stands. Faults raised elsewhere — a parent faulted by its child's fault or by a failed output mapping (upward to a grandparent), a job-timeout recovery, a failed post-commit mutation — still travel the outbox alone.",
+      "action": "None. Within one domain a parent now handles its child's fault inside the child's failing request (as it handles a completion) instead of a moment later through the Inbox, so a sync caller of the child's failing transition waits for that handling too."
     }
   ],
   "knownIssues": [
@@ -33,7 +55,7 @@
       "severity": "warning",
       "component": "runtime",
       "path": "state.wakeOnSubProcessEnd · Instances.ParkedAt",
-      "title": "A runtime older than this release ignores wakeOnSubProcessEnd: during a rolling upgrade an older pod settles a SubProcess end at close and wakes nothing, and parks a Busy row without the marker, so the gate can stay shut. An instance parked before the upgrade carries no parked marker until its next rest, so a wake cannot take it over until then. Pods of this release cache definitions under their own shape (s4), so an older pod cannot strip the declaration from the definitions a newer pod reads.",
+      "title": "A runtime older than this release ignores wakeOnSubProcessEnd: during a rolling upgrade an older pod settles a SubProcess end at close and wakes nothing, and parks a Busy row without the marker, so the gate can stay shut. An instance parked before the upgrade carries no parked marker until its next rest, so a wake cannot take it over until then. Pods of this release cache definitions under their own shape (s4), so an older pod cannot strip the declaration from the definitions a newer pod reads. An older pod also writes a SubProcess correlation after the child's start, so a child it starts that ends at once is retried within one domain and lost across domains.",
       "workaround": "Publish flows that declare wakeOnSubProcessEnd only after every orchestration pod runs this release. A gate that stays shut opens with any updateData on the parent, which re-evaluates its automatic transitions.",
       "fixedIn": null
     },
@@ -45,16 +67,6 @@
       "path": "TransitionRunner rest re-check → ISubProcessParentWakeService",
       "title": "A SubProcess end that arrives while a hop owns the parent is deferred to that owner's rest re-check. If the process crashes between the owner's rest and its re-check, and every delivery of the end was already spent, the end stays owed and the gate stays shut until something else moves the parent.",
       "workaround": "An updateData (or the reserved cancel) on the parent re-evaluates or closes the gate. Owed ends are rows of InstancesCorrelations with SubFlowType P, IsCompleted true and SettledAt null.",
-      "fixedIn": null
-    },
-    {
-      "id": "subprocess-wake-cross-domain-early-end",
-      "affectedVersions": ">=next",
-      "severity": "warning",
-      "component": "runtime",
-      "path": "SubProcessTask (cross-domain) → InstanceSubCompletedEvent relay",
-      "title": "A SubProcess child in another domain that ends inside its own start (started synchronously and all-automatic) relays its end before the parent's SubProcess task wrote the correlation. The parent refuses it for a retry, but across domains nothing redelivers it (the child domain's Inbox drops an end whose parent is hosted elsewhere), so the correlation stays open and a wakeOnSubProcessEnd gate that waits on it never opens.",
-      "workaround": "Start such a cross-domain child asynchronously and give it a state that does not end at once, or keep it in the parent's domain (there the end is redelivered through the Inbox). A parent stuck this way is ended with cancel; updateData does not open the gate, because the correlation is still open.",
       "fixedIn": null
     }
   ]

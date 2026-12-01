@@ -42,9 +42,10 @@ public static class SubProcessWakeRules
 
     /// <summary>
     /// Whether an end that found no correlation on <paramref name="parent"/> is retried instead of acknowledged: the parent
-    /// is live and its flow declares <c>wakeOnSubProcessEnd</c> on some state. A SubProcess child can end inside the
-    /// parent's own start of it — the task starts the child and writes the correlation afterwards — and acknowledging
-    /// that end would leave the correlation open and the gate shut. Every other flow acknowledges it, as before. When the
+    /// is live and its flow declares <c>wakeOnSubProcessEnd</c> on some state. The SubProcess task records the child
+    /// before it starts it, so this is an end of a child started by a pod of an older release (which writes the correlation
+    /// after the start) or of one whose start answer was lost and whose record was withdrawn — acknowledging it would leave
+    /// a late correlation open and the gate shut. Every other flow acknowledges it, as before. When the
     /// definition cannot be read the end is retried; the Inbox retry budget bounds the retries in every case.
     /// </summary>
     public static async Task<bool> AwaitsCorrelationAsync(
@@ -115,9 +116,10 @@ public static class SubProcessWakeRules
 }
 
 /// <summary>
-/// A SubProcess end arrived before its correlation was written — the child ended inside the parent's own start of it
-/// (the task starts the child, then writes the correlation). Thrown so the delivery is retried while the parent is live,
-/// instead of acknowledging an end that would leave the correlation open forever (vnext#1259).
+/// A SubProcess end found no correlation on a live parent that waits on such ends — a child started by a pod of an older
+/// release, which writes the correlation after the start, or one whose start answer was lost and whose record was
+/// withdrawn. Thrown so the delivery is retried, instead of acknowledging an end that would leave a late correlation open
+/// forever (vnext#1259).
 /// </summary>
 public sealed class SubProcessEndNotYetCorrelatedException(Guid parentInstanceId, Guid subInstanceId)
     : Exception($"SubProcess end for child {subInstanceId} arrived before its correlation on parent {parentInstanceId}; retry.")

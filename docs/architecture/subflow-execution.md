@@ -87,10 +87,21 @@ continuation path is now unreachable from a valid definition. It is left in plac
 deleting it is a separate change.
 
 **A SubProcess is started by its own task**: `SubProcessTask` (`TaskType.SubProcess = 14`). That
-executor starts the child and creates the correlation itself —
-`SubProcessTaskExecutor.CreateCorrelationAsync` builds an `InstanceCorrelation` stamped
-`SubFlowType.SubProcess` and calls `AddCorrelation` on the tracked parent. That is the only sanctioned
-path to a `P` relationship.
+executor creates the correlation itself, **before** it starts the child (vnext#1259), as the SubFlow step
+does for an `S` child: `ISubProcessCorrelationRecorder.RecordAsync` builds an `InstanceCorrelation`
+stamped `SubFlowType.SubProcess`, calls `AddCorrelation` on the tracked parent and saves it at once (a
+hop's writes are not transactional, so the row is visible to the child's end before the child exists).
+That is the only sanctioned path to a `P` relationship. The order matters because a child can end before
+the start call answers — inside a sync start that runs straight to a final state, or as an async child
+faster than the answer — and its end must find the correlation on its first delivery: across domains the
+relay is the only one. A start that fails, throws, is cancelled or times out **withdraws** the
+correlation (`WithdrawAsync`: one `DELETE` guarded by `IsCompleted = false`, log 10291), so a failed start
+leaves no record, as before; one an end already closed is kept, since the child ran (log 10292). A record
+whose own save failed starts no child and is taken back from the shared context, so no later save of the
+hop writes it. Record, pin and withdraw take the parent's `InstanceWriteGate`: fan-out items launching
+children off one parent share one database context. A SubProcess task in a start transition's
+`onExecute` (before the instance has a state) fails before it starts the child: the correlation needs
+the state that started it.
 
 **Correlation version**: `SubFlowVersion` on the correlation holds the child's RESOLVED version, taken
 from the `flowVersion` of the start response, not the authored reference (`1.0` or `latest`). An older
@@ -98,7 +109,8 @@ remote runtime, or a SubProcess started through the remote-invoker path, returns
 the authored reference. The pin is best-effort: it lands right after the start returns (a sync child's
 own resume inside the start still sees the authored value), and a failed pin only logs a warning.
 The pin is one single-column `UPDATE` (`TryPinSubFlowVersionAsync`), because a sync child has already
-closed this correlation in its own scope by then. The handler pins its tracked copy too, so a later
+closed this correlation in its own scope by then; a SubProcess correlation is written with the authored
+reference before the start and pinned the same way after it (no write when the two are equal). The handler pins its tracked copy too, so a later
 whole-graph save cannot put the authored value back; the repository then accepts that copy's two
 pinned columns as persisted, so the unit of work's final save does not write them a second time.
 
@@ -264,25 +276,39 @@ transition. Without `wakeOnSubProcessEnd` nothing changes: a `P` end only closes
 the job-row probe cannot see a sync owner. Who sets and clears it, and how a takeover meets a wake's claim:
 [status locking](../runtime/status-locking.md).
 
-**A child that ends inside its own start.** `SubProcessTask` starts the child, then writes the correlation. For a
-parent whose flow declares `wakeOnSubProcessEnd`, an end that finds no correlation on a live parent is retried
-(`SubProcessEndNotYetCorrelatedException` → Inbox redelivery, log 10287) instead of acknowledged, so the correlation
-closes and the gate can count it. The completion and cancel events carry no sub-item type, so the rule covers every
-end such a parent receives. The Inbox retry budget bounds it (`AetherInboxOptions.MaxRetryCount`, 5 by default, with
-exponential backoff); a correlation that never comes — the parent's hop crashed between the child's start and the
-write — dead-letters the end. Every other flow acknowledges it, as before. A parent definition that cannot be read
-counts as opted in, both for the doorbell (the wake then decides once it can read it) and for this retry. Across domains
-there is no redelivery: the child domain's Inbox drops an end whose parent is hosted elsewhere, so a child in another
-domain that ends inside its own start (started synchronously, all-automatic) leaves its correlation open — the gate
-never opens and `updateData` does not open it; only cancel ends the parent (measured 2026-12-01, known issue
-`subprocess-wake-cross-domain-early-end`).
+**A child that ends inside its own start.** `SubProcessTask` writes the correlation before it starts the child (above),
+so an end that arrives while the start call is still running — a child that ends inside a sync start, or an async one
+faster than the call's answer — closes it on its first delivery, in one domain or across, and the wake handles it like
+any other end (the parent is Busy under the spawning hop, so the end is deferred to that hop's rest re-check). A child
+that faults there (its task fails) is faulted by the pipeline's own fault path, whose fault the runner relays when the
+child's stage ends ([event publish modes § Relay semantics](../runtime/event-publish-modes.md#relay-semantics)) —
+before vnext#1259 A-5 that fault travelled the outbox alone and never crossed a domain boundary. Before
+2026-12-01 the task wrote the correlation after the start: such an end found nothing, and across domains, where the
+relay is its only delivery, it was lost (measured: 3 open correlations per parent, gate shut, `updateData` no help).
+An end that still finds no correlation on a live parent — a child started by a pod of an older release (which writes
+after the start), or one whose start answer was lost and whose record was withdrawn — is retried for a parent whose
+flow declares `wakeOnSubProcessEnd` (`SubProcessEndNotYetCorrelatedException` → Inbox redelivery, log 10287) instead
+of acknowledged. The completion and cancel events carry no sub-item type, so the rule covers every end such a parent
+receives. The Inbox retry budget bounds it (`AetherInboxOptions.MaxRetryCount`, 5 by default, with exponential
+backoff); every other flow acknowledges it, as before. A parent definition that cannot be read counts as opted in,
+both for the doorbell (the wake then decides once it can read it) and for this retry. Across domains that retry has
+no second delivery to work with.
 
 **Known windows.** A crash between an owner's rest and its re-check, with every delivery of the deferred end already
 spent, leaves the gate shut until something else moves the parent (`updateData`, cancel) — a reconciler is a follow-up.
 A cross-domain end has one delivery, the relay: a wake that fails there (or a relay that fails) leaves the end owed
-until the parent's next rest re-check or another end's wake, as for any cross-domain terminal relay.
+until the parent's next rest re-check or another end's wake, as for any cross-domain terminal relay. A fault raised
+outside the pipeline's fault path (a parent faulted by its own child's fault, a job-timeout recovery, a failed
+post-commit mutation) still travels the outbox alone, so it does not cross a domain boundary (follow-up; the list
+lives in [event publish modes § Relay semantics](../runtime/event-publish-modes.md#relay-semantics)).
 A runner exit by exception (not a returned failure) skips the re-check; the caller's own retry re-runs the hop.
-During a rolling upgrade an older pod settles `P` ends at close and parks without the marker; enable
+A start whose answer is lost (a timeout, a broken connection) while the child runs on withdraws the record — nothing
+says the child exists — so that child's later end finds none: acknowledged, or retried and then dead-lettered for a
+parent that waits (measured with a partner child whose start outlasts the orchestration's 60 s remote-invocation
+timeout: the parent faults on the failed spawn, no open record is left, the child finishes later and changes nothing).
+A SubProcess task's own `timeoutSeconds` bounds only the URL path; the Dapr path ignores it (measured; follow-up).
+During a rolling upgrade an older pod settles `P` ends at close, writes a `P` correlation after the child's start
+and parks without the marker; enable
 `wakeOnSubProcessEnd` once every pod runs this release. An instance parked before the upgrade carries no marker until
 its next rest. The component cache shape is `s4` from this release (`ComponentCacheShape`): an older pod re-writes a
 cached definition without `wakeOnSubProcessEnd`, and without the separate shape a newer pod reading that entry would

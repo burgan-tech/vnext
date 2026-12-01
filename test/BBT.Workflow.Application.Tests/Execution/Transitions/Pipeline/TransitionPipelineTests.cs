@@ -15,6 +15,7 @@ using BBT.Workflow.Execution.Continuations;
 using BBT.Workflow.Execution.ErrorHandling;
 using BBT.Workflow.Execution.Pipeline;
 using BBT.Workflow.Execution.PostCommit;
+using BBT.Workflow.Execution.PostCommit.Relay;
 using BBT.Workflow.Execution.Validation;
 using BBT.Workflow.Files;
 using BBT.Workflow.Application.Files;
@@ -1950,6 +1951,89 @@ public class TransitionPipelineTests
         var evt = instance.GetDomainEvents().Select(e => e.Event).OfType<InstanceSubFaultedEvent>().Single();
         evt.CarriedHeaders!.OrderBy(k => k.Key).ToDictionary(k => k.Key, k => k.Value)
             .ShouldBe(new Dictionary<string, string?> { ["sub"] = "u1", ["x-custom"] = "v" });
+    }
+
+    /// <summary>
+    /// vnext#1259 (A-5): a sub-item whose hop fails is faulted in a unit of work of its own, outside the runner's stage
+    /// commit and post-commit relay, so its fault used to reach the parent through the outbox alone — and across domains
+    /// never (the child domain's Inbox drops a terminal event whose parent is hosted elsewhere). The fault path now hands
+    /// the events its fault raised to the stage's <see cref="IStageFaultRelayBuffer"/>, which the runner relays when the
+    /// stage ends. These pin the hand-over: exactly the events <c>Fault()</c> raised on the instance it faulted.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenASubItemsStepFails_HandsExactlyItsFaultEventsToTheStage_FromTheReloadedInstance()
+    {
+        var buffer = new StageFaultRelayBuffer();
+        var (pipeline, context) = FailingPipeline(buffer, subItem: true);
+        var reloaded = Instance.Create(context.InstanceId, context.WorkflowKey, "1.0.0");
+        MakeSubItem(reloaded);
+        _mockInstanceRepository
+            .FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+
+        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        var held = buffer.Drain();
+        held.ShouldBe(reloaded.GetDomainEvents(), "the stage must hold exactly what the fault raised on the instance it faulted");
+        held.Select(e => e.Event).OfType<InstanceSubFaultedEvent>().ShouldHaveSingleItem();
+        context.Instance.GetDomainEvents().Select(e => e.Event).OfType<InstanceSubFaultedEvent>().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenASubItemsStepFails_AndTheReloadFindsNothing_HandsTheRunsOwnFaultEventsToTheStage()
+    {
+        var buffer = new StageFaultRelayBuffer();
+        var (pipeline, context) = FailingPipeline(buffer, subItem: true);
+
+        await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        buffer.Drain().Select(e => e.Event).OfType<InstanceSubFaultedEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenARootInstancesStepFails_HandsNoSubItemFaultToTheStage()
+    {
+        // A root has no parent: Fault() raises no InstanceSubFaultedEvent (its cleanup event has no relay and is skipped).
+        var buffer = new StageFaultRelayBuffer();
+        var (pipeline, context) = FailingPipeline(buffer, subItem: false);
+
+        await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        buffer.Drain().Select(e => e.Event).OfType<InstanceSubFaultedEvent>().ShouldBeEmpty();
+    }
+
+    private (TransitionPipeline Pipeline, TransitionExecutionContext Context) FailingPipeline(
+        IStageFaultRelayBuffer buffer, bool subItem)
+    {
+        var pipeline = new TransitionPipeline(
+            new TransitionExecutor(_mockSteps, Substitute.For<ILogger<TransitionExecutor>>()),
+            new ContinuationDispatcher(new IContinuationStrategy[] { new InlineContinuationStrategy() }),
+            _mockBusyMarker, _mockContextFactory, _mockInstanceRepository, _mockInstanceJobRepository,
+            _mockUowManager, _mockValidationService, new PipelineProfileResolver(),
+            _mockStateNotificationScheduler, _mockAdmissionService, _mockStatusLock, _fileAdmission,
+            _clock, _mockLogger, faultRelayBuffer: buffer);
+        var context = CreateTransitionExecutionContext();
+        if (subItem)
+            MakeSubItem(context.Instance);
+
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockSteps[0].ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom"))));
+        return (pipeline, context);
+    }
+
+    private static void MakeSubItem(Instance instance)
+    {
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.FlowType] = WorkflowType.SubProcess.Code;
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.Id] = Guid.NewGuid().ToString();
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.Domain] = "parent-domain";
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.Flow] = "parent-flow";
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.Version] = "1.0.0";
     }
 
     /// <summary>

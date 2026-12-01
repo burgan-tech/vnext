@@ -6,6 +6,7 @@ using BBT.Workflow.BackgroundJobs;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution.Cancellation;
 using BBT.Workflow.Execution.Continuations;
+using BBT.Workflow.Execution.PostCommit.Relay;
 using BBT.Workflow.Execution.ErrorHandling;
 using BBT.Workflow.Execution.Transitions;
 using BBT.Workflow.Execution.Validation;
@@ -32,6 +33,7 @@ public class TransitionPipeline
     /// <summary>Optional: when absent, a routable step failure simply faults as before.</summary>
     private readonly IErrorBoundaryResolver? _errorBoundaryResolver;
     private readonly ICarriedHeaderPolicy? _carriedHeaderPolicy;
+    private readonly IStageFaultRelayBuffer? _faultRelayBuffer;
     private readonly ContinuationDispatcher _continuationDispatcher;
     private readonly IInstanceBusyManager _busyMarker;
     private readonly ITransitionContextFactory _contextFactory;
@@ -115,6 +117,7 @@ public class TransitionPipeline
     /// Initializes a new instance of the TransitionPipeline.
     /// </summary>
     /// <param name="carriedHeaderPolicy">Filters the request headers that ride the terminal event to the parent; null disables header capture, production DI always supplies it.</param>
+    /// <param name="faultRelayBuffer">Holds the events a fault raised for the runner to relay when the stage ends, as it relays a settled hop's; null leaves the fault to the outbox, production DI always supplies it.</param>
     public TransitionPipeline(
         TransitionExecutor executor,
         ContinuationDispatcher continuationDispatcher,
@@ -134,8 +137,10 @@ public class TransitionPipeline
         ISubItemEventDataResolver? subItemDataResolver = null,
         IInstanceDataWriteService? instanceDataWriteService = null,
         IErrorBoundaryResolver? errorBoundaryResolver = null,
-        ICarriedHeaderPolicy? carriedHeaderPolicy = null)
+        ICarriedHeaderPolicy? carriedHeaderPolicy = null,
+        IStageFaultRelayBuffer? faultRelayBuffer = null)
     {
+        _faultRelayBuffer = faultRelayBuffer;
         _errorBoundaryResolver = errorBoundaryResolver;
         _carriedHeaderPolicy = carriedHeaderPolicy;
         _subItemDataResolver = subItemDataResolver;
@@ -938,36 +943,48 @@ public class TransitionPipeline
             "Instance.Fault", context.TransitionKey);
         activity.SetResultError(error.Code, error.Message);
 
-        await using var statusScope = await _statusLock.AcquireAsync(context.LockKey, cancellationToken);
-
-        // history: none — write the buffered data before the reload below picks up the instance.
-        await FlushBufferedDataBestEffortAsync(context, cancellationToken);
-
-        var (instance, commitContext) = await PersistFaultAsync(context, error, cancellationToken);
-
-        // The aggregate the pipeline ran on still says what it said before the failure — Busy, or Active
-        // for an updateData or a cancel, neither of which flips it in memory. The sync response is built
-        // from it, so it answered Active for a Faulted instance (vnext#1252), and this unit of work's
-        // commit could write its stale status over the fault. Only after PersistFaultAsync: its unit of
-        // work has to be closed, or the alignment lands on that one's change tracker instead of ours.
-        if (!ReferenceEquals(instance, context.Instance))
+        IReadOnlyList<BBT.Aether.Events.DomainEventEnvelope> faultEvents;
+        await using (await _statusLock.AcquireAsync(context.LockKey, cancellationToken))
         {
-            context.Instance.MirrorPersistedFault(instance);
-            await _instanceRepository.AcceptPersistedStatusAsync(context.Instance, cancellationToken);
+            // history: none — write the buffered data before the reload below picks up the instance.
+            await FlushBufferedDataBestEffortAsync(context, cancellationToken);
+
+            Instance instance;
+            ActivityContext commitContext;
+            (instance, commitContext, faultEvents) = await PersistFaultAsync(context, error, cancellationToken);
+
+            // The aggregate the pipeline ran on still says what it said before the failure — Busy, or Active
+            // for an updateData or a cancel, neither of which flips it in memory. The sync response is built
+            // from it, so it answered Active for a Faulted instance (vnext#1252), and this unit of work's
+            // commit could write its stale status over the fault. Only after PersistFaultAsync: its unit of
+            // work has to be closed, or the alignment lands on that one's change tracker instead of ours.
+            if (!ReferenceEquals(instance, context.Instance))
+            {
+                context.Instance.MirrorPersistedFault(instance);
+                await _instanceRepository.AcceptPersistedStatusAsync(context.Instance, cancellationToken);
+            }
+
+            // Faulted is a rest point the client observes, so the activation episode closes here —
+            // after the commit, like every other rest point. Regardless of OwnsStatus: whatever this
+            // execution owned, the instance now rests Faulted because of it.
+            ActivationActivity.Emit(
+                PipelineStepActivityHelper.ActivitySource,
+                TelemetryConstants.ActivationOutcomes.Faulted,
+                context.InstanceId,
+                context.Domain,
+                context.WorkflowKey,
+                context.TransitionKey,
+                instance.GetCurrentState,
+                settlingCommit: commitContext);
         }
 
-        // Faulted is a rest point the client observes, so the activation episode closes here —
-        // after the commit, like every other rest point. Regardless of OwnsStatus: whatever this
-        // execution owned, the instance now rests Faulted because of it.
-        ActivationActivity.Emit(
-            PipelineStepActivityHelper.ActivitySource,
-            TelemetryConstants.ActivationOutcomes.Faulted,
-            context.InstanceId,
-            context.Domain,
-            context.WorkflowKey,
-            context.TransitionKey,
-            instance.GetCurrentState,
-            settlingCommit: commitContext);
+        // A sub-item's fault must reach its parent like a settled hop's terminal event: the runner relays it when the stage
+        // ends — after the stage's commit, or at once when the stage fails — so the parent's handling (which may run inline
+        // and act on this child) never runs before this stage's own writes land. The outbox row the fault commit wrote
+        // stays the durable record and the Inbox handler the backup — within one domain; across domains the relay is the
+        // only delivery (the child domain's Inbox drops a terminal event whose parent is hosted elsewhere), so before this
+        // a parent in another domain never learned that its child faulted (vnext#1259, A-5).
+        _faultRelayBuffer?.Add(faultEvents);
 
         _logger.InstanceFaultedSuccessfully(context.InstanceId);
     }
@@ -977,7 +994,7 @@ public class TransitionPipeline
     /// span context. Uses a RequiresNew scope so that any dirty state left on the current DbContext by the
     /// failed pipeline step does not block SaveChanges.
     /// </summary>
-    private async Task<(Instance Faulted, ActivityContext Commit)> PersistFaultAsync(
+    private async Task<(Instance Faulted, ActivityContext Commit, IReadOnlyList<BBT.Aether.Events.DomainEventEnvelope> Events)> PersistFaultAsync(
         TransitionExecutionContext context,
         Error error,
         CancellationToken cancellationToken)
@@ -1022,8 +1039,11 @@ public class TransitionPipeline
         instance.Fault(context.Domain, context.CallerMode == ExecMode.Sync,
             subItemData: await _subItemDataResolver.ResolveOrStoredAsync(instance, cancellationToken),
             carriedHeaders: _carriedHeaderPolicy?.Capture(context.Headers));
+
+        // The events the fault raised, taken before the save hands them to the outbox: relayed once the commit stands.
+        var events = instance.GetDomainEvents().ToArray();
         await _instanceRepository.UpdateAsync(instance, true, cancellationToken);
-        return (instance, await CommitFaultAsync(faultUow, context.TransitionKey, cancellationToken));
+        return (instance, await CommitFaultAsync(faultUow, context.TransitionKey, cancellationToken), events);
     }
 
     /// <summary>

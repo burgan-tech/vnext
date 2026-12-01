@@ -447,6 +447,51 @@ public static partial class WorkflowLogs
         string? errorCode);
 
     /// <summary>
+    /// Logs a SubProcess correlation withdrawn because its child's start failed (vnext#1259): the task records the child
+    /// before it starts it, and a failed start leaves no record.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10291,
+        Level = LogLevel.Information,
+        Message = "SubProcess start of child {SubInstanceId} failed: correlation {CorrelationId} withdrawn from parent {InstanceId}")]
+    public static partial void SubProcessCorrelationWithdrawn(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid correlationId,
+        Guid instanceId);
+
+    /// <summary>
+    /// Logs a SubProcess correlation kept although its child's start reported a failure: an end had already closed it, so
+    /// the child ran (a start whose answer was lost — a timeout, a broken connection).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10292,
+        Level = LogLevel.Warning,
+        Message = "SubProcess start of child {SubInstanceId} reported a failure, but the child already ended: correlation {CorrelationId} on parent {InstanceId} is kept")]
+    public static partial void SubProcessCorrelationKeptAfterFailedStart(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid correlationId,
+        Guid instanceId);
+
+    /// <summary>
+    /// Logs a failure to withdraw the correlation of a SubProcess child whose start failed: the parent keeps an open
+    /// record of a child that may not exist, so a gate counting its children stays shut until the parent is moved on
+    /// (cancel, a timer).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10293,
+        Level = LogLevel.Error,
+        Message = "Could not withdraw correlation {CorrelationId} of child {SubInstanceId} from parent {InstanceId} after a failed start: {Reason}")]
+    public static partial void SubProcessCorrelationWithdrawFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid correlationId,
+        Guid subInstanceId,
+        Guid instanceId,
+        string reason);
+
+    /// <summary>
     /// Logs when clearing an updateData continuation claim failed. Harmless for correctness: the
     /// claim expires after its TTL; until then a later continuation from the same state drops.
     /// </summary>

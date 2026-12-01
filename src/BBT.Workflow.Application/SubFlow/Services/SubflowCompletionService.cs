@@ -218,10 +218,11 @@ public sealed class SubflowCompletionService(
                     var correlation = parentInstance.FindCorrelationBySubInstanceId(completedInput.SubInstanceId);
                     if (correlation == null)
                     {
-                        // A SubProcess child can end inside the parent's own start of it: the task starts the child and
-                        // writes the correlation afterwards. For a flow that waits on such ends, while the parent is live
-                        // the correlation is coming — fail the delivery so it is redelivered (within the Inbox budget),
-                        // instead of acknowledging an end that would never close it. Any other flow acknowledges it.
+                        // The SubProcess task records the child before it starts it, so no correlation here means a child
+                        // started by a pod of an older release (correlation written after the start) or one whose start
+                        // answer was lost and whose record was withdrawn. For a flow that waits on such ends, while the
+                        // parent is live, fail the delivery so it is redelivered (within the Inbox budget) instead of
+                        // acknowledging an end that would never close a late correlation. Any other flow acknowledges it.
                         if (await SubProcessWakeRules.AwaitsCorrelationAsync(
                                 componentCacheStore, parentInstance, completedInput.Domain, completedInput.Flow,
                                 completedInput.Version, cancellationToken))

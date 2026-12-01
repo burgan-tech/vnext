@@ -162,9 +162,9 @@ public sealed class SubflowFaultService(
                         && await SubProcessWakeRules.AwaitsCorrelationAsync(
                             componentCacheStore, parentInstance, input.Domain, input.Flow, input.Version, cancellationToken))
                     {
-                        // The SubProcess child faulted inside the parent's own start of it, before the correlation was
-                        // written, and the parent's flow waits on such ends: retry the delivery (within the Inbox budget)
-                        // rather than leave the correlation open forever (vnext#1259).
+                        // No correlation for a SubProcess child (started by an older-release pod, which writes it after the
+                        // start, or one whose lost start answer withdrew it) and the parent's flow waits on such ends: retry
+                        // the delivery (within the Inbox budget) rather than leave a late correlation open (vnext#1259).
                         logger.SubProcessEndCorrelationNotYetVisible(input.InstanceId, input.SubInstanceId);
                         activity?.SetTag("vnext.subflow.result", "correlation_not_yet_visible");
                         throw new SubProcessEndNotYetCorrelatedException(input.InstanceId, input.SubInstanceId);

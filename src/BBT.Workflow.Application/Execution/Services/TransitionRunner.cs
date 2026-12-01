@@ -532,58 +532,99 @@ public sealed class TransitionRunner(
                 var core = sp.GetRequiredService<IWorkflowExecutionCore>();
                 var currentUser = sp.GetRequiredService<ICurrentUser>();
                 var relayDispatcher = sp.GetRequiredService<IPostCommitRelayDispatcher>();
+                var faultRelays = sp.GetService<IStageFaultRelayBuffer>();
 
                 using (currentUser.ChangeFromHeaders(context.Headers))
                 {
                     await using var uow = uowManager.Begin(
                         new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew });
-
-                    var coreResult = await core.ExecuteTransitionCoreAsync(context, ct);
-                    if (!coreResult.IsSuccess)
-                        return Result<TransitionCoreOutput>.Fail(coreResult.Error);
-
-                    using (PipelineStepActivityHelper.StartTransitionActivity(
-                               "Events.PublishDeferred", context.TransitionKey))
+                    try
                     {
-                        await PublishDeferredEventsAsync(sp, uowManager, coreResult.Value!, ct);
+                        return await RunStageAsync(sp, uowManager, uow, core, relayDispatcher, context, ct);
                     }
-
-                    // The transaction commit — everything the hop wrote reaching the database at
-                    // once. It sat outside every span, so a slow commit read as time the hop spent
-                    // nowhere.
-                    ActivityContext commitContext;
-                    using (var commitActivity = PipelineStepActivityHelper.StartTransitionActivity(
-                               "Uow.Commit", context.TransitionKey))
+                    finally
                     {
-                        await uow.CommitAsync(ct);
-                        commitContext = commitActivity?.Context ?? default;
+                        // A fault the pipeline committed in a unit of work of its own (vnext#1259, A-5): relayed when the
+                        // stage ends — after the commit and the stage's own relay on success, at once when the stage failed
+                        // or threw (no commit follows). Across domains this relay is the fault's only delivery.
+                        await RelayStageFaultsAsync(relayDispatcher, faultRelays, ct);
                     }
-
-                    // The activation episode closes HERE, not at Transition.Settle: the settlement's
-                    // Busy→Active write only becomes visible to a client polling the state function
-                    // once this commit lands. Emitted while the transaction (job span or server
-                    // span) is still Activity.Current, parented to the lane anchor with its start
-                    // backdated to the originating request — see ActivationActivity.
-                    var executionContext = coreResult.Value!.ExecutionContext;
-                    if (executionContext.Directives.Activation is { } verdict)
-                    {
-                        ActivationActivity.Emit(executionContext, verdict, commitContext);
-                        if (verdict.CasFlipped)
-                            Activity.Current?.AddEvent(new ActivityEvent("instance.available.committed"));
-                    }
-
-                    // Post-commit relay: an event whose type has a registered relay is ALSO delivered
-                    // to its receiver IMMEDIATELY as a command — awaited here so a sync chain's
-                    // response follows the settled chain, and an async job relays with gap ≈ 0. The
-                    // outbox rows written pre-commit stay the durable record; the Inbox handlers are
-                    // the backup, absorbed by ISubItemTerminalGuard for the terminal events and by the
-                    // per-sub-item lock plus monotonic stamp for the state channel. Events with no
-                    // registered relay pass through untouched and travel the outbox alone.
-                    await relayDispatcher.RelayAsync(coreResult.Value!.DeferredEvents, ct);
-
-                    return coreResult;
                 }
             }, cancellationToken, carrier: context);
+    }
+
+    /// <summary>The body of one stage inside its scope and unit of work: core, deferred events, commit, relay.</summary>
+    private async Task<Result<TransitionCoreOutput>> RunStageAsync(
+        IServiceProvider sp,
+        IUnitOfWorkManager uowManager,
+        IUnitOfWork uow,
+        IWorkflowExecutionCore core,
+        IPostCommitRelayDispatcher relayDispatcher,
+        WorkflowExecutionContext context,
+        CancellationToken ct)
+    {
+        var coreResult = await core.ExecuteTransitionCoreAsync(context, ct);
+        if (!coreResult.IsSuccess)
+            return Result<TransitionCoreOutput>.Fail(coreResult.Error);
+
+        using (PipelineStepActivityHelper.StartTransitionActivity(
+                   "Events.PublishDeferred", context.TransitionKey))
+        {
+            await PublishDeferredEventsAsync(sp, uowManager, coreResult.Value!, ct);
+        }
+
+        // The transaction commit — everything the hop wrote reaching the database at
+        // once. It sat outside every span, so a slow commit read as time the hop spent
+        // nowhere.
+        ActivityContext commitContext;
+        using (var commitActivity = PipelineStepActivityHelper.StartTransitionActivity(
+                   "Uow.Commit", context.TransitionKey))
+        {
+            await uow.CommitAsync(ct);
+            commitContext = commitActivity?.Context ?? default;
+        }
+
+        // The activation episode closes HERE, not at Transition.Settle: the settlement's
+        // Busy→Active write only becomes visible to a client polling the state function
+        // once this commit lands. Emitted while the transaction (job span or server
+        // span) is still Activity.Current, parented to the lane anchor with its start
+        // backdated to the originating request — see ActivationActivity.
+        var executionContext = coreResult.Value!.ExecutionContext;
+        if (executionContext.Directives.Activation is { } verdict)
+        {
+            ActivationActivity.Emit(executionContext, verdict, commitContext);
+            if (verdict.CasFlipped)
+                Activity.Current?.AddEvent(new ActivityEvent("instance.available.committed"));
+        }
+
+        // Post-commit relay: an event whose type has a registered relay is ALSO delivered
+        // to its receiver IMMEDIATELY as a command — awaited here so a sync chain's
+        // response follows the settled chain, and an async job relays with gap ≈ 0. The
+        // outbox rows written pre-commit stay the durable record; the Inbox handlers are
+        // the backup, absorbed by ISubItemTerminalGuard for the terminal events and by the
+        // per-sub-item lock plus monotonic stamp for the state channel. Events with no
+        // registered relay pass through untouched and travel the outbox alone.
+        await relayDispatcher.RelayAsync(coreResult.Value!.DeferredEvents, ct);
+
+        return coreResult;
+    }
+
+    /// <summary>
+    /// Relays the fault events the stage's pipeline held (<see cref="IStageFaultRelayBuffer"/>). On the run's token, or —
+    /// when the run was already cancelled (a caller that went away) — on a bounded compensation token of its own: the fault
+    /// stands either way, and across domains this relay is its only delivery.
+    /// </summary>
+    private static async Task RelayStageFaultsAsync(
+        IPostCommitRelayDispatcher relayDispatcher,
+        IStageFaultRelayBuffer? faultRelays,
+        CancellationToken ct)
+    {
+        var events = faultRelays?.Drain();
+        if (events is null || events.Count == 0)
+            return;
+
+        using var compensation = ct.IsCancellationRequested ? CompensationCancellation.Create() : null;
+        await relayDispatcher.RelayAsync(events, compensation?.Token ?? ct);
     }
 
     /// <summary>

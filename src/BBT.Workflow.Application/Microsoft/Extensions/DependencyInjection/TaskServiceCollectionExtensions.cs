@@ -206,7 +206,9 @@ public static class TaskServiceCollectionExtensions
         services.TryAddScoped<IStateNotificationDispatcher, StateNotificationDispatcher>();
         services.AddTaskExecutor<NotificationTaskExecutor>();
 
-        // Trigger task executors (domain-aware: local or remote)
+        // Trigger task executors (domain-aware: local or remote). The SubProcess executor records the child on its parent
+        // before it starts it (vnext#1259); its recorder is registered beside it, wherever the executor is.
+        services.TryAddScoped<BBT.Workflow.SubFlow.ISubProcessCorrelationRecorder, BBT.Workflow.SubFlow.SubProcessCorrelationRecorder>();
         services.AddTaskExecutor<SubProcessTaskExecutor>();
         services.AddTaskExecutor<StartTriggerTaskExecutor>();
         services.AddTaskExecutor<DirectTriggerTaskExecutor>();

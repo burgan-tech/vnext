@@ -51,6 +51,20 @@ a council row; the default for a new event stays Outbox-only.
   `MakeGenericType` + `GetService` shape `PostCommitExecutor` uses for `IPostCommitHandler<TJob>` —
   and processes envelopes **sequentially**. An event with no registration is skipped and travels the
   outbox alone.
+- **A hop that fails relays its fault too.** A sub-item faulted by its pipeline's fault path — any failing hop the
+  error boundary does not reroute, including a `history: none` stage that cannot rest — is faulted in a unit of work of
+  its own (`TransitionPipeline.MarkInstanceFaultedAsync`), not by the runner's stage, so its `InstanceSubFaultedEvent`
+  used to travel the outbox alone: within one domain the Inbox delivered it, across domains nothing did (the child
+  domain's Inbox drops it) and a parent in another domain never learned that its child faulted. Since vnext#1259
+  (council amendment A-5) the fault path hands the events `Fault()` raised to the stage's `IStageFaultRelayBuffer`, and
+  the runner relays them when the stage ends: after the stage's commit and its own relay when the stage succeeds — so
+  the parent's handling never runs before the stage's writes land — and at once when the stage failed or threw (no
+  commit follows). It uses the run's token, or a bounded compensation token when the run was already cancelled (the
+  fault stands either way). A failed, rejected or timed-out relay is logged by the dispatcher (40125 / 40126 / 40133) and
+  the fault stands. Other fault emitters still travel the outbox alone — a parent faulted by its child's fault or by a
+  failed output mapping (`SubflowFaultService`, `SubflowCompletionService`: the parent's own fault, upward to a
+  grandparent), `JobTimeoutRecoveryService` and `PostCommitParentMutationService`; within one domain the Inbox delivers
+  them, across domains they do not reach the parent (follow-up).
 - Per event: the relay's `Describe` supplies route and span metadata (read BEFORE the call so the
   span is complete even when it throws), then `RelayAsync` builds the gateway input — the exact
   mapping code that used to live in the event hooks, moved verbatim — and calls `CompleteAsync` /

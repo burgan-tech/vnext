@@ -12,6 +12,7 @@ using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Scripting;
+using BBT.Workflow.SubFlow;
 using BBT.Workflow.Tasks.Mapping;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -22,12 +23,13 @@ namespace BBT.Workflow.Tasks.Executors;
 /// Executor for SubProcess tasks that start new subprocess workflow instances.
 /// Domain-aware: uses local IInstanceCommandAppService for same domain,
 /// RemoteInvokerService for cross-domain execution.
-/// Correlation is ALWAYS saved locally regardless of execution path.
+/// Correlation is ALWAYS saved locally regardless of execution path, and BEFORE the child is started
+/// (<see cref="ISubProcessCorrelationRecorder"/>).
 /// </summary>
 public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessTask>
 {
     private readonly IInstanceCommandGateway _instanceCommandGateway;
-    private readonly IInstanceRepository _instanceRepository;
+    private readonly ISubProcessCorrelationRecorder _correlationRecorder;
     private readonly IGuidGenerator _guidGenerator;
     private readonly IConfiguration _configuration;
     private readonly IDomainDiscoveryResolver _endpointResolver;
@@ -41,7 +43,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         IRuntimeInfoProvider runtimeInfoProvider,
         IRemoteInvokerService remoteInvoker,
         IInstanceCommandGateway instanceCommandGateway,
-        IInstanceRepository instanceRepository,
+        ISubProcessCorrelationRecorder correlationRecorder,
         IGuidGenerator guidGenerator,
         IConfiguration configuration,
         IDomainDiscoveryResolver endpointResolver,
@@ -51,7 +53,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         : base(scriptEngine, runtimeInfoProvider, remoteInvoker, logger, mappingRunner)
     {
         _instanceCommandGateway = instanceCommandGateway;
-        _instanceRepository = instanceRepository;
+        _correlationRecorder = correlationRecorder;
         _guidGenerator = guidGenerator;
         _configuration = configuration;
         _endpointResolver = endpointResolver;
@@ -65,6 +67,13 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
     protected override string GetTargetDomain(SubProcessTask task) => task.TriggerDomain;
 
     /// <inheritdoc />
+    /// <remarks>
+    /// The child is recorded on the parent BEFORE it is started (vnext#1259), as the SubFlow step records an <c>S</c>
+    /// child: a child can end inside its own start (a sync start that runs straight to a final state) or before the start
+    /// call answers, and its end must find the record on its first delivery — across domains the relay is its only one.
+    /// A start that succeeded pins the record to the child's resolved version; a start that failed or threw withdraws it,
+    /// unless an end already closed it.
+    /// </remarks>
     protected override async Task<Result<TaskInvocationResult>> InvokeAsync(
         SubProcessTask task,
         TaskExecutorContext context,
@@ -78,59 +87,93 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         Logger.LogDebug("SubProcess task {TaskKey} targeting domain {TargetDomain}, same domain: {IsSameDomain}",
             task.Key, task.TriggerDomain, isSameDomain);
 
-        TaskInvocationResult result;
-
-        if (isSameDomain)
+        var correlation = ResultExtensions.Try(
+            () => NewCorrelation(task, context, correlationId, subFlowInstanceId),
+            ex => Error.Failure(
+                WorkflowErrorCodes.TriggerSubProcessExecutionFailed,
+                $"Failed to create correlation for SubProcess task: {ex.Message}"));
+        var recorded = correlation.IsSuccess
+            ? await _correlationRecorder.RecordAsync(correlation.Value!, cancellationToken)
+            : Result<SubProcessCorrelationRecord>.Fail(correlation.Error);
+        if (!recorded.IsSuccess)
         {
-            var scoped = await RunLocalScopedAsync(
-                task,
-                targetFlow: task.TriggerFlow,
-                targetInstance: subFlowInstanceId.ToString(),
-                async ct => Result<TaskInvocationResult>.Ok(
-                    await ExecuteLocalAsync(task, context, subFlowInstanceId, correlationId, ct)),
-                cancellationToken);
-            result = scoped.Value!;
+            // No child is started without its record.
+            Logger.TaskCorrelationFailed(
+                task.Key,
+                TaskType.ToString(),
+                context.ScriptContext?.Instance?.Id ?? Guid.Empty,
+                recorded.Error.Message ?? "Unknown error");
+            return Result<TaskInvocationResult>.Fail(recorded.Error);
+        }
+
+        TaskInvocationResult result;
+        try
+        {
+            if (isSameDomain)
+            {
+                var scoped = await RunLocalScopedAsync(
+                    task,
+                    targetFlow: task.TriggerFlow,
+                    targetInstance: subFlowInstanceId.ToString(),
+                    async ct => Result<TaskInvocationResult>.Ok(
+                        await ExecuteLocalAsync(task, context, subFlowInstanceId, correlationId, ct)),
+                    cancellationToken);
+                result = scoped.Value!;
+            }
+            else
+            {
+                result = await ExecuteRemoteAsync(task, context, subFlowInstanceId, correlationId, cancellationToken);
+            }
+        }
+        catch
+        {
+            // Nothing tells whether the child started (a cancelled or timed-out call): a failed start leaves no record,
+            // and an end that already closed it keeps it.
+            await _correlationRecorder.WithdrawAsync(recorded.Value!);
+            throw;
+        }
+
+        if (result.IsSuccess)
+        {
+            await _correlationRecorder.PinVersionAsync(
+                recorded.Value!, ReadResolvedVersion(result.Metadata), cancellationToken);
         }
         else
         {
-            result = await ExecuteRemoteAsync(task, context, subFlowInstanceId, correlationId, cancellationToken);
+            await _correlationRecorder.WithdrawAsync(recorded.Value!);
         }
 
         return Result<TaskInvocationResult>.Ok(result);
     }
 
-    /// <inheritdoc />
-    protected override async Task<Result> PostProcessAsync(
+    /// <summary>
+    /// The parent's record of the child, as the child is about to be started: the authored version until a start that
+    /// succeeded reports the resolved one.
+    /// </summary>
+    private static InstanceCorrelation NewCorrelation(
         SubProcessTask task,
-        TaskInvocationResult invocationResult,
         TaskExecutorContext context,
-        CancellationToken cancellationToken)
+        Guid correlationId,
+        Guid subFlowInstanceId)
     {
-        if (invocationResult.IsSuccess)
-        {
-            // Extract IDs from result metadata
-            if (invocationResult.Metadata == null ||
-                !invocationResult.Metadata.TryGetValue("SubFlowInstanceId", out var subFlowIdObj) ||
-                !invocationResult.Metadata.TryGetValue("CorrelationId", out var correlationIdObj))
-            {
-                Logger.LogWarning("SubProcess task {TaskKey} result missing correlation metadata", task.Key);
-                return Result.Ok();
-            }
-
-            var subFlowInstanceId = subFlowIdObj is Guid subGuid ? subGuid : Guid.Parse(subFlowIdObj.ToString()!);
-            var correlationId = correlationIdObj is Guid corrGuid ? corrGuid : Guid.Parse(correlationIdObj.ToString()!);
-            var resolvedVersion = invocationResult.Metadata.TryGetValue(ResolvedVersionMetadataKey, out var versionObj)
-                ? ReadMetadataString(versionObj)
-                : null;
-
-            // Create and persist correlation
-            return await CreateCorrelationAsync(
-                context, task, correlationId, subFlowInstanceId, resolvedVersion, cancellationToken);
-        }
-
-        Logger.LogWarning("SubProcess task {TaskKey} result ignored correlation", task.Key);
-        return Result.Ok();
+        var parent = context.ScriptContext?.Instance
+                     ?? throw new InvalidOperationException("A SubProcess task runs only on a parent instance.");
+        return InstanceCorrelation.Create(
+            correlationId,
+            parent.Id,
+            parent.GetCurrentState,
+            subFlowInstanceId,
+            SubFlowType.SubProcess.Code,
+            task.TriggerDomain,
+            task.TriggerFlow,
+            task.TriggerVersion);
     }
+
+    /// <summary>The child's resolved flow version from a start's metadata; null when an older runtime reported none.</summary>
+    private static string? ReadResolvedVersion(IReadOnlyDictionary<string, object>? metadata) =>
+        metadata is not null && metadata.TryGetValue(ResolvedVersionMetadataKey, out var version)
+            ? ReadMetadataString(version)
+            : null;
 
     private async Task<TaskInvocationResult> ExecuteLocalAsync(
         SubProcessTask task,
@@ -390,70 +433,6 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 StrictIdempotency = true, // Service-to-service call: return 409 if active instance exists
                 TrustedPayload = true // task body is authored by the flow, not a client
             };
-    }
-
-    private async Task<Result> CreateCorrelationAsync(
-        TaskExecutorContext context,
-        SubProcessTask task,
-        Guid correlationId,
-        Guid subFlowInstanceId,
-        string? resolvedVersion,
-        CancellationToken cancellationToken)
-    {
-        var result = await ResultExtensions.TryAsync(
-            async ct =>
-            {
-                var correlation = InstanceCorrelation.Create(
-                    correlationId,
-                    context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                    context.ScriptContext?.Instance?.GetCurrentState ?? string.Empty,
-                    subFlowInstanceId,
-                    SubFlowType.SubProcess.Code,
-                    task.TriggerDomain,
-                    task.TriggerFlow,
-                    // The child is already started here, so its resolved version is pinned straight away;
-                    // null (an older remote runtime) keeps the authored reference.
-                    string.IsNullOrWhiteSpace(resolvedVersion) ? task.TriggerVersion : resolvedVersion);
-
-                // The whole read-modify-write of the PARENT aggregate goes under the shared
-                // per-instance gate. N fan-out items can be launching subprocesses off the same
-                // parent concurrently; each has its own DI scope but the ambient (AsyncLocal)
-                // UnitOfWork hands them all the same schema-bound DbContext, and a Npgsql
-                // connection cannot run two commands at once — unguarded, one item loses its
-                // correlation to "A second operation was started on this context instance", and
-                // that subprocess is then untracked and never finalized.
-                //
-                // It is the SAME gate InstanceDataWriteService takes, deliberately: a per-item
-                // correlation write and the parent's data append really do overlap, and two
-                // separate striped arrays would not serialize against each other at all.
-                // Splitting the gate back in two reintroduces the bug.
-                var instanceId = context.ScriptContext.Instance.Id;
-                using var gate = await InstanceWriteGate.AcquireAsync(instanceId, ct);
-
-                // Correlation-only shape: AddCorrelation needs the correlation navigation and
-                // nothing else — GetAsync(id, includeDetails: true) also dragged the full
-                // DataList in through a single cartesian JOIN.
-                var trackedInstance = await _instanceRepository.FindWithAllCorrelationsAsync(instanceId, ct)
-                    ?? throw new InvalidOperationException(
-                        $"Instance {instanceId} not found while creating the SubProcess correlation");
-                trackedInstance.AddCorrelation(correlation);
-                await _instanceRepository.UpdateAsync(trackedInstance, true, ct);
-            },
-            cancellationToken,
-            ex => Error.Failure(
-                WorkflowErrorCodes.TriggerSubProcessExecutionFailed,
-                $"Failed to create correlation for SubProcess task: {ex.Message}"));
-
-        if (!result.IsSuccess)
-        {
-            Logger.TaskCorrelationFailed(
-                task.Key,
-                TaskType.ToString(),
-                context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
-        }
-
-        return result;
     }
 
     private const string ResolvedVersionMetadataKey = SubProcessMetadataKeys.ResolvedFlowVersion;

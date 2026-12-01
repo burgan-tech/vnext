@@ -175,6 +175,38 @@ public sealed class EfCoreInstanceCorrelationRepository(
         return affected == 1;
     }
 
+    /// <inheritdoc />
+    public async Task<bool> TryDeleteOpenSubProcessAsync(
+        Guid correlationId,
+        CancellationToken cancellationToken = default)
+    {
+        var dbSet = await GetDbSetAsync();
+        var affected = await dbSet
+            .Where(c => c.Id == correlationId
+                        && !c.IsCompleted
+                        && c.SubFlowType == SubFlowType.SubProcess)
+            .ExecuteDeleteAsync(cancellationToken);
+        return affected == 1;
+    }
+
+    /// <inheritdoc />
+    public async Task ForgetUnstartedSubProcessAsync(Instance parent, Guid correlationId)
+    {
+        var dbSet = await GetDbSetAsync();
+
+        // One synchronous section, after the only await: the tracked copy (Unchanged after a delete, Added after a failed
+        // insert) is detached and dropped from the parent's list together. Detached but still listed, the next save's
+        // DetectChanges would track it again as new — an INSERT of a child that was never started; listed but no longer
+        // tracked the other way round, it would be a severed required relationship. Reading Local runs DetectChanges, so
+        // a copy still only in the list is found too.
+        if (dbSet.Local.FindEntry(correlationId) is { } tracked)
+        {
+            tracked.State = EntityState.Detached;
+        }
+
+        parent.RemoveUnstartedSubProcess(correlationId);
+    }
+
     private static void AcceptAsPersisted<TProperty>(
         Microsoft.EntityFrameworkCore.ChangeTracking.PropertyEntry<InstanceCorrelation, TProperty> property)
     {

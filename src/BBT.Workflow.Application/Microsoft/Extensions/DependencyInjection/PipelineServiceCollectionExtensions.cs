@@ -48,6 +48,8 @@ public static class PipelineServiceCollectionExtensions
         // per-event opt-in — the dispatcher resolves by the event's runtime type and needs no edit
         // when an event is added or removed. Deleting one line is that event's kill switch.
         services.AddScoped<IPostCommitRelayDispatcher, PostCommitRelayDispatcher>();
+        // A stage's fault events, relayed by the runner when the stage ends (vnext#1259, A-5).
+        services.AddScoped<IStageFaultRelayBuffer, StageFaultRelayBuffer>();
         services.AddScoped<IPostCommitEventRelay<InstanceSubCompletedEvent>, InstanceSubCompletedRelay>();
         services.AddScoped<IPostCommitEventRelay<InstanceSubFaultedEvent>, InstanceSubFaultedRelay>();
         services.AddScoped<IPostCommitEventRelay<InstanceSubCanceledEvent>, InstanceSubCanceledRelay>();

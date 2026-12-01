@@ -316,7 +316,10 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 ## SubFlow Lifecycle
 
 - **A state starts a SubFlow, only a SubFlow:** `state.subFlow.type` must be `S`
-  (`WorkflowValidator.ValidateStateSubFlowType`). A `P` is started only by `SubProcessTask` (`TaskType.SubProcess = 14`).
+  (`WorkflowValidator.ValidateStateSubFlowType`). A `P` is started only by `SubProcessTask` (`TaskType.SubProcess = 14`),
+  which records the `P` correlation BEFORE the start (`ISubProcessCorrelationRecorder`: record → start → pin, or withdraw
+  on a failed start). Never move the write after the start: a child can end inside it, and across domains that end has
+  one delivery (#1259).
 - `Instance.HasActiveSubFlow`, `Instance.Subflow`, `Instance.AddCorrelation` and
   `HasActiveCorrelationForSameState` read `S` only — correct, not narrow; do not widen them to `P`.
 - `S`: completion → output mapping → `ResumePipelineAsync` from `ClearBusyOnResumeStep` (79).

@@ -41,7 +41,7 @@ namespace BBT.Workflow.Application.Tests.Tasks.Invocation;
 /// leaf dependencies from OTHER modules stood in with NSubstitute fakes exactly as this repo's own
 /// unit tests do (<see cref="DaprClient"/>, <see cref="ICorrelationIdProvider"/>,
 /// <see cref="IComponentCacheStore"/>, <see cref="IInstanceTaskRepository"/>,
-/// <see cref="IInstanceRepository"/>, <see cref="IUnitOfWorkManager"/>,
+/// <see cref="IInstanceRepository"/>, <see cref="IInstanceCorrelationRepository"/>, <see cref="IUnitOfWorkManager"/>,
 /// <see cref="INotificationChannelResolver"/>, <see cref="IRuntimeInfoProvider"/>) purely so the
 /// graph is fully resolvable — none of them participates in the cycle this test guards against.
 /// <para/>
@@ -122,6 +122,8 @@ public sealed class TaskInvocationDiRegistrationTests
         services.AddSingleton(Substitute.For<IComponentCacheStore>());
         services.AddScoped(_ => Substitute.For<IInstanceTaskRepository>());
         services.AddScoped(_ => Substitute.For<IInstanceRepository>());
+        // The SubProcess executor's correlation recorder (registered by AddTaskHandlers) writes through it.
+        services.AddScoped(_ => Substitute.For<IInstanceCorrelationRepository>());
         services.AddScoped(_ => Substitute.For<IInstanceTransitionRepository>());
         services.AddScoped(_ => Substitute.For<IInstanceDataWriteService>());
         services.AddSingleton(Substitute.For<IUnitOfWorkManager>());
