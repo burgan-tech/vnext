@@ -1,6 +1,6 @@
 ---
 product: vnext-forge
-milestone: v0.0.107
+milestone: v0.0.108
 status: pending
 ---
 
@@ -8,8 +8,8 @@ status: pending
 
 ## Context
 
-- vNext PR: the vnext#1259 PR (branch `1259-enhancement-re-evaluate-parent-auto-transitions-on-subprocess-end`)
-- Milestone: v0.0.107
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1384 (issue vnext#1259)
+- Milestone: v0.0.108
 - Issue: <https://github.com/burgan-tech/vnext/issues/1259>
 
 ## What changed in the runtime
