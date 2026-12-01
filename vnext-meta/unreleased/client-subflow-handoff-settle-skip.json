@@ -1,7 +1,0 @@
-{
-  "releaseNote": {
-    "summary": "A sync request entering a SubFlow no longer locks after its commit: its response status matches the rest of the body, and it no longer answers 409 for committed work.",
-    "breaking": false,
-    "docs": []
-  }
-}
