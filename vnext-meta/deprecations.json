@@ -252,6 +252,61 @@
       "replacement": "Add a rule-less fallback entry as the last inputSchema entry to keep accepting unmatched callers",
       "severity": "warning",
       "message": "A rule-based inputSchema whose entries all carry a rule and none match now rejects the request with 400 Function:800006; it used to skip validation."
+    },
+    {
+      "id": "workflow-db-context-background-jobs",
+      "type": "api",
+      "component": "runtime",
+      "path": "BBT.Workflow.Infrastructure: WorkflowDbContext.BackgroundJobs",
+      "deprecatedSince": "0.0.65",
+      "removedAt": null,
+      "replacement": "MessagingDbContext.BackgroundJobs (sys_queues schema)",
+      "severity": "info",
+      "message": "Background jobs moved to MessagingDbContext (sys_queues); the WorkflowDbContext.BackgroundJobs DbSet is kept only for backward compatibility and is marked [Obsolete]. Internal host API: the assembly is not shipped as a NuGet package, so no domain package or tool is affected; listed so the [Obsolete] marker has a removal record."
+    },
+    {
+      "id": "npgsql-distributed-lock-release-by-resource-id",
+      "type": "api",
+      "component": "runtime",
+      "path": "BBT.Workflow.Infrastructure: NpgsqlDistributedLockService.ReleaseLockAsync(resourceId)",
+      "deprecatedSince": "0.0.71",
+      "removedAt": null,
+      "replacement": "IDistributedLockHandle.ReleaseAsync(), or dispose the handle returned by TryAcquireLockAsync",
+      "severity": "info",
+      "message": "ReleaseLockAsync(resourceId) cannot identify the lock owner, so for the Postgres lock provider it is a no-op that logs a warning and returns false; release through the handle returned by TryAcquireLockAsync. Internal host API: the assembly is not shipped as a NuGet package, so no domain package or tool is affected; listed so the [Obsolete] marker has a removal record."
+    },
+    {
+      "id": "add-resource-lock-store-name-overload",
+      "type": "api",
+      "component": "runtime",
+      "path": "BBT.Workflow.HttpApi.Shared: AddResourceLock(IServiceCollection, string lockStoreName)",
+      "deprecatedSince": "0.0.106",
+      "removedAt": null,
+      "replacement": "AddResourceLock(services, configuration, lockStoreName)",
+      "severity": "info",
+      "message": "The configuration-less overload registers only the Dapr resource lock and cannot select the Postgres lease provider (ResourceLock:Provider=postgres); it is kept so an outside caller still compiles. Internal host API: the assembly is not shipped as a NuGet package, so no domain package or tool is affected; listed so the [Obsolete] marker has a removal record."
+    },
+    {
+      "id": "task-mapping-dynamic-expresso-location",
+      "type": "behavior",
+      "component": "task",
+      "path": "onExecuteTask.mapping.location",
+      "deprecatedSince": "0.0.107",
+      "removedAt": null,
+      "replacement": "Use the declarative input and output blocks (select, into, set) for expression-based mappings, or label the C# mapping script with its file location",
+      "severity": "warning",
+      "message": "The dynamicExpresso location on a task binding's mapping is ignored: the mapping runs as a C# IMapping script, as it always has (an empty one is a no-op). Publish now reports a warning for it; behaviour is unchanged."
+    },
+    {
+      "id": "value-slot-dynamic-expresso-csharp-script",
+      "type": "behavior",
+      "component": "workflow",
+      "path": "transitions[].timer.location",
+      "deprecatedSince": "0.0.107",
+      "removedAt": null,
+      "replacement": "Rewrite the script as a Dynamic Expresso expression, or label the C# script with its file location",
+      "severity": "warning",
+      "message": "A C# script labelled location dynamicExpresso in a transition timer, workflow or SubFlow-override timeout mapping, agent prompt, agent decision mapping or resource-lock keyExpression is now evaluated as an expression first; when that fails it still runs as C# (warning 10274, 10283 for a lock key). The fallback will be removed in a later release."
     }
   ]
 }

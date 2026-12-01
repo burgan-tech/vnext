@@ -1,5 +1,10 @@
 {
   "versions": {
+    "0.0.107": {
+      "schemaVersion": "0.0.62",
+      "releasedAt": "2026-11-30",
+      "releaseNotes": "https://burgan-tech.github.io/vnext-docs/blog/release-v0-0-107"
+    },
     "0.0.106": {
       "schemaVersion": "0.0.61",
       "releasedAt": "2026-11-13",

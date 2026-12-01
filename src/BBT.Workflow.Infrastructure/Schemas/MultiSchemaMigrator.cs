@@ -57,9 +57,10 @@ public sealed class MultiSchemaMigrator<TContext>(
                 // Data migrations over large tables outlive Npgsql's 30 s default (SchemaMigration section).
                 npgsql.CommandTimeout(options.Value.CommandTimeoutSeconds);
             })
-            // SchemaAwareModelCacheKeyFactory produces a different compiled model per schema,
-            // so EF Core's snapshot-diff check always sees a "mismatch". This is by design —
-            // suppress the warning for the isolated migration context.
+            // This hand-built context carries no Aether schema-placeholder extension, so its model
+            // keeps the schema in its table mappings (one model per schema, unlike the shared
+            // runtime model) and EF Core's snapshot-diff check always sees a "mismatch". This is by
+            // design — suppress the warning for the isolated migration context.
             .ConfigureWarnings(w => w.Ignore(RelationalEventId.PendingModelChangesWarning));
         optionsBuilder.ReplaceService<IMigrationsSqlGenerator, MultiSchemaNpgsqlMigrationsSqlGenerator>();
 

@@ -285,6 +285,33 @@ public static class TelemetryConstants
         /// Subflow instance ID for subflow/subprocess correlation in traces and logs.
         /// </summary>
         public const string SubflowInstanceId = "vnext.subflow.instance.id";
+
+        /// <summary>
+        /// The sub-item's notification counter carried by a <c>sub:state-changed</c> delivery
+        /// (<c>SubFlow.StateChange</c>); 0 means the publisher did not report one. The creation-time
+        /// notification is the sub-item's first.
+        /// </summary>
+        public const string SubflowNotificationSeq = "vnext.subflow.notification_seq";
+
+        /// <summary>
+        /// How a <c>sub:state-changed</c> reached <c>SubflowStateService</c>: <c>relay</c> (post-commit,
+        /// in-process), <c>inbox</c> (outbox → broker → Inbox handler) or <c>start-response</c> (a
+        /// cross-domain child's creation state read off its start response by the parent).
+        /// </summary>
+        public const string SubflowDelivery = "vnext.subflow.delivery";
+
+        /// <summary>
+        /// Set on <c>SubFlow.Start</c> when the parent applies the creation state its cross-domain child
+        /// reported on the start response — the child published nothing after it, so nothing else reaches
+        /// this parent.
+        /// </summary>
+        public const string SubflowCreationStateFromResponse = "vnext.subflow.creation_state_from_response";
+
+        /// <summary>
+        /// When the child published the <c>sub:state-changed</c> (its <c>ChangedAt</c>, ISO 8601 UTC):
+        /// the span start minus this is the delivery latency.
+        /// </summary>
+        public const string SubflowChangedAt = "vnext.subflow.changed_at";
         /// <summary>
         /// Number of request headers carried from the settled SubFlow child that the parent resume
         /// context received (count only, never names or values).
@@ -524,6 +551,13 @@ public static class TelemetryConstants
         /// Only ever <c>true</c>; absent on every other acquisition.
         /// </summary>
         public const string LockWaitAbandoned = "vnext.lock.wait_abandoned";
+
+        /// <summary>
+        /// Attempts a bounded-wait chain-lock acquire made (1 = first try). Stamped on every
+        /// <c>Lock.Acquire</c> of <c>TransitionLockScopeFactory</c>, acquired or not; an attempt count equal
+        /// to the configured maximum with <see cref="LockAcquired"/> false is a retry exhaustion.
+        /// </summary>
+        public const string LockAttempts = "vnext.lock.attempts";
 
         /// <summary>Lease seconds requested for the status lock.</summary>
         public const string LockLeaseSeconds = "vnext.lock.lease_seconds";

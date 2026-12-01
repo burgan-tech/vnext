@@ -82,6 +82,13 @@ public record SubFlowStateChangedInput
     public bool IsBackupDelivery { get; init; }
 
     /// <summary>
+    /// True when the parent applies the notification its cross-domain child reported on its start
+    /// response (<c>StartInstanceOutput.SubState</c>), because the outbox copy cannot reach it. Telemetry
+    /// only (<c>vnext.subflow.delivery = start-response</c>); the apply path is the relay's.
+    /// </summary>
+    public bool IsStartResponseDelivery { get; init; }
+
+    /// <summary>
     /// Lane anchor of the child that published the change — see
     /// <c>ILaneAwareDistributedEvent.TraceRoot</c>. Internal-only, never read from a request header:
     /// a caller-supplied anchor would let anyone graft spans onto an unrelated trace.

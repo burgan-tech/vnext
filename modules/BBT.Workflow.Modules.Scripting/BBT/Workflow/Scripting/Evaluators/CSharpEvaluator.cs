@@ -66,6 +66,21 @@ public class CSharpEvaluator : IEvaluator
     private readonly ConcurrentDictionary<string, Lazy<Task<CompiledScript>>> _typeCache = new();
 
     /// <summary>
+    /// Compiled script assemblies indexed by source + profile, WITHOUT the target type.
+    ///
+    /// The target type only selects a class from the compiled assembly (<see cref="SelectType{T}"/>);
+    /// it never changes what Roslyn emits. Keying the emit by it compiled the same source twice when
+    /// two call sites asked for different targets — a SubFlow state's mapping is compiled as
+    /// <c>ISubFlowMapping</c> when the child starts and as <c>object</c> when it completes. Both
+    /// targets now share one emit and one loaded assembly, and each still picks its class by the
+    /// unchanged rule, so the instance a caller receives is the same as before.
+    ///
+    /// Same single-flight and poisoned-entry eviction as <see cref="_typeCache"/>, same lifetime: the
+    /// load context, part of the profile, keeps assemblies of different helper sets apart.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, Lazy<Task<LoadedScriptAssembly>>> _assemblyCache = new();
+
+    /// <summary>
     /// Cached metadata references - created once and reused for all compilations.
     /// </summary>
     private static readonly Lazy<IReadOnlyList<MetadataReference>> DefaultMetadataReferences = new(
@@ -100,7 +115,7 @@ public class CSharpEvaluator : IEvaluator
     /// Deliberately <c>static</c>, not per-instance: two <see cref="CSharpEvaluator"/> instances that
     /// share one <see cref="AssemblyLoadContext"/> (the production shape — the evaluator is a
     /// singleton, but tests construct several against one context) must agree on that context's scope
-    /// id, or the reuse path in <see cref="CompileAndLoad{T}"/> derives two different cache keys for
+    /// id, or the reuse path in <see cref="CompileAndLoad"/> derives two different cache keys for
     /// the same compilation and silently loads a second copy instead of reusing the first. Scope it to
     /// an instance and <c>CSharpEvaluatorConcurrencyTests.CompileToInstanceAsync_WhenAssemblyAlreadyLoadedInContext_ShouldReuseItInsteadOfThrowing</c>
     /// passes vacuously — each evaluator gets its own scope id, the two never agree, and the test can no
@@ -118,11 +133,11 @@ public class CSharpEvaluator : IEvaluator
     private long _compileInvocationCount;
 
     /// <summary>
-    /// Test-only observability seam: counts actual calls into <see cref="CompileAndLoad{T}"/> — the
+    /// Test-only observability seam: counts actual calls into <see cref="CompileAndLoad"/> — the
     /// Roslyn emit path — regardless of what the cache or the load context end up holding afterwards.
     /// <see cref="CachedTypeCount"/> and the compiled <see cref="Type"/> identity of a result cannot
     /// distinguish "compiled once" from "compiled N times but the last write won" once the assembly
-    /// reuse in <see cref="CompileAndLoad{T}"/> is in play: N redundant concurrent compiles into a
+    /// reuse in <see cref="CompileAndLoad"/> is in play: N redundant concurrent compiles into a
     /// shared context can all resolve to the very same reused assembly without throwing, so those
     /// signals go green even if the <c>Lazy</c> de-duplication in <see cref="CompileToInstanceAsync{T}"/>
     /// regressed away. This counter is the only signal that is not fooled by that.
@@ -196,7 +211,6 @@ public class CSharpEvaluator : IEvaluator
         // compiledHere is set in the synchronous part (under the Lazy's publication lock, so it is
         // written before any awaiter can observe the task); the timer runs inside the task body.
         var compiledHere = false;
-        var compileDuration = TimeSpan.Zero;
         // ReSharper disable once InlineTemporaryVariable — see EvaluatorCompilation.Waited: reaching
         // the slow path at all means this caller did not find a completed entry, so a caller that did
         // NOT compile here necessarily awaited (or raced) someone else's in-flight compile.
@@ -208,12 +222,12 @@ public class CSharpEvaluator : IEvaluator
                 // the thread that happened to materialise the Lazy (often a request thread mid-
                 // pipeline). Waiters await the same task instead of blocking in Lazy.Value — that
                 // blocking is what starved the thread pool during cold bursts.
-                return Task.Run(() =>
+                return Task.Run(async () =>
                 {
-                    var compileTimerStartTimestamp = Stopwatch.GetTimestamp();
-                    var result = CompileAndLoad<T>(code, cacheKey, extraReferences, usingDirectives, sandboxGrant, loadContext);
-                    compileDuration = Stopwatch.GetElapsedTime(compileTimerStartTimestamp);
-                    return result;
+                    var loaded = await GetOrLoadAssemblyAsync(
+                        code, extraReferences, usingDirectives, sandboxGrant, loadContext).ConfigureAwait(false);
+                    return new CompiledScript(
+                        loaded.Assembly.Context, SelectType<T>(loaded.Assembly.Assembly), loaded.Emitted, loaded.Duration);
                 });
             },
             LazyThreadSafetyMode.ExecutionAndPublication));
@@ -233,9 +247,54 @@ public class CSharpEvaluator : IEvaluator
             throw;
         }
 
+        // Compiled reports a Roslyn emit, as before: a target type served from an assembly another target
+        // already emitted is not a compile.
+        var emittedHere = compiledHere && compiled.Emitted;
         return new EvaluatorCompilation<T>(
-            CreateAndInjectServices<T>(compiled.CompiledType, services), compiledHere, compileDuration,
+            CreateAndInjectServices<T>(compiled.CompiledType, services), emittedHere,
+            emittedHere ? compiled.EmitDuration : TimeSpan.Zero,
             Waited: !compiledHere);
+    }
+
+    /// <summary>
+    /// Returns the loaded assembly for this source and profile, emitting it on first use: async
+    /// single-flight per assembly key, faulted entries evicted (see <see cref="_assemblyCache"/>).
+    /// <c>Emitted</c> is true only for the call whose factory ran the emit.
+    /// </summary>
+    private async Task<(LoadedScriptAssembly Assembly, bool Emitted, TimeSpan Duration)> GetOrLoadAssemblyAsync(
+        string code,
+        IEnumerable<MetadataReference>? extraReferences,
+        IEnumerable<string>? usingDirectives,
+        IReadOnlyList<string>? sandboxGrant,
+        AssemblyLoadContext? loadContext)
+    {
+        var assemblyKey = ComputeAssemblyKey(code, BuildProfile(extraReferences, usingDirectives, sandboxGrant, loadContext));
+        var emitted = false;
+        var duration = TimeSpan.Zero;
+        var lazy = _assemblyCache.GetOrAdd(assemblyKey, _ => new Lazy<Task<LoadedScriptAssembly>>(
+            () =>
+            {
+                emitted = true;
+                return Task.Run(() =>
+                {
+                    var startTimestamp = Stopwatch.GetTimestamp();
+                    var loaded = CompileAndLoad(code, assemblyKey, extraReferences, usingDirectives, sandboxGrant, loadContext);
+                    duration = Stopwatch.GetElapsedTime(startTimestamp);
+                    return loaded;
+                });
+            },
+            LazyThreadSafetyMode.ExecutionAndPublication));
+
+        try
+        {
+            var loaded = await lazy.Value.ConfigureAwait(false);
+            return (loaded, emitted, duration);
+        }
+        catch
+        {
+            _assemblyCache.TryRemove(new KeyValuePair<string, Lazy<Task<LoadedScriptAssembly>>>(assemblyKey, lazy));
+            throw;
+        }
     }
 
     /// <inheritdoc />
@@ -293,9 +352,9 @@ public class CSharpEvaluator : IEvaluator
     /// caller waiting on the same <see cref="Lazy{T}"/>, so one caller disconnecting must not fail
     /// the compile the others are waiting on.
     /// </summary>
-    private CompiledScript CompileAndLoad<T>(
+    private LoadedScriptAssembly CompileAndLoad(
         string code,
-        string cacheKey,
+        string assemblyKey,
         IEnumerable<MetadataReference>? extraReferences,
         IEnumerable<string>? usingDirectives,
         IReadOnlyList<string>? sandboxGrant,
@@ -329,9 +388,9 @@ public class CSharpEvaluator : IEvaluator
             }
         }
 
-        // The WHOLE cache key, not a prefix: a later change reuses an already-loaded assembly by
+        // The WHOLE assembly key, not a prefix: a later change reuses an already-loaded assembly by
         // simple name, which is only exact if the name identifies the compilation uniquely.
-        var assemblyName = $"Script_{cacheKey}";
+        var assemblyName = $"Script_{assemblyKey}";
 
         var compilation = CreateCompilation(assemblyName, [syntaxTree], extraReferences, sandboxGrant);
 
@@ -381,22 +440,31 @@ public class CSharpEvaluator : IEvaluator
             }
         }
 
-        // Find the type that implements T
+        return new LoadedScriptAssembly(context, assembly);
+    }
+
+    /// <summary>
+    /// Picks the class a caller gets for target <typeparamref name="T"/>: the FIRST concrete type in
+    /// the assembly assignable to it. For <c>object</c> that is simply the first concrete type the
+    /// script declares, whichever interface it implements. Domain flows depend on exactly this choice,
+    /// so it must not change; sharing the assembly between targets only removes the second emit.
+    /// </summary>
+    private static Type SelectType<T>(Assembly assembly)
+    {
         var types = assembly.GetTypes();
         var matchedType = types.FirstOrDefault(t =>
             typeof(T).IsAssignableFrom(t) && !t.IsInterface && !t.IsAbstract);
 
         if (matchedType == null)
         {
-            // The assembly stays loaded in the shared context — consistent with _typeCache never
-            // evicting; a retry of the same source finds and reuses it via the scan above and fails
+            // The assembly stays loaded and cached — a retry of the same source reuses it and fails
             // with the same diagnostic.
             var available = string.Join(", ", types.Select(t => t.FullName));
             throw new InvalidOperationException(
                 $"No type implementing {typeof(T).FullName} found.\nAvailable types: {available}");
         }
 
-        return new CompiledScript(context, matchedType);
+        return matchedType;
     }
 
     /// <summary>
@@ -627,6 +695,17 @@ public class CSharpEvaluator : IEvaluator
     }
 
     /// <summary>
+    /// The key of a compiled assembly: the source and the <see cref="BuildProfile"/> result, without the
+    /// target type, which never changes the emitted assembly (see <see cref="_assemblyCache"/>).
+    /// </summary>
+    private static string ComputeAssemblyKey(string code, string profile)
+    {
+        var sourceHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(code)));
+        var material = string.Concat("assembly|", sourceHash, "|", profile);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
+    }
+
+    /// <summary>
     /// Generates a stable cache key from the code and configuration: the single source of truth for
     /// the raw-string compile path, composed from <see cref="BuildProfile"/> and
     /// <see cref="ComputeCacheKey"/> so it can never diverge from a caller's precomputed key.
@@ -667,6 +746,13 @@ public class CSharpEvaluator : IEvaluator
             .ToList();
     }
 
-    /// <summary>A compiled script type and the context its assembly was loaded into.</summary>
-    private readonly record struct CompiledScript(AssemblyLoadContext Context, Type CompiledType);
+    /// <summary>
+    /// A compiled script type and the context its assembly was loaded into. <c>Emitted</c> and
+    /// <c>EmitDuration</c> describe how the entry was created and are read only by the call that created it.
+    /// </summary>
+    private readonly record struct CompiledScript(
+        AssemblyLoadContext Context, Type CompiledType, bool Emitted, TimeSpan EmitDuration);
+
+    /// <summary>A compiled script assembly and the context it was loaded into.</summary>
+    private readonly record struct LoadedScriptAssembly(AssemblyLoadContext Context, Assembly Assembly);
 }

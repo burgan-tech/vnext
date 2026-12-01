@@ -41,6 +41,10 @@ public sealed class SubflowStateService(
             input.Domain,
             input.Flow,
             input.NewState);
+        activity?.SetTag(TelemetryConstants.TagNames.SubflowNotificationSeq, input.NotificationSeq);
+        activity?.SetTag(TelemetryConstants.TagNames.SubflowDelivery,
+            DeliveryPath(input));
+        activity?.SetTag(TelemetryConstants.TagNames.SubflowChangedAt, input.ChangedAt.ToUniversalTime().ToString("O"));
 
         using (logger.BeginScope(new Dictionary<string, object>
         {
@@ -304,6 +308,14 @@ public sealed class SubflowStateService(
         probe.EffectiveStateType == input.NewStateType &&
         probe.EffectiveStateSubType == input.NewStateSubType &&
         (InstanceStatus.TryFromCode(input.NewStatus) is not { } status || probe.EffectiveStatus.Equals(status));
+
+    // The `vnext.subflow.delivery` tag value: which path brought this notification.
+    private static string DeliveryPath(SubFlowStateChangedInput input)
+    {
+        if (input.IsStartResponseDelivery)
+            return "start-response";
+        return input.IsBackupDelivery ? "inbox" : "relay";
+    }
 
     // Truncates a DateTime to microsecond precision (removes sub-microsecond ticks).
     // PostgreSQL stores timestamps with microsecond precision; .NET DateTime uses 100ns ticks.
