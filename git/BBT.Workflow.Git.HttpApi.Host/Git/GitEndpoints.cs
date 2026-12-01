@@ -37,8 +37,11 @@ public static class GitEndpoints
         app.MapGet("/{domain}/revisions", ListRevisionsAsync);
         app.MapGet("/{domain}/revisions/latest", (string domain, HttpContext http, CancellationToken ct) => ManifestAsync(domain, null, http, ct));
         app.MapGet("/{domain}/revisions/{revision:int}", (string domain, int revision, HttpContext http, CancellationToken ct) => ManifestAsync(domain, revision, http, ct));
-        app.MapGet("/{domain}/revisions/{revision:int}/archive", ArchiveAsync);
-        app.MapGet("/{domain}/revisions/{revision:int}/files/{**path}", FileAsync);
+        app.MapGet("/{domain}/revisions/{revision:int}/archive", (string domain, int revision, HttpContext http, CancellationToken ct) => ArchiveAsync(domain, revision, http, ct));
+        app.MapGet("/{domain}/revisions/{revision:int}/files/{**path}", (string domain, int revision, string path, HttpContext http, CancellationToken ct) => FileAsync(domain, revision, path, http, ct));
+        // "latest" works wherever a revision number does, so a request needs no earlier answer.
+        app.MapGet("/{domain}/revisions/latest/archive", (string domain, HttpContext http, CancellationToken ct) => ArchiveAsync(domain, null, http, ct));
+        app.MapGet("/{domain}/revisions/latest/files/{**path}", (string domain, string path, HttpContext http, CancellationToken ct) => FileAsync(domain, null, path, http, ct));
         return app;
     }
 
@@ -245,11 +248,14 @@ public static class GitEndpoints
             : Results.Json(BuildManifest(domain, record, BaseUrl(http)), ManifestOptions);
     }
 
-    private static async Task<IResult> ArchiveAsync(string domain, int revision, HttpContext http, CancellationToken ct)
+    private static async Task<IResult> ArchiveAsync(string domain, int? revision, HttpContext http, CancellationToken ct)
     {
         var services = http.RequestServices;
         using var scope = EnterDomain(services, domain);
-        var record = await services.GetRequiredService<IGitHistoryStore>().GetAsync(services, revision, ct);
+        var history = services.GetRequiredService<IGitHistoryStore>();
+        var record = revision is null
+            ? await history.GetHeadAsync(services, ct)
+            : await history.GetAsync(services, revision.Value, ct);
         if (record is null)
             return Results.NotFound();
 
@@ -289,18 +295,19 @@ public static class GitEndpoints
         return Results.File(archive.ToArray(), "application/gzip", ArchiveName(domain, record.Revision));
     }
 
-    private static async Task<IResult> FileAsync(string domain, int revision, string path, HttpContext http, CancellationToken ct)
+    private static async Task<IResult> FileAsync(string domain, int? revision, string path, HttpContext http, CancellationToken ct)
     {
         var services = http.RequestServices;
         using var scope = EnterDomain(services, domain);
         var cache = services.GetRequiredService<GitRepositoryCache>();
 
         string repository;
+        GitPushRecord head;
         using (await cache.LockAsync(domain, ct))
-            (repository, _) = await cache.EnsureAsync(domain, services, ct);
+            (repository, head) = await cache.EnsureAsync(domain, services, ct);
 
         var shown = await services.GetRequiredService<GitCli>().RunAsync(
-            repository, ["cat-file", "blob", $"refs/tags/{GitRepositoryCache.TagOf(revision)}:{path}"],
+            repository, ["cat-file", "blob", $"refs/tags/{GitRepositoryCache.TagOf(revision ?? head.Revision)}:{path}"],
             allowFailure: true, cancellationToken: ct);
         return shown.ExitCode != 0
             ? Results.NotFound()

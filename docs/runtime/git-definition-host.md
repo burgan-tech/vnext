@@ -94,10 +94,26 @@ Every accepted push is a revision with a manifest and an archive; no npm package
 |---|---|
 | `GET /{domain}/revisions` | The revisions, newest first |
 | `GET /{domain}/revisions/latest`, `/{n}` | The manifest: commit, author, and every component with `version`, `hash`, `path`, `changed`, `level` (`none`/`patch`/`minor`/`major`/`new`), `reasons` |
+| `GET /{domain}/revisions/latest/archive`, `/latest/files/{path}` | The same two below, for the newest revision |
 | `GET /{domain}/revisions/{n}/archive` | `<domain>-runtime-rev-<n>.tgz`: `manifest.json` plus every component as the runtime loaded it (exact version, stored body) |
 | `GET /{domain}/revisions/{n}/files/{path}` | One file as committed at that revision |
 
 Each revision is also the read-only tag `release/rev-<n>`.
+
+## When the history is rebuilt
+
+Revisions and their tags are written once and never move, so a clone never conflicts with the server in
+normal use. The exception is a history that starts over or goes back: the database restored from a
+backup or copied from another environment, or the `$git-history` instance removed. The domain then
+numbers its revisions again and every existing clone is foreign to it:
+
+- `git pull` reports `refusing to merge unrelated histories`, or a conflicting `release/rev-<n>` tag
+  (the same name now names another commit);
+- a plain `git push` is rejected by the client itself (`fetch first`); a forced one reaches the host
+  and is refused with `unrelated history` and the instruction to clone again.
+
+There is nothing to repair in the old clone. **Clone again and re-apply the pending changes.** Nothing
+published is lost: the components live in the runtime, and a new baseline is generated from them.
 
 ## Running it
 

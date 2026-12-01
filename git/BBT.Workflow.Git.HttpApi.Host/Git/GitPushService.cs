@@ -85,7 +85,18 @@ public sealed class GitPushService(
             var fastForward = await git.RunAsync(quarantine, ["merge-base", "--is-ancestor", oldId, newId],
                 allowFailure: true, cancellationToken: cancellationToken);
             if (fastForward.ExitCode != 0)
-                return Refused("non-fast-forward", "History cannot be rewritten: the pushed commit must descend from the current main.");
+            {
+                // No common ancestor at all: the client's history is not this repository's. That is what a
+                // clone looks like after the domain's history was rebuilt (a restored database, a reset).
+                var related = await git.RunAsync(quarantine, ["merge-base", oldId, newId],
+                    allowFailure: true, cancellationToken: cancellationToken);
+                return related.ExitCode != 0
+                    ? Refused("unrelated history",
+                        "This clone does not belong to the current repository: the domain's git history was rebuilt",
+                        "(for example the database was restored). Clone again and re-apply your changes:",
+                        $"  git clone <url>/{domain}.git")
+                    : Refused("non-fast-forward", "History cannot be rewritten: the pushed commit must descend from the current main.");
+            }
 
             var (files, problems) = await ReadComponentsAsync(quarantine, newId, cancellationToken);
             var plan = await PlanAsync(domain, head, files, problems, cancellationToken);
