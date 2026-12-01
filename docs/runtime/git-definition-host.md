@@ -81,7 +81,8 @@ files can be moved.
    rewritten to the new version, and its component is published again in the same batch (it gets its
    own next patch). That component is now changed too, so whoever pins IT follows, until nothing moves.
    A pin to another line stays (the component went from `1.0` to `1.1`: `1.0.3` is still what was
-   asked for).
+   asked for), and so does a reference into another domain. A rewritten file is saved in the
+   repository's own formatting (two-space indent), whatever the author used.
 6. `PublishBatchAsync` validates all of them, then writes them and the history row in **one
    transaction**, then casts them into the component cache and runs the publish-completed hooks. One
    invalid component, or a failure while recording the revision, publishes nothing.

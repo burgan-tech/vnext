@@ -12,6 +12,7 @@ external side effects do not collapse into one service boundary.
 | --- | --- | --- |
 | Orchestration host | `orchestration/BBT.Workflow.Orchestration.HttpApi.Host` | Public workflow API, definitions, instances, transitions, functions, subflow coordination. |
 | Execution host | `execution/BBT.Workflow.Execution.HttpApi.Host` | Stateless task invocation endpoint used by Orchestration through Dapr service invocation. |
+| Git definition host | `git/BBT.Workflow.Git.HttpApi.Host` | Optional. Serves a domain's loaded components as a git repository and publishes a push as new component versions ([git-definition-host](../runtime/git-definition-host.md)). Runs no flows. |
 | Domain | `src/BBT.Workflow.Domain` | Aggregates, value objects, domain events, validation contracts, workflow definitions. |
 | Application | `src/BBT.Workflow.Application` | Use cases, DTOs, transition pipeline, task executors, query services. |
 | Infrastructure | `src/BBT.Workflow.Infrastructure` | EF Core repositories, Dapr integration, routing gateways and remote app services. |

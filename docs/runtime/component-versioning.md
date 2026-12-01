@@ -42,6 +42,10 @@ or stamp one.
   package therefore leaves every component whose version is already published as it is; the job result
   lists them under `existing`. **A changed component needs a raised version to take effect** — the
   package version no longer makes a re-shipped component a new version.
+- The [git definition host](git-definition-host.md) is the one place that assigns a version: a file
+  there names a line (`1.0`) and a push publishes the next patch of it, through the same rule
+  (`PublishBatchAsync` receives exact versions). It also moves a pinned reference to the new patch of
+  the component it pins; nothing else in the runtime rewrites a reference.
 
 ## Migration from the package-stamped format
 
@@ -73,6 +77,15 @@ Runbook, per environment:
 5. Replace package-stamped versions anywhere outside the database: component references in other
    domains, client requests, default-version pointers written by pipelines.
 6. Start the runtime.
+
+**Outside this repository.** Whatever publishes a stamped version stops working against this runtime
+and has to publish the file's own version instead:
+
+- `VNext.Testing.Sdk` up to 0.0.6 (`LocalDomainPublisher`, repo vnext-integration-test) rewrites every
+  version to `{v}-pkg.{package}+{domain}`; the publish is refused with `App:900008`, so the
+  vnext-example integration tests cannot load their components until the SDK is released without it.
+- vnext-example asserts stamped versions in places (`VersionPinLab`, the `RowSecurityLab` golden files)
+  and its lab notes describe the stamp.
 
 A `-pkg` row that the migration has not converted is not read as before: the suffix parses as a
 pre-release, so the row sorts below its release and is reachable only by its verbatim spelling.

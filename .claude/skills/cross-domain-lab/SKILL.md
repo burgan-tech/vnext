@@ -40,8 +40,11 @@ and §7. Port offsets and the domain runbook are in `docs/runtime/local-environm
      the mapping via `SetInstance/SetKey/SetFilterSpec`. SubFlow: `stateType:4`,
      `subFlow.process.domain:"partner"`.
    - `LocalDomainPublisher.ReplaceDomain` does not enter `config`/`process` keys, so `partner`
-     references survive; `version` becomes `{v}-pkg.{cfg.version}+{domain}` everywhere (prefix
-     resolution still finds a `1.0.0` reference).
+     references survive. **`VNext.Testing.Sdk` up to 0.0.6 also rewrites every `version` to
+     `{v}-pkg.{cfg.version}+{domain}`; a runtime without the `-pkg` format refuses that publish
+     (`App:900008`, `docs/runtime/component-versioning.md`).** Such a runtime needs an SDK release that
+     publishes the file's own version; until then the fixture's publish fails — report it, do not
+     work around it in the test.
    - after writing `.csx`, run `python3 labs/cross-domain/encode-scripts.py <folders>` — the runtime
      compiles from `code`, not from `location` (without the VS Code extension `code` stays empty).
    - reference implementation: `core/{Tasks,Workflows}/cross-domain-lab/`, `partner/`,

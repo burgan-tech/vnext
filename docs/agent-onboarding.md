@@ -122,6 +122,8 @@ every skill/agent `description`. Keep them lean:
 | Subflow start / forward / resume | [architecture/subflow-execution.md](architecture/subflow-execution.md) |
 | `cancel` / `updateData` / `exit` | [domain/well-known-transitions.md](domain/well-known-transitions.md) |
 | Distributed events | [runtime/event-publish-modes.md](runtime/event-publish-modes.md); contracts in `src/BBT.Workflow.Events.Contracts/`; handlers in `workers/BBT.Workflow.Workers.Inbox/Handlers/` |
+| Component version format, exact vs floating, publish rule | [runtime/component-versioning.md](runtime/component-versioning.md); `InstanceDataVersionComparer.cs` |
+| Updating components with `git push` (patch assignment, pins, revisions) | [runtime/git-definition-host.md](runtime/git-definition-host.md); `git/BBT.Workflow.Git.HttpApi.Host/Git/GitPushService.cs`, `RepositoryLayout.cs` |
 | Task type numbers | `src/BBT.Workflow.Domain/Definitions/Tasks/TaskEnums.cs` (`CacheAside = 18`, `GetInstance = 19`, `FanOut = 21`, `Python = 23`) |
 | Instance load / includes | `EfCoreInstanceRepository.WithDetailsAsync()` — latest-only is gated by `WorkflowExecution:LatestOnlyInstanceLoading`; `GetResultAsync(includeDetails: false)` is lean |
 | Hosts / ports | Orchestration `4201`, Execution `4202`; Inbox `4501`, Outbox `4401` (core). Other domains run at `base + offset`, or co-hosted on one host set (`up <primary> --with …`, [multi-domain hosting](runtime/multi-domain-hosting.md)); what is running right now, with ports, app-ids and database: `ai-docs/local-environments/<domain>.md` (git-ignored, written by `etc/docker/run-docker.sh up`) |
