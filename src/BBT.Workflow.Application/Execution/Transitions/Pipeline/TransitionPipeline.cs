@@ -178,6 +178,7 @@ public class TransitionPipeline
         context.EnqueueContinuations = workflowContext.EnqueueContinuations;
         context.IsPreReserved = workflowContext.IsPreReserved;
         context.SubflowChainReserved = workflowContext.SubflowChainReserved;
+        context.InitialDataPersisted = workflowContext.InitialDataPersisted;
         // Exactly FileAdmission's skip condition (whatever the profile), taken while the instance is still as
         // the request found it: when it holds, context.Data is never swapped here, so the caller's sync response
         // reads no hop input (a workflow output block's `input` is null, never inline file bytes).

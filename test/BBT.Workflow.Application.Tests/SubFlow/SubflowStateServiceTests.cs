@@ -12,6 +12,7 @@ using BBT.Workflow.Execution.Pipeline;
 using BBT.Workflow.Execution.PostCommit.Relay;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Instances.Events;
+using BBT.Workflow.Logging;
 using BBT.Workflow.SubFlow;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -147,6 +148,47 @@ public sealed class SubflowStateServiceTests
         _lockScopeFactory.Verify(
             x => x.AcquireAsync(expected, It.IsAny<LockAcquireWait>(), It.IsAny<CancellationToken>()),
             Times.Once);
+    }
+
+    /// <summary>
+    /// The span tags that tell which notification holds the per-sub-item lock and how it arrived: the
+    /// sub-item's notification seq, the delivery path and the child's publish time.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "relay", false)]
+    [InlineData(true, "inbox", false)]
+    [InlineData(false, "start-response", true)]
+    public async Task Tags_The_Span_With_Seq_Delivery_And_Publish_Time(bool backup, string delivery, bool startResponse)
+    {
+        var parent = CreateParent(out var subInstanceId);
+        Loads(parent, subInstanceId);
+        var changedAt = new DateTime(2026, 11, 29, 6, 0, 0, 123, DateTimeKind.Utc);
+        var stopped = new List<System.Diagnostics.Activity>();
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            // The constant, not SubFlowActivityHelper.ActivitySource.Name: when this test is the first to
+            // touch the helper, its static initializer creates the source, which asks this listener —
+            // reading the field there re-enters the initializer and throws TypeInitializationException.
+            ShouldListenTo = s => s.Name == TelemetryConstants.ActivitySources.SubFlow,
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
+                System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = a => { lock (stopped) stopped.Add(a); }
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+        await CreateSut().UpdateParentStateAsync(
+            Input(parent.Id, subInstanceId, changedAt) with
+            {
+                NotificationSeq = 1, IsBackupDelivery = backup, IsStartResponseDelivery = startResponse
+            });
+
+        System.Diagnostics.Activity span;
+        lock (stopped)
+            span = stopped.Single(a =>
+                a.GetTagItem(TelemetryConstants.TagNames.SubflowInstanceId) is Guid id && id == subInstanceId);
+        span.GetTagItem(TelemetryConstants.TagNames.SubflowNotificationSeq).ShouldBe(1L);
+        span.GetTagItem(TelemetryConstants.TagNames.SubflowDelivery).ShouldBe(delivery);
+        span.GetTagItem(TelemetryConstants.TagNames.SubflowChangedAt).ShouldBe("2026-11-29T06:00:00.1230000Z");
     }
 
     [Fact]
