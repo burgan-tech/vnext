@@ -76,6 +76,11 @@ files can be moved.
    transaction**, then casts them into the component cache and runs the publish-completed hooks. One
    invalid component, or a failure while recording the revision, publishes nothing.
 
+The push answers when the components are stored and cast into the shared cache. Another host
+(Orchestration, Execution) sees the new versions within its `ComponentCache:GenerationMemoSeconds`
+window (5 seconds as shipped, see [Component Cache Generation Memo](component-cache-generation-memo.md)):
+a flow started in the first seconds after a push can still get the previous patch.
+
 The client sees the outcome as `remote:` lines:
 
 ```
