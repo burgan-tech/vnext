@@ -336,6 +336,30 @@ public static class RepositoryLayout
         return missing;
     }
 
+    /// <summary>
+    /// Hash of what a push publishes for an existing component: its body and its tags (as a set).
+    /// Two files with the same hash publish nothing new. <c>flowVersion</c> is left out: it is fixed
+    /// when the component is first published.
+    /// </summary>
+    public static string HashOf(JsonNode? attributes, IEnumerable<string> tags) =>
+        Hash(new JsonObject
+        {
+            ["attributes"] = attributes?.DeepClone(),
+            ["tags"] = new JsonArray(tags.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)
+                .Select(t => (JsonNode?)JsonValue.Create(t)).ToArray())
+        });
+
+    /// <summary>Describes a change of tags the way <see cref="DescribeChanges"/> does for a body.</summary>
+    public static List<string> DescribeTagChanges(IEnumerable<string> beforeTags, IEnumerable<string> afterTags)
+    {
+        var (before, after) = (beforeTags.ToHashSet(StringComparer.Ordinal), afterTags.ToHashSet(StringComparer.Ordinal));
+        return
+        [
+            .. after.Except(before).Order(StringComparer.Ordinal).Select(t => $"tags: \"{t}\" added"),
+            .. before.Except(after).Order(StringComparer.Ordinal).Select(t => $"tags: \"{t}\" removed")
+        ];
+    }
+
     /// <summary>SHA-256 (hex) of <paramref name="node"/> in canonical form: sorted keys, no whitespace.</summary>
     public static string Hash(JsonNode? node)
     {

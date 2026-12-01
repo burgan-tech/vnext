@@ -189,15 +189,15 @@ public sealed class GitRepositoryCache(
                     var (path, component) = (placed.Key, placed.Value);
                     // Hash what a push will read back from these very files (scripts embedded again),
                     // so an untouched component compares equal on the first push.
-                    var attributes = RepositoryLayout.ParseFile(path, files[path], files.GetValueOrDefault).Component?.Attributes
-                                     ?? throw new InvalidOperationException($"The generated file {path} does not read back as a component.");
+                    var parsed = RepositoryLayout.ParseFile(path, files[path], files.GetValueOrDefault).Component
+                                 ?? throw new InvalidOperationException($"The generated file {path} does not read back as a component.");
                     return new GitRevisionComponent
                     {
                         Type = RepositoryLayout.TypeOf(component.Flow),
                         Flow = component.Flow,
                         Key = component.Key,
                         Version = component.Version,
-                        Hash = RepositoryLayout.Hash(attributes),
+                        Hash = RepositoryLayout.HashOf(parsed.Attributes, parsed.Tags),
                         Path = path,
                         Changed = false,
                         Level = "none",

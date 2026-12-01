@@ -270,12 +270,25 @@ public sealed class GitPushService(
             if (!string.Equals(file.Domain, domain, StringComparison.Ordinal))
                 problems.Add($"{file.Path}: \"domain\" is \"{file.Domain}\", this repository is \"{domain}\"");
 
-            var hash = RepositoryLayout.Hash(file.Attributes);
+            var hash = RepositoryLayout.HashOf(file.Attributes, file.Tags);
             previous.TryGetValue(file.Identity, out var before);
             var sameLine = before is not null
                            && InstanceDataVersionComparer.GetMajorMinor(before.Version) == file.Line;
 
-            if (before is not null && sameLine && before.Hash == hash)
+            // A revision recorded before tags were part of the hash holds a body-only
+            // hash: when the body still matches it, decide on the tags the runtime stores.
+            var unchanged = before is not null && sameLine && before.Hash == hash;
+            if (!unchanged && before is not null && sameLine && before.Hash == RepositoryLayout.Hash(file.Attributes))
+            {
+                using (schema.Change(file.Flow))
+                {
+                    var loaded = (await repository.FindActiveDataAsync(file.Key, before.Version, cancellationToken))?.Instance;
+                    unchanged = loaded is not null
+                                && RepositoryLayout.HashOf(file.Attributes, loaded.Tags) == hash;
+                }
+            }
+
+            if (unchanged)
             {
                 components.Add(new GitRevisionComponent
                 {
@@ -287,11 +300,17 @@ public sealed class GitPushService(
 
             List<string> stored;
             string? beforeJson = null;
+            List<string>? envelope = null;
             using (schema.Change(file.Flow))
             {
                 stored = await repository.GetActiveVersionsByKeyAsync(file.Key, cancellationToken);
                 if (before is not null)
-                    beforeJson = (await repository.FindActiveDataAsync(file.Key, before.Version, cancellationToken))?.InstanceData?.Data.Json;
+                {
+                    var found = await repository.FindActiveDataAsync(file.Key, before.Version, cancellationToken);
+                    beforeJson = found?.InstanceData?.Data.Json;
+                    if (found is not null)
+                        envelope = RepositoryLayout.DescribeTagChanges(found.Instance.Tags, file.Tags);
+                }
             }
 
             var known = assigned.TryGetValue($"{file.Flow}/{file.Key}", out var taken) ? stored.Concat(taken) : stored;
@@ -304,6 +323,9 @@ public sealed class GitPushService(
                 var beforeNode = System.Text.Json.Nodes.JsonNode.Parse(beforeJson);
                 reasons = RepositoryLayout.DescribeChanges(beforeNode, file.Attributes);
             }
+
+            if (envelope is { Count: > 0 })
+                reasons = [.. envelope, .. reasons ?? []];
 
             var level = before is null
                 ? "new"
@@ -396,7 +418,7 @@ public sealed class GitPushService(
                     entry.Reasons = [.. entry.Reasons ?? [], .. reasons];
                 }
 
-                entry.Hash = RepositoryLayout.Hash(body);
+                entry.Hash = RepositoryLayout.HashOf(body, file.Tags);
                 item.Attributes = JsonSerializer.SerializeToElement(body);
                 moved = true;
             }

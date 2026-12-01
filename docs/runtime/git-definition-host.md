@@ -71,8 +71,10 @@ files can be moved.
 2. Every component file of the pushed commit is read. The push is refused, with every problem listed,
    when a file is malformed, names another domain, names a script file that does not exist, when two
    files define the same component, or when the file of a published component is gone.
-3. A component whose body hash equals the one at the head revision is unchanged: reformatting or
-   reordering members publishes nothing.
+3. A component whose hash equals the one at the head revision is unchanged. The hash covers what a
+   push publishes — `attributes` and `tags` (as a set) — so reformatting, reordering members or
+   reordering tags publishes nothing, while adding or removing a tag publishes a new patch.
+   `flowVersion` is not part of it: it is fixed when the component is first published.
 4. Every changed component gets the next patch of the line its file names
    (`InstanceDataVersionComparer.NextPatch`): `1.0` → `1.0.0`, then `1.0.1`, ... A new line starts at `.0`.
 5. **Pins follow.** Every file that pins a changed component at an exact version of the same line is

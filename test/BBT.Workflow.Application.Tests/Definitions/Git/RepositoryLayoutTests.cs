@@ -143,6 +143,21 @@ public sealed class RepositoryLayoutTests
     }
 
     [Fact]
+    public void A_tag_change_changes_the_component_hash_and_tag_order_does_not()
+    {
+        var body = JsonNode.Parse("""{"type":"7"}""");
+
+        RepositoryLayout.HashOf(body, ["a", "b"]).ShouldBe(RepositoryLayout.HashOf(body, ["b", "a", "a"]));
+        RepositoryLayout.HashOf(body, ["a", "b"]).ShouldNotBe(RepositoryLayout.HashOf(body, ["a", "b", "c"]));
+        RepositoryLayout.HashOf(body, ["a", "b"]).ShouldNotBe(RepositoryLayout.HashOf(body, ["a"]));
+        RepositoryLayout.HashOf(body, ["a"]).ShouldNotBe(RepositoryLayout.HashOf(JsonNode.Parse("""{"type":"8"}"""), ["a"]));
+
+        RepositoryLayout.DescribeTagChanges(["a", "b"], ["b", "c"])
+            .ShouldBe(["tags: \"c\" added", "tags: \"a\" removed"]);
+        RepositoryLayout.DescribeTagChanges(["a", "b"], ["b", "a"]).ShouldBeEmpty();
+    }
+
+    [Fact]
     public void The_hash_ignores_formatting_and_member_order_but_not_values_or_array_order()
     {
         var a = JsonNode.Parse("""{"x":1,"y":{"b":[1,2],"a":"ş"}}""");
