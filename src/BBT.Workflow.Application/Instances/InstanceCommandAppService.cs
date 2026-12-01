@@ -486,6 +486,38 @@ public sealed class InstanceCommandAppService(
     }
 
     /// <summary>
+    /// The run's committed instance when the sync response may be projected from it, else null (the enrichment
+    /// then reads the row). The post-commit settlement — the instance a hop that entered a SubFlow hands back —
+    /// loads the latest data row by the CALLER's mode (<c>PostCommitParentMutationService.NeedsLatestDataForSettle</c>),
+    /// not the effective one. A start or transition the definition forces to sync (<c>executionType: S</c>) for a
+    /// caller that sent <c>sync=false</c> therefore comes back without its data, and projecting it answered
+    /// 200 with no <c>attributes</c>. The settle rule cannot use the effective mode instead: jobs and inline
+    /// continuations also run with <c>Mode = Sync</c> and would all load a row nobody projects.
+    /// </summary>
+    internal static Instance? ReusableForResponse(Instance? pipelineInstance, ExecMode callerMode) =>
+        callerMode == ExecMode.Sync ? pipelineInstance : null;
+
+    /// <summary>
+    /// Whether the start hop may take the created instance instead of loading it
+    /// (<see cref="WorkflowExecutionContext.CreatedInstance"/>). Sync only: an async start's accept and its
+    /// job keep their own loads. Not for <c>history: none</c>: its creation buffers the payload in memory,
+    /// which a loaded instance would not carry, so the hop would see different data.
+    /// </summary>
+    internal static bool HandsCreatedInstanceToStartHop(Definitions.Workflow workflow, ExecMode mode) =>
+        mode == ExecMode.Sync && !workflow.SuppressesHistory;
+
+    /// <summary>
+    /// Whether <see cref="MapAndAppendInstanceDataAsync"/> stored the start payload exactly as the start hop will
+    /// carry it: there was a payload, the flow keeps history (a <c>history: none</c> creation writes no row), and the
+    /// start transition maps nothing, so the mapper handed the payload through unchanged. Only then is the hop's own
+    /// append a guaranteed no-op that may be skipped.
+    /// </summary>
+    internal static bool CreationStoredStartPayload(Definitions.Workflow workflow, StartInstanceInput input) =>
+        input.Instance.Attributes is not null
+        && !workflow.SuppressesHistory
+        && workflow.StartTransition is { HasDataMapping: false };
+
+    /// <summary>
     /// Step 4: Executes the start transition.
     /// Lock management is handled by TransitionPipeline for proper lifecycle scoping.
     /// Underlying service returns Result - unexpected exceptions propagate to middleware.
@@ -524,6 +556,7 @@ public sealed class InstanceCommandAppService(
         // persisted, which is earlier than any execution entry runs.
         context.ResolvedWorkflow = data.Workflow;
         context.PayloadSchemaValidated = true;
+        context.InitialDataPersisted = CreationStoredStartPayload(data.Workflow, input);
 
         // Creation is the reservation: a sub-item is persisted Busy at creation (IsSubItem seed
         // in CreateAndPrepareInstanceAsync), and this request — the one that just created the
@@ -532,6 +565,14 @@ public sealed class InstanceCommandAppService(
         // created Active and keep the normal reserve path. Applies uniformly to sync/async and
         // local/cross-domain subflow starts, since every start funnels through here.
         context.IsPreReserved = data.Instance.IsBusy;
+
+        // The sync start hop takes the instance this request has just committed instead of reading the
+        // row back (two SELECTs per start: the instance with its data row, and its correlations).
+        context.CreatedInstance = HandsCreatedInstanceToStartHop(data.Workflow, context.Mode) ? data.Instance : null;
+
+        // Exactly the requests that run the enrichment below, which re-reads the row: only they may take a
+        // skipped settlement's status from that read (TransitionRunner.IsSettleFreeClientHandoff).
+        context.ResponseRereadsInstance = context.Mode == ExecMode.Sync && !input.SuppressResponseEnrichment;
 
         // Execute transition - lock is managed by TransitionPipeline
         return workflowExecutionService
@@ -548,7 +589,13 @@ public sealed class InstanceCommandAppService(
                     // dispatched on) so the controller shapes 200 vs 202 by what actually ran, not the caller's
                     // sync query parameter (#1003). Authoritative here — the output may have been built by the
                     // post-commit settle path (subflow start), which does not carry it.
-                    ExecutedAsync = context.Mode == ExecMode.Async
+                    ExecutedAsync = context.Mode == ExecMode.Async,
+                    // The committed instance the run ended with — the settlement's own reload when the start
+                    // handed off to a SubFlow (loaded with its latest data for a sync caller precisely so the
+                    // response can be projected from it). Enrichment reuses it unless it is Busy, exactly as
+                    // on the transition path; dropping it here made every sync start read the row again.
+                    PipelineInstance = ReusableForResponse(transitionOutput.PipelineInstance, callerMode),
+                    StatusFromResponseRead = transitionOutput.StatusFromResponseRead
                 };
 
                 // A runtime-internal sync start (cross-domain sub start) skips the enrichment below but
@@ -556,7 +603,12 @@ public sealed class InstanceCommandAppService(
                 // already holds — the same snapshot Status came from, so the pair is consistent — and
                 // never off the database: this surface stays identity-only in cost.
                 if (context.Mode == ExecMode.Sync && input.SuppressResponseEnrichment)
+                {
                     ApplySyncState(startOutput, transitionOutput.PipelineInstance);
+                    // The child's latest sub:state-changed, for a parent in another domain whose copy
+                    // of it the child domain's Inbox drops (SubflowStarter applies it). Same snapshot.
+                    startOutput.SubState = SubStateSnapshot.From(transitionOutput.PipelineInstance);
+                }
 
                 return startOutput;
             })
@@ -869,12 +921,15 @@ public sealed class InstanceCommandAppService(
                 // status. A runtime-internal relay (SuppressResponseEnrichment) awaits the pipeline like any
                 // sync caller but takes the identity-only response — see TransitionInput.
                 if (context.Mode == ExecMode.Sync && !input.SuppressResponseEnrichment)
+                {
+                    output.PipelineInstance = ReusableForResponse(output.PipelineInstance, context.CallerMode);
                     return EnrichSyncOutputAsync(output, output.Id, workflowDefinition, input,
                         // The pipeline's hop input — the payload after the x-storage swap (FileAdmission writes the
                         // handles back to context.Data), never TransitionInput.Data, which keeps the inline bytes.
                         // A payload this instance did not admit (FileAdmission skipped it for the active SubFlow): no `input`.
                         hopInput: context.HopPayloadNotAdmitted ? null : context.Data?.Attributes,
                         cancellationToken);
+                }
                 output.Key = snapshot.Key;
                 // Identity-only relay that still ran sync: carry the state from the pipeline's own
                 // instance, no read (vnext#1182). Null when the pipeline answered from a ClientResponse.
@@ -948,6 +1003,8 @@ public sealed class InstanceCommandAppService(
             },
             IsReentry = false,
             IdentityOnlyResponse = input.SuppressResponseEnrichment,
+            // The requests whose response re-reads the row (see the start path).
+            ResponseRereadsInstance = effectiveMode == ExecMode.Sync && !input.SuppressResponseEnrichment,
 
             // A relayed subflow transition whose chain the accept already reserved re-enters as
             // the owner: admission classifies it OwnerReentry, so it neither 409s on the Busy the
@@ -1048,8 +1105,8 @@ public sealed class InstanceCommandAppService(
         // A Busy snapshot may be stale — a sync subflow completion resumes and finalizes the
         // parent in its own scope — so re-read as no-tracking (this scope may already track the
         // row with pre-resume values) to reflect the settled state. Also falls back to the DB
-        // read when PipelineInstance is not set (e.g. idempotent existing-instance path, and the
-        // start path, whose output never carries one).
+        // read when PipelineInstance is not set (e.g. the idempotent existing-instance path, which
+        // ran no pipeline).
         var pipelineInstance = (output as InstanceOutputBase)?.PipelineInstance;
         var reusePipelineInstance = pipelineInstance is not null && !pipelineInstance.Status.Equals(InstanceStatus.Busy);
         activity?.SetTag(TelemetryConstants.TagNames.EnrichSource, reusePipelineInstance ? "pipeline" : "reload");
@@ -1063,9 +1120,16 @@ public sealed class InstanceCommandAppService(
 
         if (output is InstanceOutputBase outputBase)
         {
+            // The run skipped a settlement that could not write (TransitionRunner.IsSettleFreeClientHandoff): its Status is a
+            // placeholder, and this read is the authoritative one — the very read the settlement would have
+            // made, here instead of under the status lock. Scoped to that output only.
+            if (outputBase.StatusFromResponseRead)
+            {
+                outputBase.Status = instance.Status;
+            }
             // The pipeline reported Busy but the chain has settled to a terminal status meanwhile
             // (subflow resume finalized the parent in another scope) — surface the settled status.
-            if (outputBase.Status?.Equals(InstanceStatus.Busy) == true && instance.IsCompleted)
+            else if (outputBase.Status?.Equals(InstanceStatus.Busy) == true && instance.IsCompleted)
             {
                 outputBase.Status = instance.Status;
             }

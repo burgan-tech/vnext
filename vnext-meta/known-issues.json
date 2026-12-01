@@ -480,6 +480,57 @@
       "title": "A component requested with a floating version (\"1.0.0\", \"1.0\", \"1\", \"latest\" or none) was resolved, on every cache miss and on every publish, by loading and deserializing the stored body of every published version of that component. A component with a long publish history (hundreds of versions of a large flow) exhausted memory; RuntimeService swallowed the OutOfMemoryException row by row, so the newest versions dropped out of the list, an older version won, and that answer was cached under the resolution key for up to an hour on every pod. Starts landed on old versions with no error, and under sustained pressure the host crashed. A full version written without its build metadata (\"1.0.0-pkg.1.0.123\" for a stored \"1.0.0-pkg.1.0.123+core\") took the same load-everything path on a cache miss.",
       "workaround": "Reference the full version (\"1.0.0-pkg.1.0.123+core\") from consuming flows, and raise the orchestration memory limit. The release that fixes it chooses the version from the version strings alone and loads only the winning body, fails the request instead of shortening the list when a row cannot be read for any reason other than malformed JSON, and moves the cache shape to s3 so resolutions written by older pods are not read.",
       "fixedIn": "0.0.106"
+    },
+    {
+      "id": "run-cancelled-by-shutdown-can-strand-busy",
+      "affectedVersions": ">=0.0.107",
+      "severity": "error",
+      "component": "transition",
+      "path": null,
+      "title": "If the run token itself is cancelled while the run owns Busy - host shutdown (ApplicationStopping) or the WorkflowExecution:TransitionJobTimeoutSeconds budget (default 300 s) - the pipeline stops midway and the instance can be left Busy with no owner. A client disconnect no longer causes this; only these two causes remain, and there is no automatic recovery.",
+      "workaround": "Recover a stranded instance manually with the reserved cancel/exit transition.",
+      "fixedIn": null
+    },
+    {
+      "id": "detached-run-retry-can-duplicate",
+      "affectedVersions": ">=0.0.107",
+      "severity": "warning",
+      "component": "transition",
+      "path": null,
+      "title": "A run that continues after its caller disconnected completes, but an at-least-once caller (Dapr pub/sub redelivery, a gateway or client retrying a timed-out sync=true call, a parent relay retrying StartSub/SubflowForward/relay callbacks) may retry it after it committed. That retry is not recognised as a duplicate: a start without an instance key (or whose first instance already completed) creates a second instance, and a transition still valid from the resulting state (self-loop, re-entrant state) runs again. While the original run is still in flight the retry gets 409 Busy.",
+      "workaround": "Give event and client starts an instance key (the start path returns the existing active instance), avoid caller-side retries of sync=true calls that already timed out, and keep event-triggered transitions non-re-entrant.",
+      "fixedIn": null
+    },
+    {
+      "id": "late-child-fault-can-fault-recreated-child",
+      "affectedVersions": ">=0.0.107",
+      "severity": "warning",
+      "component": "execution",
+      "path": "ChildSubflowFaultRequestedEvent → ChildSubflowFaultService (child-fault)",
+      "title": "When a SubFlow child fails to start, the parent faults and emits ChildSubflowFaultRequestedEvent for the child (Outbox → Inbox → the Orchestration host's child-fault, not relayed). A parent retry that runs before that event is processed re-creates the child under the same pre-assigned id, and the late event then faults the new child: ChildSubflowFaultService skips only a missing, Faulted or Completed child and does not compare the event's FaultedAt with the child's creation. A cascaded fault does not notify the parent, so the parent is left Busy on a Faulted child, with no incident. A failed start mapping reaches this window from this release on (its child is now rolled back instead of left behind); input-mapping and gateway start failures already did.",
+      "workaround": "Retry such a parent only after the child-fault for its child has been processed: the Orchestration host logs InstanceNotFound (20040) for the missing child, or ChildSubflowFaultApplied (40116); the Inbox logs only the receipt (40114). If a re-created child was faulted anyway, a parent retry is handed to the child's own retry, which works only while the child still has an incomplete transition; otherwise cancel or exit the parent, if the flow declares one for the parent's state.",
+      "fixedIn": null
+    },
+    {
+      "id": "parent-faulted-by-subflow-child-not-retryable",
+      "affectedVersions": ">=0.0.107",
+      "severity": "warning",
+      "component": "execution",
+      "path": "InstanceSubFaultedEvent → SubflowFaultService → POST …/retry on the parent",
+      "title": "Also on earlier versions: a SubFlow child's own fault closes the parent's correlation (terminal outcome Faulted) and faults the parent. Retrying the parent then finds neither an open SubFlow to descend into nor an unfinished record of its own, and answers 400 Instance:100028; retrying the child re-runs the child's failed hop, but the child's completion does not resume the Faulted parent. A parent's cancel does not reach the child, because the correlation is closed. A parent that faulted on its own while its child ran keeps that correlation open and cascades its fault to the child; its retry is handed to that child, which has nothing to re-run, and answers 400 Instance:100028 after the parent was already unfaulted: the parent is left Active with no incident (the refused retry of vnext#1338).",
+      "workaround": "Do not retry such a parent; close it with the reserved cancel. Its cancel also closes the child when the parent faulted on its own; after a child's own fault, cancel the child too. Retry the child alone when only the child's work has to finish.",
+      "fixedIn": null
+    },
+    {
+      "id": "sub-endpoint-gate-cross-domain-completion-not-retried",
+      "affectedVersions": ">=0.0.107",
+      "severity": "warning",
+      "component": "runtime",
+      "path": "POST {domain}/workflows/{workflow}/instances/{instance}/complete (cross-domain completion relay)",
+      "title": "A cross-domain child completion that the parent domain's gate refuses is not retried, so the parent stays parked.",
+      "description": "A child in another domain settles its parent through one post-commit relay call to the parent domain's complete endpoint. That call has no durable backup: the child domain's Inbox drops a completion whose parent lives elsewhere. This was already true for any failed relay. With the sub-endpoint gate in Enforce on complete, a relay without a valid runtime-caller token (child domain not yet signing, a different key ring, or a clock outside MaxClockSkewSeconds) is refused with 403 Authorization:110001, and the parent waits with no automatic recovery. A durable retry is a separate issue (council condition C-5).",
+      "workaround": "Keep CompleteMode=Observe until every domain hosting the flow's children signs, and enforce complete last. To recover a parked parent, fix the key ring, then re-post the completion from the child domain's outbox row (instance.sub.completed) to the parent's complete endpoint as an operator role admitted by Workflow:SubEndpointGate:Grants (docs/runtime/sub-endpoint-gate.md, Failure modes).",
+      "fixedIn": null
     }
   ]
 }

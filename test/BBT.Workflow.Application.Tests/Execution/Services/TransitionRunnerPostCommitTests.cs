@@ -288,6 +288,64 @@ public sealed class TransitionRunnerPostCommitTests
         await harness.ParentMutationService.ReceivedWithAnyArgs(1).SettleAsync(default!, default!, default);
     }
 
+    // ── client settle skip (council 2026-11-29, item 4) ───────────────────────────────────────────
+
+    [Theory]
+    [InlineData(PostCommitJobKind.StartSubflow)]
+    [InlineData(PostCommitJobKind.ForwardToSubflow)]
+    public async Task RunAsync_SubflowHandoff_ClientThatRereads_SkipsTheSettlementAndDefersTheStatus(PostCommitJobKind job)
+    {
+        var harness = new RunnerHarness(new StagePlan(
+            "pipeline",
+            PostCommitBehavior: PostCommitContinuationBehavior.HandoffToChild,
+            PostCommitJob: job));
+        var input = harness.CreateInput("auto-to-subflow");
+        input.ResponseRereadsInstance = true;
+
+        var result = await harness.Runner.RunAsync(input);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.Id.ShouldBe(harness.InstanceId);
+        result.Value.StatusFromResponseRead.ShouldBeTrue();
+        await harness.ParentMutationService.DidNotReceiveWithAnyArgs().SettleAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_SubflowHandoff_CallerThatDoesNotReread_StillSettles()
+    {
+        // Jobs and inline continuations run Sync too and read the output's status themselves: only a caller
+        // that re-reads the instance for its response may defer the status.
+        var harness = new RunnerHarness(new StagePlan(
+            "pipeline",
+            PostCommitBehavior: PostCommitContinuationBehavior.HandoffToChild,
+            PostCommitJob: PostCommitJobKind.StartSubflow));
+        harness.ParentMutationService.SettleAsync(default!, default!, default)
+            .ReturnsForAnyArgs(Result<TransitionOutput>.Ok(new TransitionOutput { Status = InstanceStatus.Busy }));
+
+        var result = await harness.Runner.RunAsync(harness.CreateInput("auto-to-subflow"));
+
+        result.Value!.StatusFromResponseRead.ShouldBeFalse();
+        await harness.ParentMutationService.ReceivedWithAnyArgs(1).SettleAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_NonSubflowJob_ClientThatRereads_StillSettles()
+    {
+        var harness = new RunnerHarness(new StagePlan(
+            "pipeline",
+            PostCommitBehavior: PostCommitContinuationBehavior.HandoffToChild,
+            PostCommitJob: PostCommitJobKind.Test));
+        harness.ParentMutationService.SettleAsync(default!, default!, default)
+            .ReturnsForAnyArgs(Result<TransitionOutput>.Ok(new TransitionOutput { Status = InstanceStatus.Busy }));
+        var input = harness.CreateInput("auto-to-subflow");
+        input.ResponseRereadsInstance = true;
+
+        var result = await harness.Runner.RunAsync(input);
+
+        result.Value!.StatusFromResponseRead.ShouldBeFalse();
+        await harness.ParentMutationService.ReceivedWithAnyArgs(1).SettleAsync(default!, default!, default);
+    }
+
     [Fact]
     public async Task RunAsync_PostCommitFaultRequest_UsesFreshFaultMutationAndReturnsItsAuthoritativeOutput()
     {
@@ -1048,7 +1106,7 @@ public sealed class TransitionRunnerPostCommitTests
         PostCommitJobKind PostCommitJob = PostCommitJobKind.Test,
         bool OwnsStatus = true);
 
-    private enum PostCommitJobKind { Test, StartSubflow, ForwardToSubflow }
+    public enum PostCommitJobKind { Test, StartSubflow, ForwardToSubflow }
 
     private sealed record TestJob(PostCommitContinuationBehavior ContinuationBehavior)
         : IPostCommitContinuationJob;

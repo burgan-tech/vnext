@@ -282,6 +282,86 @@ public class InstanceCommandAppServiceResponseEnrichmentTests : IDisposable
         result.Value.EffectiveState.ShouldBeNull();
     }
 
+    [Fact]
+    public async Task TransitionAsync_SyncRequest_TellsTheRunnerItRereadsTheInstance()
+    {
+        var instanceId = Guid.NewGuid();
+        SetupActiveSnapshot(instanceId);
+        SetupExecution(instanceId);
+        SetupReload(instanceId);
+
+        await _service.TransitionAsync(instanceId.ToString(), "regular-transition", CreateInput(sync: true), CancellationToken.None);
+
+        await _executionService.Received(1).ExecuteTransitionAsync(
+            Arg.Is<WorkflowExecutionContext>(c => c.ResponseRereadsInstance), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task TransitionAsync_AsyncOrIdentityOnlyRequest_DoesNotClaimToRereadTheInstance(bool sync, bool suppress)
+    {
+        var instanceId = Guid.NewGuid();
+        SetupActiveSnapshot(instanceId);
+        SetupExecution(instanceId);
+        var input = CreateInput(sync: sync);
+        input.SuppressResponseEnrichment = suppress;
+
+        await _service.TransitionAsync(instanceId.ToString(), "regular-transition", input, CancellationToken.None);
+
+        await _executionService.Received(1).ExecuteTransitionAsync(
+            Arg.Is<WorkflowExecutionContext>(c => !c.ResponseRereadsInstance), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task TransitionAsync_SkippedSettlement_TakesTheStatusFromTheResponseRead()
+    {
+        // Client settle skip: the runner skipped a settlement that could not write and handed back a
+        // placeholder Busy; the enrichment's re-read is the authoritative status — here the parent an inline
+        // child already resumed to Active, which the usual rule (Busy → only Completed) would never surface.
+        var instanceId = Guid.NewGuid();
+        SetupActiveSnapshot(instanceId);
+        _executionService
+            .ExecuteTransitionAsync(Arg.Any<WorkflowExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<TransitionOutput>.Ok(new TransitionOutput
+            {
+                Id = instanceId,
+                Status = InstanceStatus.Busy,
+                StatusFromResponseRead = true
+            }));
+        var reloaded = InstanceAt(instanceId, "approved");
+        reloaded.Active();
+        _instanceRepository.FindByIdentifierAsReadOnlyAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+
+        var result = await _service.TransitionAsync(
+            instanceId.ToString(), "regular-transition", CreateInput(sync: true), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.Status.ShouldBe(InstanceStatus.Active);
+        result.Value.CurrentState.ShouldBe("approved");
+    }
+
+    [Fact]
+    public async Task TransitionAsync_BusyOutputWithoutTheFlag_KeepsTheUsualStatusRule()
+    {
+        // Every other output is untouched: Busy is corrected only to Completed, never to Active.
+        var instanceId = Guid.NewGuid();
+        SetupActiveSnapshot(instanceId);
+        _executionService
+            .ExecuteTransitionAsync(Arg.Any<WorkflowExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<TransitionOutput>.Ok(new TransitionOutput { Id = instanceId, Status = InstanceStatus.Busy }));
+        var reloaded = InstanceAt(instanceId, "approved");
+        reloaded.Active();
+        _instanceRepository.FindByIdentifierAsReadOnlyAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+
+        var result = await _service.TransitionAsync(
+            instanceId.ToString(), "regular-transition", CreateInput(sync: true), CancellationToken.None);
+
+        result.Value!.Status.ShouldBe(InstanceStatus.Busy);
+    }
+
     private static Instance InstanceAt(Guid instanceId, string state)
     {
         var instance = Instance.Create(instanceId, Flow, Version, "key");
