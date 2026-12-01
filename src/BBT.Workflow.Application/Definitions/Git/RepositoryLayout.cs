@@ -80,7 +80,8 @@ public static class RepositoryLayout
     {
         var files = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
         foreach (var (path, component) in PlaceFiles(components))
-            files[path] = RenderFile(domain, component);
+            foreach (var (name, content) in RenderFiles(domain, component, path))
+                files[name] = content;
         return files;
     }
 
@@ -104,11 +105,28 @@ public static class RepositoryLayout
         return placed;
     }
 
-    /// <summary>Renders the repository file of a loaded component.</summary>
-    public static byte[] RenderFile(string domain, LoadedComponent component)
+    /// <summary>Renders the component document of a loaded component, scripts left inside it.</summary>
+    public static byte[] RenderFile(string domain, LoadedComponent component) =>
+        Render(domain, component, directory: null)[0].Content;
+
+    /// <summary>
+    /// Renders the files of a loaded component placed at <paramref name="path"/>: the component document
+    /// first, then one <c>.csx</c> file per script the document refers to by <c>location</c>. A script that
+    /// is written out is removed from the document (its <c>code</c> member is dropped) and embedded again
+    /// when the file is read back with <see cref="ParseFile"/>.
+    /// </summary>
+    public static IReadOnlyList<(string Path, byte[] Content)> RenderFiles(string domain, LoadedComponent component, string path)
+    {
+        var rendered = Render(domain, component, DirectoryOf(path));
+        rendered[0] = (path, rendered[0].Content);
+        return rendered;
+    }
+
+    private static List<(string Path, byte[] Content)> Render(string domain, LoadedComponent component, string? directory)
     {
         var attributes = JsonNode.Parse(component.AttributesJson) ?? new JsonObject();
         NormalizeReferences(attributes, domain);
+        var scripts = directory is null ? [] : ExtractScripts(attributes, directory);
 
         var file = new JsonObject
         {
@@ -120,7 +138,13 @@ public static class RepositoryLayout
             ["tags"] = new JsonArray(component.Tags.Select(t => (JsonNode?)JsonValue.Create(t)).ToArray()),
             ["attributes"] = attributes
         };
-        return Encoding.UTF8.GetBytes(file.ToJsonString(FileOptions) + "\n");
+
+        var files = new List<(string Path, byte[] Content)>
+        {
+            (string.Empty, Encoding.UTF8.GetBytes(file.ToJsonString(FileOptions) + "\n"))
+        };
+        files.AddRange(scripts);
+        return files;
     }
 
     /// <summary>
@@ -144,7 +168,15 @@ public static class RepositoryLayout
     /// The component; or null with no error when the JSON is not a component document at all (no
     /// <c>key</c>/<c>flow</c>/<c>attributes</c>); or null with an error when it is one but is malformed.
     /// </returns>
-    public static (RepositoryComponent? Component, string? Error) ParseFile(string path, ReadOnlySpan<byte> content)
+    /// <param name="path">Path of the file in the repository.</param>
+    /// <param name="content">The file's bytes.</param>
+    /// <param name="readFile">
+    /// Reads another file of the same commit by path, or returns null when it does not exist. When given,
+    /// a script the document names by <c>location</c> without carrying its <c>code</c> is embedded from
+    /// that file, so the returned body is what the runtime stores.
+    /// </param>
+    public static (RepositoryComponent? Component, string? Error) ParseFile(
+        string path, ReadOnlySpan<byte> content, Func<string, byte[]?>? readFile = null)
     {
         JsonNode? root;
         try
@@ -181,6 +213,13 @@ public static class RepositoryLayout
         if (file["attributes"] is not JsonObject attributes)
             return (null, "\"attributes\" must be an object");
 
+        if (readFile is not null)
+        {
+            var missing = EmbedScripts(attributes, DirectoryOf(path), readFile);
+            if (missing.Count > 0)
+                return (null, $"script file not found: {string.Join(", ", missing)}");
+        }
+
         var flowVersion = TryString(file, "flowVersion", out var declared) && declared.Length > 0 ? declared : "1.0.0";
         var tags = file["tags"] is JsonArray array
             ? array.Where(t => t is JsonValue v && v.TryGetValue<string>(out _)).Select(t => t!.GetValue<string>()).ToList()
@@ -214,6 +253,83 @@ public static class RepositoryLayout
             .Select(r => $"{r["flow"]!.GetValue<string>()}/{r["key"]!.GetValue<string>()}@{r["version"]!.GetValue<string>()}")
             .Distinct(StringComparer.Ordinal)
             .ToList();
+
+    /// <summary>
+    /// The components of <paramref name="domain"/> that <paramref name="node"/> references with an exact
+    /// version, as (flow, key).
+    /// </summary>
+    public static IReadOnlySet<(string Flow, string Key)> FindPinnedTargets(JsonNode? node, string domain) =>
+        References(node, domain)
+            .Where(r => InstanceDataVersionComparer.IsExactVersion(r["version"]!.GetValue<string>()))
+            .Select(r => (r["flow"]!.GetValue<string>(), r["key"]!.GetValue<string>()))
+            .ToHashSet();
+
+    /// <summary>
+    /// Writes the scripts of a component body out of it. A script is a member object with a
+    /// <c>location</c> ending in <c>.csx</c> and its source in <c>code</c> (base64, or plain text when
+    /// <c>encoding</c> is <c>NAT</c>). Left embedded: a <c>REF</c> script (its code is a reference), an
+    /// encoding this method does not know, a location outside the component's folder, source that does
+    /// not decode, and a location two scripts share with different source.
+    /// </summary>
+    /// <returns>The script files, by repository path; each extracted script lost its <c>code</c> member.</returns>
+    public static List<(string Path, byte[] Content)> ExtractScripts(JsonNode? attributes, string directory)
+    {
+        var byLocation = new Dictionary<string, List<(JsonObject Script, byte[] Source)>>(StringComparer.Ordinal);
+        foreach (var script in Scripts(attributes))
+        {
+            if (RelativeScriptPath(script) is not { } relative
+                || script["code"] is not JsonValue value || !value.TryGetValue<string>(out var code)
+                || Decode(code, script) is not { } source)
+            {
+                continue;
+            }
+
+            (byLocation.TryGetValue(relative, out var list) ? list : byLocation[relative] = []).Add((script, source));
+        }
+
+        var files = new List<(string Path, byte[] Content)>();
+        foreach (var (relative, scripts) in byLocation.OrderBy(p => p.Key, StringComparer.Ordinal))
+        {
+            if (scripts.Any(x => !x.Source.AsSpan().SequenceEqual(scripts[0].Source)))
+                continue;
+
+            foreach (var (script, _) in scripts)
+                script.Remove("code");
+            files.Add((Combine(directory, relative), scripts[0].Source));
+        }
+
+        return files;
+    }
+
+    /// <summary>
+    /// Embeds, into every script of a component body that names a <c>location</c> but carries no
+    /// <c>code</c>, the content of that file: base64, or plain text when <c>encoding</c> is <c>NAT</c>.
+    /// </summary>
+    /// <returns>The paths of the script files that do not exist.</returns>
+    public static List<string> EmbedScripts(JsonNode? attributes, string directory, Func<string, byte[]?> readFile)
+    {
+        var missing = new List<string>();
+        foreach (var script in Scripts(attributes))
+        {
+            if (script.ContainsKey("code") && script["code"] is not null)
+                continue;
+            if (RelativeScriptPath(script) is not { } relative)
+                continue;
+
+            var path = Combine(directory, relative);
+            var source = readFile(path);
+            if (source is null)
+            {
+                if (!missing.Contains(path))
+                    missing.Add(path);
+                continue;
+            }
+
+            script["code"] = IsNative(script) ? Encoding.UTF8.GetString(source) : Convert.ToBase64String(source);
+        }
+
+        return missing;
+    }
 
     /// <summary>SHA-256 (hex) of <paramref name="node"/> in canonical form: sorted keys, no whitespace.</summary>
     public static string Hash(JsonNode? node)
@@ -264,6 +380,82 @@ public static class RepositoryLayout
         }
     }
 
+    private static IEnumerable<JsonObject> Scripts(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                if (TryString(obj, "location", out var location)
+                    && location.EndsWith(".csx", StringComparison.OrdinalIgnoreCase))
+                {
+                    yield return obj;
+                }
+
+                foreach (var child in obj.Select(p => p.Value).ToList())
+                    foreach (var found in Scripts(child))
+                        yield return found;
+                break;
+
+            case JsonArray array:
+                foreach (var child in array.ToList())
+                    foreach (var found in Scripts(child))
+                        yield return found;
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The script's file path relative to its component's folder, or null when the script must stay
+    /// embedded: an encoding other than base64/NAT, or a location that leaves the folder.
+    /// </summary>
+    private static string? RelativeScriptPath(JsonObject script)
+    {
+        if (TryString(script, "encoding", out var encoding)
+            && !encoding.Equals("B64", StringComparison.OrdinalIgnoreCase)
+            && !encoding.Equals("NAT", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var location = script["location"]!.GetValue<string>().Replace('\\', '/');
+        while (location.StartsWith("./", StringComparison.Ordinal))
+            location = location[2..];
+
+        var segments = location.Split('/');
+        return location.Length == 0 || location.StartsWith('/') || segments.Any(x => x is "" or "." or "..")
+            ? null
+            : location;
+    }
+
+    private static bool IsNative(JsonObject script) =>
+        TryString(script, "encoding", out var encoding) && encoding.Equals("NAT", StringComparison.OrdinalIgnoreCase);
+
+    private static byte[]? Decode(string code, JsonObject script)
+    {
+        if (IsNative(script))
+            return Encoding.UTF8.GetBytes(code);
+
+        try
+        {
+            var bytes = Convert.FromBase64String(code);
+            // Only a source that re-encodes to the same text can leave the document without changing it.
+            return Convert.ToBase64String(bytes) == code ? bytes : null;
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static string DirectoryOf(string path)
+    {
+        var slash = path.LastIndexOf('/');
+        return slash < 0 ? string.Empty : path[..slash];
+    }
+
+    private static string Combine(string directory, string relative) =>
+        directory.Length == 0 ? relative : $"{directory}/{relative}";
+
     private static bool TryString(JsonObject obj, string name, out string value)
     {
         value = string.Empty;
@@ -313,8 +505,17 @@ public static class RepositoryLayout
     {
         if (before is JsonObject left && after is JsonObject right)
         {
+            // A script's source is base64 in the body: name the file instead of showing two blobs.
+            var script = TryString(right, "location", out var location) && location.EndsWith(".csx", StringComparison.OrdinalIgnoreCase)
+                         && left.ContainsKey("code") && right.ContainsKey("code") && Hash(left["code"]) != Hash(right["code"]);
+            if (script)
+                changes.Add($"{path}: script {location} changed");
+
             foreach (var name in left.Select(p => p.Key).Union(right.Select(p => p.Key)).Order(StringComparer.Ordinal))
             {
+                if (script && name == "code")
+                    continue;
+
                 var hasLeft = left.TryGetPropertyValue(name, out var l);
                 var hasRight = right.TryGetPropertyValue(name, out var r);
                 if (!hasLeft)

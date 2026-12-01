@@ -97,7 +97,7 @@ public sealed class GitPushService(
                 return new GitPushOutcome(false, "validation failed", lines, null);
             }
 
-            foreach (var component in plan.Components.Where(c => c.Changed))
+            foreach (var component in plan.Components.Where(c => c.Changed && c.FileCommit.Length == 0))
                 component.FileCommit = newId;
 
             var commitInfo = (await git.RunAsync(quarantine, ["log", "-1", "--format=%an <%ae>%n%s", newId],
@@ -175,33 +175,41 @@ public sealed class GitPushService(
         string repository, string commit, CancellationToken cancellationToken)
     {
         var listing = await git.RunAsync(repository, ["ls-tree", "-r", "-z", commit], cancellationToken: cancellationToken);
-        var candidates = new List<(string Path, string Blob)>();
+        var wanted = new List<(string Path, string Blob)>();
         foreach (var entry in Encoding.UTF8.GetString(listing.Output).Split('\0', StringSplitOptions.RemoveEmptyEntries))
         {
             var tab = entry.IndexOf('\t');
             var meta = entry[..tab].Split(' ');
             var path = entry[(tab + 1)..];
-            if (meta[1] == "blob" && RepositoryLayout.IsCandidate(path))
-                candidates.Add((path, meta[2]));
+            // Component documents, and the script files they may name by location.
+            if (meta[1] == "blob"
+                && (RepositoryLayout.IsCandidate(path) || path.EndsWith(".csx", StringComparison.OrdinalIgnoreCase)))
+            {
+                wanted.Add((path, meta[2]));
+            }
         }
 
         var files = new List<RepositoryComponent>();
         var problems = new List<string>();
-        if (candidates.Count == 0)
+        if (wanted.Count == 0)
             return (files, problems);
 
-        using var ids = new MemoryStream(Encoding.ASCII.GetBytes(string.Join('\n', candidates.Select(c => c.Blob)) + "\n"));
+        using var ids = new MemoryStream(Encoding.ASCII.GetBytes(string.Join('\n', wanted.Select(c => c.Blob)) + "\n"));
         var batch = (await git.RunAsync(repository, ["cat-file", "--batch"], ids, cancellationToken: cancellationToken)).Output;
 
+        var contents = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var offset = 0;
-        foreach (var (path, _) in candidates)
+        foreach (var (path, _) in wanted)
         {
             var newline = Array.IndexOf(batch, (byte)'\n', offset);
-            var header = Encoding.ASCII.GetString(batch, offset, newline - offset).Split(' ');
-            var size = int.Parse(header[2]);
-            var (component, error) = RepositoryLayout.ParseFile(path, batch.AsSpan(newline + 1, size));
+            var size = int.Parse(Encoding.ASCII.GetString(batch, offset, newline - offset).Split(' ')[2]);
+            contents[path] = batch.AsSpan(newline + 1, size).ToArray();
             offset = newline + 1 + size + 1;
+        }
 
+        foreach (var (path, content) in contents.Where(c => RepositoryLayout.IsCandidate(c.Key)))
+        {
+            var (component, error) = RepositoryLayout.ParseFile(path, content, contents.GetValueOrDefault);
             if (error is not null)
                 problems.Add($"{path}: {error}");
             else if (component is not null)
@@ -297,7 +305,66 @@ public sealed class GitPushService(
             });
         }
 
+        if (items.Count > 0 && problems.Count == 0)
+            await RepublishPinnedReferrersAsync(domain, files, items, components, assigned, cancellationToken);
+
         return (items, components, problems);
+    }
+
+    /// <summary>
+    /// A loaded component that references a changed component by an EXACT version would keep calling the
+    /// old one: its file already shows the line, so there is nothing for its author to push. Such a
+    /// component is published again in the same batch, with the body of its file (references as lines).
+    /// It happens once per component: afterwards its references follow new patches by themselves.
+    /// Repeats until nothing is added, because a republished component is itself "changed" for whoever
+    /// pins it.
+    /// </summary>
+    private async Task RepublishPinnedReferrersAsync(
+        string domain, List<RepositoryComponent> files, List<PublishInput> items, List<GitRevisionComponent> components,
+        Dictionary<string, List<string>> assigned, CancellationToken cancellationToken)
+    {
+        var loaded = await history.ReadLoadedComponentsAsync(services, cancellationToken);
+        var pinnedBy = loaded.ToDictionary(
+            c => RepositoryLayout.IdentityOf(c.Flow, c.Key, InstanceDataVersionComparer.GetMajor(c.Version) ?? c.Version),
+            c => (Component: c, Targets: RepositoryLayout.FindPinnedTargets(System.Text.Json.Nodes.JsonNode.Parse(c.AttributesJson), domain)),
+            StringComparer.Ordinal);
+
+        var changed = items.Select(i => (i.Flow, i.Key)).ToHashSet();
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var file in files.DistinctBy(f => f.Identity))
+            {
+                var entry = components.FirstOrDefault(c => !c.Changed && c.Flow == file.Flow && c.Key == file.Key && c.Path == file.Path);
+                if (entry is null || !pinnedBy.TryGetValue(file.Identity, out var stored))
+                    continue;
+
+                var targets = stored.Targets.Where(changed.Contains).ToList();
+                if (targets.Count == 0)
+                    continue;
+
+                var name = $"{file.Flow}/{file.Key}";
+                var known = assigned.TryGetValue(name, out var taken) ? stored.Component.Versions.Concat(taken) : stored.Component.Versions;
+                var version = InstanceDataVersionComparer.NextPatch(known, file.Line)!;
+                (assigned.TryGetValue(name, out var list) ? list : assigned[name] = []).Add(version);
+
+                entry.Version = version;
+                entry.Changed = true;
+                entry.Level = "patch";
+                entry.Reasons = targets
+                    .Select(t => $"reference to {t.Flow}/{t.Key} pinned a patch; it now follows the line")
+                    .ToList();
+                items.Add(new PublishInput
+                {
+                    Key = file.Key, Flow = file.Flow, Domain = domain, Version = version, FlowVersion = file.FlowVersion,
+                    Tags = [.. file.Tags],
+                    Attributes = JsonSerializer.SerializeToElement(file.Attributes)
+                });
+                changed.Add((file.Flow, file.Key));
+                added = true;
+            }
+        } while (added);
     }
 
     private async Task RunPublishCompletedAsync(string domain, GitPushRecord record, CancellationToken cancellationToken)

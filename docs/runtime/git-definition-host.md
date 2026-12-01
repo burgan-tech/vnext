@@ -32,6 +32,7 @@ listings leave them out (`InstanceConstants.ReservedKeyPrefix`).
 
 ```
 Workflows/<key>/<key>.json          one major
+Workflows/<key>/src/<Name>.csx      a script the component names by location
 Workflows/<key>/v<major>/<key>.json several majors of the same key
 Tasks/ Views/ Functions/ Extensions/ Schemas/ Mappings/ Agents/
 ```
@@ -44,6 +45,13 @@ document with two differences from what the runtime stores:
   of the `sys-*` flow) is kept as stored.
 - a reference to another component of the same domain names its line too (`1.0`, not `1.0.3`), so it
   follows new patches.
+
+**Scripts.** The runtime stores a script inside the component body (`{ "location": "./src/X.csx",
+"code": "<base64>" }`). In the repository the source is a real file next to the component and the
+document keeps only `location`; reading the document back embeds the file again, so editing a `.csx`
+and pushing publishes a new patch of the component that uses it. Left embedded in the document: a `REF`
+script, an encoding other than base64 / `NAT`, a location outside the component's folder, and one
+location shared by scripts with different source. A document may also keep its `code` inline.
 
 A component is identified by `flow` + `key` + major, read from the file's content. The path is free:
 files can be moved.
@@ -59,7 +67,12 @@ files can be moved.
    reordering members publishes nothing.
 4. Every changed component gets the next patch of the line its file names
    (`InstanceDataVersionComparer.NextPatch`): `1.0` → `1.0.0`, then `1.0.1`, ... A new line starts at `.0`.
-5. `PublishBatchAsync` validates all of them, then writes them and the history row in **one
+5. A loaded component that references a changed component by an **exact** version (a domain installed
+   from a package pins `1.0.0`) would keep calling the old one, and its file already shows the line, so
+   there is nothing to push. It is published again in the same batch with the body of its file; this
+   repeats for whoever pins that one. It happens once per component: afterwards its references follow
+   new patches. The push output lists it with the reason.
+6. `PublishBatchAsync` validates all of them, then writes them and the history row in **one
    transaction**, then casts them into the component cache and runs the publish-completed hooks. One
    invalid component, or a failure while recording the revision, publishes nothing.
 
@@ -97,11 +110,10 @@ flows. The `git` executable must be on the path (the image installs it). Setting
 
 - **No authentication.** Anyone who reaches the port can clone and push. Keep the host behind the
   internal gateway.
-- `.csx` files are not split out: a script lives inside its component's JSON as the runtime stores it.
 - A component published outside git (`wf`, a package install) after the baseline is not picked up by
   the repository.
-- A loaded component that still pins an exact version of a changed component keeps the old one until
-  it is pushed itself.
+- A push that publishes something reads every loaded component body once to find pinned referrers;
+  not measured on a large domain.
 - No delete and no rename of a published component.
 - Two hosts are serialized by the revision row, not by a lock: the slower of two concurrent pushes is
   refused with "fetch and push again".

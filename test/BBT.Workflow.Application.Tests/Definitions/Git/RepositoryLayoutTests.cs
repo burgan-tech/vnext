@@ -177,4 +177,124 @@ public sealed class RepositoryLayoutTests
             "Workflows/para-transfer/para-transfer.json"
         ]);
     }
+
+    // ── scripts ──────────────────────────────────────────────────────────────
+
+    private static string B64(string text) => System.Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
+
+    [Fact]
+    public void Scripts_are_written_out_as_csx_files_and_read_back_into_the_same_body()
+    {
+        var stored = $$"""
+            {
+              "type": "7",
+              "onEntry": { "mapping": { "location": "./src/EntryMapping.csx", "code": "{{B64("// entry\nreturn 1;")}}" } },
+              "rule": { "location": "./src/Rule.csx", "encoding": "NAT", "code": "return true; // ş" },
+              "shared": [
+                { "location": "./src/EntryMapping.csx", "code": "{{B64("// entry\nreturn 1;")}}" }
+              ]
+            }
+            """;
+        var component = Component("sys-flows", "transfer", "1.0.2", stored);
+
+        var files = RepositoryLayout.RenderFiles(Domain, component, "Workflows/transfer/transfer.json");
+
+        files.Select(f => f.Path).ShouldBe(
+        [
+            "Workflows/transfer/transfer.json",
+            "Workflows/transfer/src/EntryMapping.csx",
+            "Workflows/transfer/src/Rule.csx"
+        ]);
+        Encoding.UTF8.GetString(files[1].Content).ShouldBe("// entry\nreturn 1;");
+        Encoding.UTF8.GetString(files[2].Content).ShouldBe("return true; // ş");
+        Encoding.UTF8.GetString(files[0].Content).ShouldNotContain("\"code\"");
+
+        var onDisk = files.ToDictionary(f => f.Path, f => f.Content);
+        var (parsed, error) = RepositoryLayout.ParseFile(files[0].Path, files[0].Content, onDisk.GetValueOrDefault);
+
+        error.ShouldBeNull();
+        var expected = JsonNode.Parse(stored);
+        RepositoryLayout.Hash(parsed!.Attributes).ShouldBe(RepositoryLayout.Hash(expected));
+    }
+
+    [Fact]
+    public void An_edited_script_file_changes_the_body_that_is_published()
+    {
+        var component = Component("sys-tasks", "t", "1.0.0",
+            """{"type":"7","config":{"script":{"location":"./src/T.csx","code":"CODE"}}}""".Replace("CODE", B64("return 1;")));
+        var files = RepositoryLayout.RenderFiles(Domain, component, "Tasks/t/t.json").ToDictionary(f => f.Path, f => f.Content);
+        var before = RepositoryLayout.ParseFile("Tasks/t/t.json", files["Tasks/t/t.json"], files.GetValueOrDefault).Component!;
+
+        files["Tasks/t/src/T.csx"] = Encoding.UTF8.GetBytes("return 2;");
+        var after = RepositoryLayout.ParseFile("Tasks/t/t.json", files["Tasks/t/t.json"], files.GetValueOrDefault).Component!;
+
+        RepositoryLayout.Hash(after.Attributes).ShouldNotBe(RepositoryLayout.Hash(before.Attributes));
+        after.Attributes["config"]!["script"]!["code"]!.GetValue<string>().ShouldBe(B64("return 2;"));
+    }
+
+    [Fact]
+    public void A_changed_script_is_described_by_its_file_not_by_its_encoded_source()
+    {
+        var before = JsonNode.Parse("""{"mapping":{"location":"./src/M.csx","code":"CODE"}}""".Replace("CODE", B64("return 1;")));
+        var after = JsonNode.Parse("""{"mapping":{"location":"./src/M.csx","code":"CODE"}}""".Replace("CODE", B64("return 2;")));
+
+        RepositoryLayout.DescribeChanges(before, after).ShouldBe(["attributes.mapping: script ./src/M.csx changed"]);
+    }
+
+    [Fact]
+    public void A_script_file_that_is_missing_is_reported()
+    {
+        var json = """{"key":"t","version":"1.0","domain":"core","flow":"sys-tasks","attributes":{"script":{"location":"./src/Gone.csx"}}}""";
+
+        var (component, error) = RepositoryLayout.ParseFile("Tasks/t/t.json", Encoding.UTF8.GetBytes(json), _ => null);
+
+        component.ShouldBeNull();
+        error.ShouldBe("script file not found: Tasks/t/src/Gone.csx");
+    }
+
+    [Fact]
+    public void Scripts_that_cannot_leave_the_document_safely_stay_embedded()
+    {
+        var stored = $$"""
+            {
+              "ref": { "location": "./src/Ref.csx", "encoding": "REF", "code": { "key": "helper", "flow": "sys-mappings", "version": "1.0.0" } },
+              "url": { "location": "./src/Url.csx", "encoding": "base64url", "code": "cmV0dXJuIDE7" },
+              "outside": { "location": "../other/Up.csx", "code": "{{B64("x")}}" },
+              "broken": { "location": "./src/Broken.csx", "code": "not base64!" },
+              "a": { "location": "./src/Same.csx", "code": "{{B64("one")}}" },
+              "b": { "location": "./src/Same.csx", "code": "{{B64("two")}}" }
+            }
+            """;
+        var node = JsonNode.Parse(stored)!;
+
+        RepositoryLayout.ExtractScripts(node, "Tasks/t").ShouldBeEmpty();
+
+        RepositoryLayout.Hash(node).ShouldBe(RepositoryLayout.Hash(JsonNode.Parse(stored)));
+    }
+
+    [Fact]
+    public void A_document_that_keeps_its_code_inline_is_left_alone()
+    {
+        var json = """{"key":"t","version":"1.0","domain":"core","flow":"sys-tasks","attributes":{"script":{"location":"./src/T.csx","code":"CODE"}}}"""
+            .Replace("CODE", B64("inline"));
+
+        var (component, error) = RepositoryLayout.ParseFile("Tasks/t/t.json", Encoding.UTF8.GetBytes(json), _ => null);
+
+        error.ShouldBeNull();
+        component!.Attributes["script"]!["code"]!.GetValue<string>().ShouldBe(B64("inline"));
+    }
+
+    [Fact]
+    public void Pinned_targets_name_the_components_referenced_by_an_exact_version()
+    {
+        var node = JsonNode.Parse("""
+            {
+              "a": {"key":"t","domain":"core","flow":"sys-tasks","version":"1.0.0"},
+              "b": {"key":"v","domain":"core","flow":"sys-views","version":"1.0"},
+              "c": {"key":"x","domain":"partner","flow":"sys-flows","version":"1.0.0"}
+            }
+            """);
+
+        RepositoryLayout.FindPinnedTargets(node, Domain).ShouldBe([("sys-tasks", "t")]);
+    }
 }

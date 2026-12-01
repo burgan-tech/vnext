@@ -171,7 +171,7 @@ public sealed class GitRepositoryCache(
             var commit = (await git.RunAsync(repository, ["commit-tree", tree, "-m", message],
                 environment: SystemIdentity, cancellationToken: cancellationToken)).Text;
 
-            logger.GitBaselineCreated(domain, commit, paths.Count);
+            logger.GitBaselineCreated(domain, commit, components.Count);
 
             var byPath = RepositoryLayout.PlaceFiles(components);
             return new GitPushRecord
@@ -184,11 +184,13 @@ public sealed class GitRepositoryCache(
                 Message = message,
                 CreatedAt = timeProvider.GetUtcNow().UtcDateTime,
                 Pack = Convert.ToBase64String(await PackAsync(repository, commit, null, null, cancellationToken)),
-                Components = paths.Select(path =>
+                Components = byPath.Select(placed =>
                 {
-                    var component = byPath[path];
-                    var attributes = System.Text.Json.Nodes.JsonNode.Parse(component.AttributesJson);
-                    RepositoryLayout.NormalizeReferences(attributes, domain);
+                    var (path, component) = (placed.Key, placed.Value);
+                    // Hash what a push will read back from these very files (scripts embedded again),
+                    // so an untouched component compares equal on the first push.
+                    var attributes = RepositoryLayout.ParseFile(path, files[path], files.GetValueOrDefault).Component?.Attributes
+                                     ?? throw new InvalidOperationException($"The generated file {path} does not read back as a component.");
                     return new GitRevisionComponent
                     {
                         Type = RepositoryLayout.TypeOf(component.Flow),
