@@ -203,15 +203,17 @@ public sealed class SubflowFaultService(
                         await uow.CommitAsync(cancellationToken);
                         return;
                     }
-                    else if (parentInstance.IsCompleted && correlation.SubFlowType.Equals(SubFlowType.SubFlow))
+
+                    // A terminal parent still needs an active SubProcess correlation closed, but
+                    // a blocking SubFlow must not mutate or resume an already-terminal parent.
+                    if (parentInstance.IsCompleted && correlation.SubFlowType.Equals(SubFlowType.SubFlow))
                     {
-                        // A terminal parent still needs an active SubProcess correlation closed, but
-                        // a blocking SubFlow must not mutate or resume an already-terminal parent.
                         activity?.SetTag("vnext.subflow.result", "parent_already_terminal");
                         await uow.CommitAsync(cancellationToken);
                         return;
                     }
-                    else if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
+
+                    if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
                     {
                         wakeParent = await CloseSubProcessAsync(parentInstance, correlation, input, cancellationToken);
                         await uow.CommitAsync(cancellationToken);
@@ -219,7 +221,6 @@ public sealed class SubflowFaultService(
                     }
                     else
                     {
-
                         correlation.UpdateSubFlowState(input.FaultedState, input.FaultedAt);
                         parentInstance.CompleteCorrelation(
                             input.SubInstanceId,

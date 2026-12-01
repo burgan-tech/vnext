@@ -262,43 +262,41 @@ public sealed class SubflowCompletionService(
                         await correlationUow.CommitAsync(cancellationToken);
                         return;
                     }
-                    else
+
+                    // A terminal parent still needs an active SubProcess correlation closed, but
+                    // a blocking SubFlow must not mutate or resume an already-terminal parent.
+                    if (parentInstance.IsCompleted &&
+                        correlation.SubFlowType.Equals(SubFlowType.SubFlow))
                     {
-                        // A terminal parent still needs an active SubProcess correlation closed, but
-                        // a blocking SubFlow must not mutate or resume an already-terminal parent.
-                        if (parentInstance.IsCompleted &&
-                            correlation.SubFlowType.Equals(SubFlowType.SubFlow))
-                        {
-                            activity?.SetTag("vnext.subflow.result", "parent_already_terminal");
-                            await correlationUow.CommitAsync(cancellationToken);
-                            return;
-                        }
+                        activity?.SetTag("vnext.subflow.result", "parent_already_terminal");
+                        await correlationUow.CommitAsync(cancellationToken);
+                        return;
+                    }
 
-                        // A SubProcess a waiting state names is closed but left unsettled — its wake is owed (vnext#1259);
-                        // a live parent only: an ended one has nothing to wake.
-                        var isSubProcess = correlation.SubFlowType.Equals(SubFlowType.SubProcess);
-                        var owesWake = isSubProcess && await SubProcessWakeRules.OwesWakeAsync(
-                            componentCacheStore, parentInstance, correlation.SubFlowName,
-                            completedInput.Domain, completedInput.Flow, completedInput.Version, cancellationToken);
+                    // A SubProcess a waiting state names is closed but left unsettled — its wake is owed (vnext#1259);
+                    // a live parent only: an ended one has nothing to wake.
+                    var isSubProcess = correlation.SubFlowType.Equals(SubFlowType.SubProcess);
+                    var owesWake = isSubProcess && await SubProcessWakeRules.OwesWakeAsync(
+                        componentCacheStore, parentInstance, correlation.SubFlowName,
+                        completedInput.Domain, completedInput.Flow, completedInput.Version, cancellationToken);
 
-                        // Complete correlation and persist changes
-                        await CompleteAndPersistCorrelationAsync(
-                            parentInstance,
-                            completedInput.SubInstanceId,
-                            completedInput.InstanceId,
-                            completedInput.CompletedState,
-                            completedInput.CompletedAt,
-                            settleSubProcess: !owesWake,
-                            cancellationToken);
+                    // Complete correlation and persist changes
+                    await CompleteAndPersistCorrelationAsync(
+                        parentInstance,
+                        completedInput.SubInstanceId,
+                        completedInput.InstanceId,
+                        completedInput.CompletedState,
+                        completedInput.CompletedAt,
+                        settleSubProcess: !owesWake,
+                        cancellationToken);
 
-                        // A SubProcess (non-blocking) is finished here: commit, and wake the parent after the lock.
-                        if (isSubProcess)
-                        {
-                            activity?.SetTag("vnext.subflow.type", "subprocess");
-                            await correlationUow.CommitAsync(cancellationToken);
-                            closedSubProcess = true;
-                            wakeParent = owesWake;
-                        }
+                    // A SubProcess (non-blocking) is finished here: commit, and wake the parent after the lock.
+                    if (isSubProcess)
+                    {
+                        activity?.SetTag("vnext.subflow.type", "subprocess");
+                        await correlationUow.CommitAsync(cancellationToken);
+                        closedSubProcess = true;
+                        wakeParent = owesWake;
                     }
 
                     if (!closedSubProcess)

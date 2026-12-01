@@ -93,13 +93,7 @@ public sealed class SubProcessParentWakeService(
     {
         var parentId = request.ParentInstanceId;
 
-        List<InstanceCorrelation> ends;
-        await using (var uow = uowManager.Begin(new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew }))
-        {
-            ends = await correlationRepository.GetUnsettledEndedSubProcessesAsync(parentId, cancellationToken);
-            await uow.CommitAsync(cancellationToken);
-        }
-
+        var ends = await ReadOwedEndsAsync(parentId, cancellationToken);
         if (ends.Count == 0)
             return Done(parentId, "nothing-owed", 0);
 
@@ -158,6 +152,14 @@ public sealed class SubProcessParentWakeService(
     }
 
     /// <summary>One snapshot of the parent, in its own unit of work; null when the row is gone.</summary>
+    private async Task<List<InstanceCorrelation>> ReadOwedEndsAsync(Guid parentId, CancellationToken cancellationToken)
+    {
+        await using var uow = uowManager.Begin(new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew });
+        var ends = await correlationRepository.GetUnsettledEndedSubProcessesAsync(parentId, cancellationToken);
+        await uow.CommitAsync(cancellationToken);
+        return ends;
+    }
+
     private async Task<SubProcessWakeSnapshot?> ReadParentAsync(Guid parentId, CancellationToken cancellationToken)
     {
         await using var uow = uowManager.Begin(new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew });
