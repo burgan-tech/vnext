@@ -29,7 +29,7 @@ public sealed class ComponentCacheShapeTests
 {
     private const string Domain = "core";
     private const string FlowKey = "rs-a";
-    private const string FullVersion = "1.0.0-pkg.1.0.0+core";
+    private const string FullVersion = "1.0.0";
     private const string ComponentType = "sys-flows";
 
     private const string WorkflowJson = """
@@ -135,7 +135,7 @@ public sealed class ComponentCacheShapeTests
 
         var generation = await fixture.Generations.GetAsync(ComponentType, Domain, FlowKey);
         var shape = ComponentCacheShape.Version;
-        fixture.Cache.Keys.ShouldContain($"{ComponentType}:{Domain}:{FlowKey}:{shape}:full:1.0.0-pkg.1.0.0");
+        fixture.Cache.Keys.ShouldContain($"{ComponentType}:{Domain}:{FlowKey}:{shape}:full:{FullVersion}");
         fixture.Cache.Keys.ShouldContain($"{ComponentType}:{Domain}:{FlowKey}:{shape}:res:{generation}:latest");
         fixture.Cache.Keys
             .Where(k => k.Contains(":full:") || k.Contains(":res:"))
@@ -164,7 +164,7 @@ public sealed class ComponentCacheShapeTests
     {
         // Arrange - a pre-feature pod wrote the exact version without the shape segment.
         var fixture = new Fixture();
-        await fixture.WriteLegacyAsync($"{ComponentType}:{Domain}:{FlowKey}:full:1.0.0-pkg.1.0.0");
+        await fixture.WriteLegacyAsync($"{ComponentType}:{Domain}:{FlowKey}:full:{FullVersion}");
 
         // Act
         var result = await fixture.Sut.GetByVersionAsync(Domain, FlowKey, FullVersion);

@@ -49,8 +49,8 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
 
     private const string TestDomain = "test-domain";
     private const string TestWorkflow = "test-flow";
-    private const string LatestVersion = "2.0.0-pkg.1.0.0+test";
-    private const string OlderVersion = "1.0.0-pkg.1.0.0+test";
+    private const string LatestVersion = "2.0.0";
+    private const string OlderVersion = "1.0.0";
 
     public InstanceQueryAppServiceVersionTests()
     {

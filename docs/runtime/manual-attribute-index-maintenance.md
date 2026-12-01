@@ -21,8 +21,8 @@ are preserved. A batch contains one SQL file per workflow, `manifest.json` with 
 checksums, and DBA execution notes.
 
 Configured workflow and schema folders are discovered recursively. All local versions of a workflow
-contribute their Master requirements. Local `latest`, artifact, partial, major and full `-pkg.` references
-are resolved using runtime version ordering (artifact before package; build metadata ignored). Missing
+contribute their Master requirements. Local `latest`, exact, partial and major references
+are resolved using runtime version ordering. Missing
 references, duplicate component identities, cross-domain references and unsupported indexed fields fail
 before any batch is written. Bring referenced dependency schemas into the configured local schema folder.
 **An offline generator cannot prove which definitions are deployed**: the DBA/release owner must compare

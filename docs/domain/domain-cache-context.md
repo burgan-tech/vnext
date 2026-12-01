@@ -47,7 +47,7 @@ Read path:
 
 1. Caller asks `IComponentCacheStore` for a workflow, task, schema, function, view, or extension.
 2. Store delegates to the matching typed set on `IDomainCacheContext`.
-3. `CacheSet<T>` classifies the request: a full version reads the immutable body key directly;
+3. `CacheSet<T>` classifies the request: an exact version (`M.m.p`) reads the immutable body key directly;
    any range request (`latest`, `1`, `1.2`) first fetches the component's generation token and
    builds a generation-scoped resolution key.
 4. The in-process L1 cache is checked for that key; a hit returns without touching Dapr/Redis.
@@ -73,7 +73,7 @@ Write path:
 1. Definition publishing/cast handlers call `SetAsync`.
 2. `CacheSet<T>` writes the immutable full-version body, bumps the component's generation token
    (making every cached resolution unreachable cluster-wide), and re-warms the common request
-   spellings (`latest`, the artifact version, `MAJOR.MINOR`, `MAJOR`) under the new generation. The
+   spellings (`latest`, `MAJOR.MINOR`, `MAJOR`) under the new generation. The
    warm-up decides from the version strings too; the published entity is in hand, so it reads no body
    unless an older patch was published and a newer version wins, which is then read once.
 3. Other pods can read the new definition from the shared distributed cache immediately; their
@@ -126,11 +126,10 @@ Version resolution:
 - Null, empty, or `latest` resolves to the latest definition, or to the flow's default version when the
   `sys-version-registry` holds a pointer for it (Workflows set only; see
   [Flow Default Version](../runtime/flow-default-version.md)).
-- Full versions resolve that version only. Build metadata does not take part: `1.0.0-pkg.1.0.123` reads
-  the same full key as, and loads the stored, `1.0.0-pkg.1.0.123+core`; an exactly spelled `+suffix` wins
-  over a sibling with another suffix.
-- Artifact versions (`1.0.0`) resolve the highest package version of that artifact; `1.0` and `1` the
-  highest artifact in that range, then its highest package version.
+- An exact version (`1.0.1`, `1.0.1-rc.1`) resolves that version only, from the immutable `full:` key;
+  a version that is not published is not found, never replaced by a neighbour.
+- `1.0` and `1` resolve the highest published version of that line. Versions carry no package suffix
+  and no build metadata.
 
 ## Failure Modes
 
@@ -153,7 +152,7 @@ cache hit/miss counts and approximate cache size/entry gauges by component type.
 
 ## Diagnosing which version a request resolves to
 
-A new instance is pinned for life to the full version its request resolved to (`Instance.FlowVersion`),
+A new instance is pinned for life to the exact version its request resolved to (`Instance.FlowVersion`),
 so a wrong resolution matters long after the request. Three read-only calls on the component discovery
 API (`ComponentDiscoveryController`, hidden from Swagger) answer "which version do new instances start on,
 and why" without database access:
@@ -162,15 +161,15 @@ and why" without database access:
 | --- | --- |
 | `GET /api/v1/{domain}/components/{type}/{key}/versions?page=&pageSize=` | The published versions (newest publish first: version, `publishedAt`, `latestRow` — the row the store flags latest, the highest version written so far and the definition the instance API shows; no body), `totalVersions`, the default-version pointer (`defaultVersion`, workflows only; omitted when none, like every null field of the API) and `latest`: what a request with no version resolves to, decided from the database by `DefaultVersionResolver` — the answer the cache has to give once its entries expire. `latest.outcome` is `resolved`, `notFound` or `pointerInvalid` — the last is a well-formed pointer that matches no published version, which a versionless start refuses with 409 `Instance:100052`; `latest.source` is `automatic` (no pointer) or `default`. One item per version, as `totalVersions` counts them; `pageSize` defaults to 20 and is clamped to 100 (the response echoes the size used). 404 when nothing is published; 503 `Instance:100053` / 409 `Instance:100052` when the pointer cannot be read / is malformed, as for a start. |
 | `GET /api/v1/{domain}/components/{type}/{key}` | What a versionless request resolves to **now**, through the cache — the version new instances start on. |
-| `GET /api/v1/{domain}/components/{type}/{key}/{version}` | The same for a spelling (`1.0.0`, `1.0`, `1`); a full version returns exactly that version. |
+| `GET /api/v1/{domain}/components/{type}/{key}/{version}` | The same for a spelling (`1.0`, `1`); an exact version (`1.0.0`) returns exactly that version. |
 
 `{type}` is the URL token (`workflows`, `tasks`, `functions`, `views`, `extensions`, `schemas`,
 `mappings`, `agents`). The version list has the same exposure as the other discovery reads and returns
 version metadata and the pointer only — never a component body or instance data. Whether a pointer
 applies is asked of the component's cache set (`ICacheSet<T>.AppliesVersionPolicy`), the rule resolution
 itself uses. If the cached answer differs from `versions` → `latest` (or from the highest
-matching published version for an artifact spelling), the cache holds a stale entry. Re-resolve with
-`POST /api/v1/utilities/invalidate` (`{ "domain", "flow": "sys-flows", "key", "version": "<a published full version>" }`):
+matching published version for a floating spelling), the cache holds a stale entry. Re-resolve with
+`POST /api/v1/utilities/invalidate` (`{ "domain", "flow": "sys-flows", "key", "version": "<a published exact version>" }`):
 it bumps the component's generation — every cached resolution becomes unreachable at once — and re-casts
 that version, whose warm-up re-resolves the common spellings from the stored version list. A publish and
 a pointer change (`set-default`) bump the generation the same way. Publishing never moves the pointer

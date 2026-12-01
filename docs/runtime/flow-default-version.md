@@ -15,32 +15,30 @@ A flow with no registry instance behaves exactly as before: the policy is **opt-
 | Term | Meaning |
 |---|---|
 | Published | Every version that has a row in `sys-flows`. |
-| Pointer | The `defaultVersion` written in the registry: major (`2`), minor (`2.1`), artifact (`2.1.0`), full (`2.1.0-pkg.1.0.0`) or `"latest"` / `null` (Automatic). |
+| Pointer | The `defaultVersion` written in the registry: major (`2`), minor (`2.1`), exact (`2.1.0`) or `"latest"` / `null` (Automatic). |
 | Effective default (D) | The best published match of the pointer. For a partial pointer D moves up by itself when a newer patch of that line is published. |
 | Pending | Published versions above D. |
-| Explicit request | A full (`-pkg.`) or artifact (`2.2.0`) version. It never meets the ceiling, so pending versions are reachable. |
+| Explicit request | An exact version (`2.2.0`). It never meets the ceiling, so pending versions are reachable. |
 
 ### Pin modes
 
 | Pointer | Mode | New patch in the line | Higher minor or major |
 |---|---|---|---|
 | `"latest"` / `null` / no record | Automatic (today's behaviour) | live | live |
-| `2.1.0-pkg.1.0.168` (full) | Package-build pin | pending | pending |
-| `2.1.0` | Artifact pin: follows re-published package builds of `2.1.0` | pending | pending |
+| `2.1.0` | Exact pin | pending | pending |
 | `2.1` | Minor line | live | pending |
 | `2` | Major line | live | live within `2`, `3.0.0` pending |
 
-A full version pins one **package build**. Write it without `+metadata` (the registry schema rejects the
-stored `+core` form); matching ignores build metadata, so `2.1.0-pkg.1.0.168` selects the published
-`2.1.0-pkg.1.0.168+core`. An artifact pointer `2.1.0` pins the artifact only: a re-publish under a new
-`-pkg.` build moves D. Partial package forms (`2.1.0-pkg.1.0`, `2.1.0-pkg.1`) are not supported and are
-rejected as an invalid pointer (`Instance:100052`).
+An exact pointer pins that one published version: a version is never re-published, so D does not move
+until the pointer is rewritten. Versions carry no package suffix and no build metadata; a pointer written
+in the retired `2.1.0-pkg.1.0.168` form names no published version and fails closed (`Instance:100052`).
+The data migration that removed the suffix rewrote stored pointers.
 
 ## Resolution
 
 | Request | Result |
 |---|---|
-| Full (build metadata ignored) or artifact version | Exact match, ceiling not applied (pending included); served even while the pointer matches nothing |
+| Exact version (`M.m.p`) | Exact match, ceiling not applied (pending included); served even while the pointer matches nothing |
 | `null`, empty, `latest` | D |
 | `M` or `M.m` | Best published match at or below D |
 | Floating request whose matches are all above D | `Instance:100051` (404) |
@@ -59,11 +57,11 @@ Example, published `2.0.0, 2.1.0, 2.1.3, 2.2.0, 2.3.0, 3.0.0`:
 | `2.4` (no `2.4.x`) | none | `latest` / any floating | `Instance:100052` |
 | `2.4` (no `2.4.x`) | none | `2.2.0` | `2.2.0` (explicit) |
 
-Only the `Workflows` cache set applies the policy, only on a backend miss, and `sys-*` keys and full
+Only the `Workflows` cache set applies the policy, only on a backend miss, and `sys-*` keys and exact
 versions bypass it (the registry cannot depend on itself). Policy errors are never negative-cached.
-Explicit always wins: `DefaultVersionResolver.Resolve` handles a full or artifact request before it
+Explicit always wins: `DefaultVersionResolver.Resolve` handles an exact request before it
 judges the pointer, so a pointer that matches no published version blocks only `latest`/empty and
-floating requests — an explicit artifact (`2.2.0`) or full `-pkg.` version keeps working and is the way
+floating requests — an explicit version (`2.2.0`) keeps working and is the way
 around a broken pointer until it is fixed. A pointer of the wrong form (blank, a non-string
 value) is rejected by the registry read itself (409) before resolution. Running instances are unaffected: each is pinned to the resolved version it started with.
 A SubFlow or SubProcess parent stores the child's **resolved** version
@@ -81,7 +79,7 @@ The registry flow `sys-version-registry` ships with the `vnext-sys-flow` package
 | Field | Rule |
 |---|---|
 | `type` | Informational; the runtime never reads it. |
-| `defaultVersion` | `M`, `M.m`, `M.m.p`, a full `-pkg.` version, or `"latest"` (lowercase in the schema) for Automatic. `"latest"` is the way to **clear** a pointer; `null` is valid but only takes effect at create, because the instance-data merge ignores a `null` on a key that already exists ([merge semantics](../domain/instance-data-merge-concept.md)). Blank is rejected. |
+| `defaultVersion` | `M`, `M.m`, `M.m.p`, or `"latest"` (lowercase in the schema) for Automatic. `"latest"` is the way to **clear** a pointer; `null` is valid but only takes effect at create, because the instance-data merge ignores a `null` on a key that already exists ([merge semantics](../domain/instance-data-merge-concept.md)). Blank is rejected. |
 | `reason` | Optional audit text. |
 
 Flow shape: `create` -> `draft` (Initial) -> automatic `register` -> `active`, then a single
@@ -140,7 +138,7 @@ pointer `1.2` would let `1.2.1` go live at once); publish `1.2.1` (pending); pil
 **EC2, cross-domain.** Resolution happens in the callee's domain with the callee's pointer. A caller
 referencing `"1.2.0"` or `"1.2"` must change its reference to move; one referencing `1`, `latest` or
 nothing follows the callee's pointer. Pilot: publish the callee's new version (pending), reference it
-by full version from the pilot caller version, flip callee's default, then the caller's. The two
+by its exact version from the pilot caller version, flip callee's default, then the caller's. The two
 registries are not atomic: flip the callee first.
 
 **Inspect a flow's versions and pointer.** `GET /api/v1/{domain}/components/workflows/{flowKey}/versions`

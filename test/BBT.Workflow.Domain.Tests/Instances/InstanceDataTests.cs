@@ -229,83 +229,60 @@ public class InstanceDataTests : DomainTestBase<DomainEntryPoint>
         Assert.Equal("2.5.3", instanceData.Version);
     }
 
-    #region Extended Version Format Tests (MAJOR.MINOR.PATCH-pkg.PKG_VERSION+PKG_NAME)
+    #region Version arithmetic edge cases
 
     [Fact]
-    public void SeedDataWithVersion_ShouldAcceptExtendedVersionFormat()
+    public void IncrementVersion_ShouldKeepTheVersion_WhenNoStrategyApplied()
     {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-        var extendedVersion = "1.0.0-pkg.1.17.0+account";
-
-        // Act
-        var instanceData = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{}"), extendedVersion);
-
-        // Assert
-        Assert.Equal(extendedVersion, instanceData.Version);
+        // None keeps the head's version string untouched — the version line continues.
+        Assert.Equal("1.0.0", InstanceData.IncrementVersion("1.0.0", VersionStrategy.None));
     }
 
     [Theory]
-    [InlineData("1.0.0-pkg.1.17.0+account", "Major", "2.0.0-pkg.1.17.0+account")]
-    [InlineData("1.0.0-pkg.1.17.0+account", "Minor", "1.1.0-pkg.1.17.0+account")]
-    [InlineData("1.0.0-pkg.1.17.0+account", "Patch", "1.0.1-pkg.1.17.0+account")]
-    [InlineData("2.5.3-pkg.10.20.30+myapp", "Major", "3.0.0-pkg.10.20.30+myapp")]
-    [InlineData("2.5.3-pkg.10.20.30+myapp", "Minor", "2.6.0-pkg.10.20.30+myapp")]
-    [InlineData("2.5.3-pkg.10.20.30+myapp", "Patch", "2.5.4-pkg.10.20.30+myapp")]
-    public void IncrementVersion_ShouldPreservePackageVersionAndMetadata_WhenIncrementing(
-        string originalVersion,
-        string strategyCode,
-        string expectedVersion)
+    [InlineData("1.0")]
+    [InlineData("latest")]
+    [InlineData("1.0.0+account")]
+    public void IncrementVersion_ShouldReturnInputUnchanged_WhenNotAnExactVersion(string version)
     {
-        Assert.Equal(
-            expectedVersion,
-            InstanceData.IncrementVersion(originalVersion, VersionStrategy.FromCode(strategyCode)));
+        // Only MAJOR.MINOR.PATCH[-PRERELEASE] is arithmetic input; anything else is passed through.
+        Assert.Equal(version, InstanceData.IncrementVersion(version, VersionStrategy.IncreasePatch));
     }
 
     [Fact]
-    public void IncrementVersion_ShouldPreserveSuffix_WhenNoStrategyApplied()
-    {
-        // None keeps the head's version string untouched — the version line continues.
-        var version = "1.0.0-pkg.1.17.0+account";
-
-        Assert.Equal(version, InstanceData.IncrementVersion(version, VersionStrategy.None));
-    }
-
-    [Fact]
-    public void SeedDataWithVersion_ShouldHandleMultipleExtendedVersions()
+    public void SeedDataWithVersion_ShouldHandleMultipleVersions()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
 
-        // Act - Add multiple versions with extended format
-        var v1 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.2.0+account");
-        var v2 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-pkg.1.2.1+account");
-        var v3 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "2.0.0-pkg.1.3.0+account");
+        // Act
+        var v1 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0");
+        var v2 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.1");
+        var v3 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "2.0.0");
 
         // Assert
         Assert.Equal(3, instance.DataList.Count);
-        Assert.Equal("1.0.0-pkg.1.2.0+account", v1.Version);
-        Assert.Equal("1.0.0-pkg.1.2.1+account", v2.Version);
-        Assert.Equal("2.0.0-pkg.1.3.0+account", v3.Version);
+        Assert.Equal("1.0.0", v1.Version);
+        Assert.Equal("1.0.1", v2.Version);
+        Assert.Equal("2.0.0", v3.Version);
     }
 
     [Fact]
-    public void LatestData_ShouldReturnHighestExtendedVersion()
+    public void LatestData_ShouldReturnHighestVersion()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
 
         // Add versions in non-sequential order
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-pkg.1.2.1+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.2.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "2.0.0-pkg.1.3.0+account");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.1");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "2.0.0");
 
         // Act
         var latest = instance.LatestData;
 
-        // Assert - Should be the highest version (2.0.0-pkg.1.3.0+account)
+        // Assert - Should be the highest version (2.0.0)
         Assert.NotNull(latest);
-        Assert.Equal("2.0.0-pkg.1.3.0+account", latest.Version);
+        Assert.Equal("2.0.0", latest.Version);
     }
 
     #endregion
@@ -317,7 +294,7 @@ public class InstanceDataTests : DomainTestBase<DomainEntryPoint>
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
-        var preReleaseVersion = "1.0.0-alpha.1-pkg.1.17.0+account";
+        var preReleaseVersion = "1.0.0-alpha.1";
 
         // Act
         var instanceData = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{}"), preReleaseVersion);
@@ -327,28 +304,19 @@ public class InstanceDataTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Theory]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "Major", "2.0.0-pkg.1.17.0+account")]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "Minor", "1.1.0-pkg.1.17.0+account")]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "Patch", "1.0.1-pkg.1.17.0+account")]
-    [InlineData("1.0.0-beta-pkg.1.0.0+test", "Patch", "1.0.1-pkg.1.0.0+test")]
-    [InlineData("2.5.3-rc.1-pkg.10.20.30+myapp", "Minor", "2.6.0-pkg.10.20.30+myapp")]
+    [InlineData("1.0.0-alpha.1", "Major", "2.0.0")]
+    [InlineData("1.0.0-alpha.1", "Minor", "1.1.0")]
+    [InlineData("1.0.0-alpha.1", "Patch", "1.0.1")]
+    [InlineData("1.0.0-beta", "Patch", "1.0.1")]
+    [InlineData("2.5.3-rc.1", "Minor", "2.6.0")]
     public void IncrementVersion_ShouldDropPreRelease_WhenIncrementing(
         string originalVersion,
         string strategyCode,
         string expectedVersion)
     {
-        // Pre-release should be dropped, pkg suffix preserved
         Assert.Equal(
             expectedVersion,
             InstanceData.IncrementVersion(originalVersion, VersionStrategy.FromCode(strategyCode)));
-    }
-
-    [Fact]
-    public void IncrementVersion_ShouldHandleMultipleBuildMetadata()
-    {
-        Assert.Equal(
-            "1.0.1-pkg.1.17.0+account+build.123",
-            InstanceData.IncrementVersion("1.0.0-pkg.1.17.0+account+build.123", VersionStrategy.IncreasePatch));
     }
 
     #endregion

@@ -1629,8 +1629,7 @@ public sealed class EfCoreInstanceRepository(
     /// <param name="key">The instance key to search for</param>
     /// <param name="version">The version to search for. Supports:
     /// <list type="bullet">
-    ///     <item><description>Full version (e.g., "1.0.0-pkg.1.17.0+account"): Exact match</description></item>
-    ///     <item><description>Artifact version (e.g., "1.0.0" or "1.0.0-alpha.1"): Returns highest pkg version for that artifact; a stored bare artifact row is returned only when no pkg row exists (see <see cref="InstanceDataVersionComparer.FindBestMatch"/>)</description></item>
+    ///     <item><description>Exact version (e.g., "1.0.0" or "1.0.0-alpha.1"): that version only</description></item>
     ///     <item><description>Partial version (e.g., "1.0"): Returns highest version matching the prefix</description></item>
     /// </list>
     /// </param>
@@ -1639,11 +1638,11 @@ public sealed class EfCoreInstanceRepository(
     public async Task<InstanceAndDataModel?> FindActiveDataAsync(string key, string version,
         CancellationToken cancellationToken = default)
     {
-        // If full version → exact match
-        if (InstanceDataVersionComparer.IsFullVersion(version))
+        // An exact version names one row: no candidate list needed
+        if (InstanceDataVersionComparer.IsExactVersion(version))
             return await FindActiveDataByExactVersionAsync(key, version, cancellationToken);
 
-        // For artifact or partial version → two-phase resolution: SQL narrows, the canonical
+        // For a floating version (latest, major, minor) → two-phase resolution: SQL narrows, the canonical
         // comparer decides. Phase 1 projects only the version strings (no jsonb payloads —
         // under the full-merge model every historical payload is a complete state copy, so
         // materializing all candidates was the real cost). Phase 2 fetches exactly the one

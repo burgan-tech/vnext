@@ -19,9 +19,9 @@ namespace BBT.Workflow.Caching;
 /// </remarks>
 public class CacheSetTests
 {
-    private const string V150 = "1.5.0-pkg.1.0.0+core";
-    private const string V151 = "1.5.1-pkg.1.0.0+core";
-    private const string V160 = "1.6.0-pkg.1.0.0+core";
+    private const string V150 = "1.5.0";
+    private const string V151 = "1.5.1";
+    private const string V160 = "1.6.0";
 
     // ────────────────────────────────────────────────────────────────────
     // The reported bug
@@ -109,43 +109,6 @@ public class CacheSetTests
         (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.5")).Value!.Version.ShouldBe(V151);
     }
 
-    [Fact]
-    public async Task Publish_LowerPackageVersion_ShouldNotDisplaceArtifactResolution()
-    {
-        // Arrange
-        const string highPackage = "1.5.0-pkg.3.0.0+core";
-        const string lowPackage = "1.5.0-pkg.2.0.0+core";
-
-        var harness = new CacheSetTestHarness();
-        harness.Publish(highPackage);
-        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.5.0")).Value!.Version.ShouldBe(highPackage);
-
-        // Act
-        harness.AddPublished(lowPackage);
-        await harness.Sut.SetAsync(CreateView(lowPackage));
-
-        // Assert - the highest package version of an artifact wins, regardless of publish order.
-        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.5.0")).Value!.Version.ShouldBe(highPackage);
-    }
-
-    [Fact]
-    public async Task Publish_ShouldNotRankPackageVersionAboveArtifactVersion()
-    {
-        // Arrange - a lower artifact carrying a much higher package version must still lose.
-        const string lowArtifactHighPackage = "1.5.0-pkg.9.9.9+core";
-
-        var harness = new CacheSetTestHarness();
-        harness.Publish(V160);
-        await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1");
-
-        // Act
-        harness.AddPublished(lowArtifactHighPackage);
-        await harness.Sut.SetAsync(CreateView(lowArtifactHighPackage));
-
-        // Assert
-        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1")).Value!.Version.ShouldBe(V160);
-    }
-
     // ────────────────────────────────────────────────────────────────────
     // Generation scoping
     // ────────────────────────────────────────────────────────────────────
@@ -169,27 +132,28 @@ public class CacheSetTests
     [Fact]
     public async Task Publish_ShouldInvalidateSpellingsNoPublishCouldEnumerate()
     {
-        // Arrange - a package-version request. Nothing derivable from a published version's own
-        // artifact/major/minor would ever name this spelling, which is why resolutions are scoped to a
+        // Arrange - a request on another line. Nothing derivable from the published version's own
+        // major/minor ("2", "2.0") names this spelling, which is why resolutions are scoped to a
         // generation rather than invalidated key by key.
-        const string packageAliasRequest = "00.01.417";
-        const string stored = "1.0.0-pkg.00.01.417+onboarding";
+        const string otherLineRequest = "1.5";
+        const string v200 = "2.0.0";
 
         var harness = new CacheSetTestHarness();
-        harness.Publish(stored);
-        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, packageAliasRequest)).Value!.Version.ShouldBe(stored);
+        harness.Publish(V150);
+        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, otherLineRequest)).Value!.Version.ShouldBe(V150);
 
         harness.Backend.ResetCounts();
-        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, packageAliasRequest)).IsSuccess.ShouldBeTrue();
-        harness.Backend.VersionListCallCount.ShouldBe(0, "the alias resolution should be cached");
+        (await harness.Sut.GetByVersionAsync(TestDomain, TestKey, otherLineRequest)).IsSuccess.ShouldBeTrue();
+        harness.Backend.VersionListCallCount.ShouldBe(0, "the resolution should be cached");
 
         // Act
-        harness.AddPublished(V160);
-        await harness.Sut.SetAsync(CreateView(V160));
+        harness.AddPublished(v200);
+        await harness.Sut.SetAsync(CreateView(v200));
         harness.Backend.ResetCounts();
-        await harness.Sut.GetByVersionAsync(TestDomain, TestKey, packageAliasRequest);
+        var result = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, otherLineRequest);
 
-        // Assert - the previously cached alias answer is unreachable, so it was re-resolved.
+        // Assert - the previously cached answer is unreachable, so it was re-resolved.
+        result.Value!.Version.ShouldBe(V150);
         harness.Backend.VersionListCallCount.ShouldBe(1);
     }
 
@@ -310,10 +274,11 @@ public class CacheSetTests
             await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.6.0")
         };
 
-        // Assert - publishing pre-resolves these, so a deploy does not hand the first request of each a
-        // full version-list load.
+        // Assert - publishing pre-resolves the floating spellings and writes the exact version's body,
+        // so a deploy does not hand the first request of each a database load.
         results.ShouldAllBe(r => r.IsSuccess);
         harness.Backend.VersionListCallCount.ShouldBe(0);
+        harness.Backend.LoadCallCount.ShouldBe(0);
     }
 
     [Fact]
@@ -393,7 +358,7 @@ public class CacheSetTests
 
         // Assert
         harness.ResolutionSpellingsInCache()
-            .ShouldBe(["1", "1.6", "1.6.0", "latest"]);
+            .ShouldBe(["1", "1.6", "latest"]);
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -425,7 +390,7 @@ public class CacheSetTests
     public async Task NegativeEntry_ShouldNotSurviveAPublishThatSatisfiesTheRequest()
     {
         // Arrange
-        const string v900 = "9.0.0-pkg.1.0.0+core";
+        const string v900 = "9.0.0";
 
         var harness = new CacheSetTestHarness();
         harness.Publish(V160);
@@ -452,7 +417,7 @@ public class CacheSetTests
 
         // Act - a version appears without going through this cache set (for example published by another
         // pod whose bump this pod has already applied).
-        harness.AddPublished("9.0.0-pkg.1.0.0+core");
+        harness.AddPublished("9.0.0");
         harness.Time.Advance(TimeSpan.FromSeconds(harness.Options.NegativeTtlSeconds + 1));
 
         // Assert
@@ -460,31 +425,27 @@ public class CacheSetTests
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // Build metadata
+    // Exact versions
     // ────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public async Task FullVersionRequests_ShouldIgnoreBuildMetadata()
+    public async Task ExactVersionRequest_ShouldServeThatVersionOnly_NeverANeighbour()
     {
         // Arrange
-        const string withMetadata = "1.5.6-pkg.1.1.56+core";
-        const string withoutMetadata = "1.5.6-pkg.1.1.56";
-
         var harness = new CacheSetTestHarness();
-        harness.Publish(withMetadata);
-        await harness.Sut.SetAsync(CreateView(withMetadata));
-        harness.Backend.ResetCounts();
+        harness.Publish(V150, V151);
 
         // Act
-        var qualified = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, withMetadata);
-        var bare = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, withoutMetadata);
+        var named = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, V150);
+        var missing = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.5.2");
 
-        // Assert - build metadata does not participate in comparison, so both name the same revision and
-        // must share one cache entry.
-        qualified.Value!.Version.ShouldBe(withMetadata);
-        bare.Value!.Version.ShouldBe(withMetadata);
-        harness.Backend.LoadCallCount.ShouldBe(0);
-        harness.Cache.Keys.ShouldContain(harness.FullKey(withoutMetadata));
+        // Assert - an exact version names one revision: it does not float to the higher patch, a miss is
+        // not answered with a neighbour, and neither needs the version list or a resolution entry.
+        named.Value!.Version.ShouldBe(V150);
+        missing.IsSuccess.ShouldBeFalse();
+        harness.Backend.VersionListCallCount.ShouldBe(0);
+        harness.ResolutionSpellingsInCache().ShouldBeEmpty();
+        harness.Cache.Keys.ShouldContain(harness.FullKey(V150));
     }
 
     // ────────────────────────────────────────────────────────────────────

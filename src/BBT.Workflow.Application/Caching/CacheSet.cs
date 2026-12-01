@@ -17,12 +17,12 @@ namespace BBT.Workflow.Caching;
 /// Two kinds of entry are stored, and the difference between them is the whole design:
 /// <list type="bullet">
 ///     <item><description>
-///         <c>full:{canonicalVersion}</c> — a component body keyed by its full version. A full version
+///         <c>full:{version}</c> — a component body keyed by its exact version. An exact version
 ///         names one revision forever, so this may be written unconditionally and reused indefinitely.
 ///     </description></item>
 ///     <item><description>
 ///         <c>res:{generation}:{spelling}</c> — the answer to a version <i>request</i>
-///         (<c>latest</c>, <c>1</c>, <c>1.2</c>, <c>2.3.5</c>). Its value depends on the set of
+///         (<c>latest</c>, <c>1</c>, <c>1.2</c>). Its value depends on the set of
 ///         published versions, not on one revision, so publishing or deactivating anything can change
 ///         it. These are never written as though the published entity wins the range; instead they are
 ///         scoped to a generation token that is replaced whenever the published set changes.
@@ -78,7 +78,7 @@ public class CacheSet<T>(
         string? version,
         CancellationToken cancellationToken = default)
     {
-        if (InstanceDataVersionComparer.IsFullVersion(version))
+        if (InstanceDataVersionComparer.IsExactVersion(version))
             return await GetFullVersionAsync(domain, key, version!, cancellationToken);
 
         return await GetResolvedAsync(domain, key, version, cancellationToken);
@@ -136,8 +136,8 @@ public class CacheSet<T>(
         using var activity = CacheActivityHelper.StartActivity(
             CacheActivityHelper.OperationRemove, CreateFullKey(domain, key, version), ComponentKeyName);
 
-        // A full version identifies one revision, so its body is the only body worth dropping.
-        if (InstanceDataVersionComparer.IsFullVersion(version))
+        // An exact version identifies one revision, so its body is the only body worth dropping.
+        if (InstanceDataVersionComparer.IsExactVersion(version))
         {
             l1Cache.Remove(CreateFullKey(domain, key, version));
             await TryRemoveAsync(CreateFullKey(domain, key, version), cancellationToken);
@@ -401,8 +401,6 @@ public class CacheSet<T>(
 
     private async Task<Result<T>> GetFullVersionAsync(string domain, string key, string fullVersion, CancellationToken cancellationToken)
     {
-        // Build metadata (+packageName) does not participate in comparison, so "1.5.6-pkg.1.1.56" and
-        // "1.5.6-pkg.1.1.56+core" are the same version and must share one entry.
         var redisKey = CreateFullKey(domain, key, fullVersion);
 
         using var activity = CacheActivityHelper.StartActivity(
@@ -583,10 +581,6 @@ public class CacheSet<T>(
     {
         var spellings = new List<string> { InstanceDataVersionComparer.LatestKeyword };
 
-        var artifactVersion = InstanceDataVersionComparer.GetArtifactVersion(fullVersion);
-        if (!string.IsNullOrEmpty(artifactVersion))
-            spellings.Add(InstanceDataVersionComparer.NormalizeRequest(artifactVersion));
-
         if (InstanceDataVersionComparer.GetMajorMinor(fullVersion) is { Length: > 0 } majorMinor)
             spellings.Add(majorMinor);
 
@@ -603,6 +597,13 @@ public class CacheSet<T>(
     private async Task PurgeLegacyKeysAsync(string domain, string key, string version, CancellationToken cancellationToken)
     {
         await TryRemoveAsync(LegacyLatestKey(domain, key), cancellationToken);
+
+        // The old layout also keyed the exact spelling itself (every pinned reference read it). It is
+        // not a resolution any more, so DeriveCommonSpellings no longer lists it; purge it here.
+        if (InstanceDataVersionComparer.IsExactVersion(version))
+            await TryRemoveAsync(
+                LegacyArtifactKey(domain, key, InstanceDataVersionComparer.NormalizeRequest(version)),
+                cancellationToken);
 
         foreach (var spelling in DeriveCommonSpellings(version))
         {
@@ -725,7 +726,7 @@ public class CacheSet<T>(
     };
 
     private static string CreateFullKey(string domain, string key, string fullVersion)
-        => $"{ComponentKeyName}:{domain}:{key}:{ComponentCacheShape.Version}:full:{InstanceDataVersionComparer.CanonicalFullVersion(fullVersion)}";
+        => $"{ComponentKeyName}:{domain}:{key}:{ComponentCacheShape.Version}:full:{fullVersion}";
 
     private static string CreateResolutionKey(string domain, string key, string generation, string spelling)
         => $"{ComponentKeyName}:{domain}:{key}:{ComponentCacheShape.Version}:res:{generation}:{spelling}";

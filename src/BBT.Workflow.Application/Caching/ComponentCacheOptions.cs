@@ -10,14 +10,14 @@ namespace BBT.Workflow.Caching;
 /// The cache holds two categories of entry, and they have different correctness rules:
 /// <list type="bullet">
 ///     <item><description>
-///         <b>Immutable bodies</b> — keyed by a canonical full version
-///         (<c>MAJOR.MINOR.PATCH-pkg.PKG_VERSION</c>). A full version identifies exactly one component
+///         <b>Immutable bodies</b> — keyed by an exact version
+///         (<c>MAJOR.MINOR.PATCH[-PRERELEASE]</c>). An exact version identifies exactly one component
 ///         revision forever, so these may be written unconditionally and their TTL is nothing more
 ///         than a memory bound.
 ///     </description></item>
 ///     <item><description>
 ///         <b>Resolution entries</b> — the answer to a version <i>request</i> such as <c>latest</c>,
-///         <c>1</c>, <c>1.2</c> or <c>2.3.5</c>. Their value is a function of the whole set of
+///         <c>1</c> or <c>1.2</c>. Their value is a function of the whole set of
 ///         published versions, so publishing or deactivating any version can change them. They must
 ///         never be written as though the component being published wins the range: a publish is not
 ///         monotonic (a lower version may be released, and a version may be deactivated).
@@ -25,14 +25,12 @@ namespace BBT.Workflow.Caching;
 /// </list>
 /// Resolution entries are therefore keyed under a per-component <b>generation token</b>. Publishing or
 /// invalidating writes a fresh token, which makes every prior resolution entry for that component
-/// unreachable at once — including request spellings no publish could have enumerated, such as the
-/// leading-zero package-version aliases accepted by
-/// <see cref="Instances.InstanceDataVersionComparer.FindBestMatch"/>. Because invalidation is complete,
+/// unreachable at once — including request spellings no publish could have enumerated. Because invalidation is complete,
 /// <see cref="ResolutionTtlSeconds"/> is garbage collection rather than a correctness backstop, and
 /// there is no recurring database load to keep resolutions fresh.
 /// <para>
 /// Determinism is unaffected by any of this: a running instance is pinned to its
-/// <c>Instance.FlowVersion</c>, which is a full version, so it reads an immutable body. Only component
+/// <c>Instance.FlowVersion</c>, which is an exact version, so it reads an immutable body. Only component
 /// references that were <i>authored</i> with a range version (for example <c>view.version: "1"</c>)
 /// resolve dynamically, and they would do so with or without a cache.
 /// </para>

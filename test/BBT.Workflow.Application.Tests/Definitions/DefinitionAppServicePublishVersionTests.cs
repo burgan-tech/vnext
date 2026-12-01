@@ -91,6 +91,46 @@ public sealed class DefinitionAppServicePublishVersionTests
         await _instanceRepository.DidNotReceiveWithAnyArgs().FindByIdentifierWithFullDataAsync(default, default);
     }
 
+    [Theory]
+    [InlineData("1")]
+    [InlineData("1.0")]
+    [InlineData("latest")]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("1.0.0.0")]
+    [InlineData("v1.0.0")]
+    [InlineData("1.0.0+core")]
+    [InlineData("1.0.0-pkg.1.2.3+core")]
+    public async Task Publishing_a_version_that_is_not_exact_is_refused_before_anything_is_read_or_written(string version)
+    {
+        var existing = PersistedInstance(Key);
+        _instanceRepository.FindByIdentifierForDataAppendAsync(Key, Arg.Any<CancellationToken>()).Returns(existing);
+        _instanceRepository.ClearReceivedCalls();
+
+        var result = await _sut.PublishAsync(FlowInput(version));
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.InvalidComponentVersion);
+        result.Error.Code.ShouldBe("App:900008");
+        _instanceRepository.ReceivedCalls().ShouldBeEmpty();
+        _dataWriter.ReceivedCalls().ShouldBeEmpty();
+        await _castHandler.DidNotReceiveWithAnyArgs().HandleAsync(default!, default, default);
+    }
+
+    [Fact]
+    public async Task Publishing_an_exact_pre_release_version_is_accepted()
+    {
+        var existing = PersistedInstance(Key);
+        _instanceRepository.FindByIdentifierForDataAppendAsync(Key, Arg.Any<CancellationToken>()).Returns(existing);
+        _instanceRepository.FindDataVersionAsync(existing.Id, "1.1.0-rc.1", Arg.Any<CancellationToken>()).Returns((string?)null);
+
+        var result = await _sut.PublishAsync(FlowInput("1.1.0-rc.1"));
+
+        result.IsSuccess.ShouldBeTrue();
+        await _dataWriter.Received(1).AppendExplicitAsync(
+            existing, Arg.Any<Guid>(), "1.1.0-rc.1", Arg.Any<JsonData>(), Arg.Any<CancellationToken>());
+    }
+
     [Fact]
     public async Task Publishing_a_new_version_appends_it_through_the_funnel_with_the_tags()
     {

@@ -18,7 +18,7 @@ public interface ICacheSet : IDisposable
     /// <param name="domain">The domain identifier</param>
     /// <param name="key">The entity key</param>
     /// <param name="version">
-    /// The version that changed. A full version additionally drops that version's immutable body;
+    /// The version that changed. An exact version additionally drops that version's immutable body;
     /// any other form only invalidates resolutions.
     /// </param>
     /// <param name="cancellationToken">Token to monitor for cancellation requests</param>
@@ -59,13 +59,10 @@ public interface ICacheSet<T> : ICacheSet where T : class, IDomainEntity, IRefer
     /// <param name="version">The version to search for. Supports multiple formats:
     /// <list type="bullet">
     ///     <item><description>null/empty/"latest": the highest available version</description></item>
-    ///     <item><description>Full version (e.g., "1.5.6-pkg.1.1.56+core"): that exact revision. Build metadata is ignored, so "1.5.6-pkg.1.1.56" resolves identically</description></item>
-    ///     <item><description>Artifact version (e.g., "2.3.5"): the highest package version of that artifact</description></item>
-    ///     <item><description>Partial version (e.g., "1.2"): the highest version whose artifact major and minor match</description></item>
-    ///     <item><description>Major-only version (e.g., "1"): the highest version whose artifact major matches</description></item>
+    ///     <item><description>Exact version (e.g., "2.3.5"): that exact revision</description></item>
+    ///     <item><description>Partial version (e.g., "1.2"): the highest version whose major and minor match</description></item>
+    ///     <item><description>Major-only version (e.g., "1"): the highest version whose major matches</description></item>
     /// </list>
-    /// The artifact version dominates the package version when ranking, so "1.6.0-pkg.1.0.0" outranks
-    /// "1.5.0-pkg.9.9.9".
     /// </param>
     /// <param name="cancellationToken">Token to monitor for cancellation requests</param>
     /// <returns>

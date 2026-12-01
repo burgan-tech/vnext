@@ -62,7 +62,7 @@ public sealed class ComponentDiscoveryRouteTests
                 Type = "workflows",
                 Key = "flow-a",
                 Domain = "core",
-                Version = "1.0.0-pkg.1.0.350+core",
+                Version = "1.0.0",
                 Definition = new { }
             }));
         await using var app = await StartAsync(discovery);

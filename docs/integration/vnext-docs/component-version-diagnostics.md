@@ -15,7 +15,7 @@ status: pending
 
 ## What changed in the runtime
 
-New instances are pinned for life to the full version their request resolved to. When a domain team sees
+New instances are pinned for life to the exact version their request resolved to. When a domain team sees
 new instances start on an unexpected version, it can now find out why without database access:
 
 - `GET /api/v1/{domain}/components/{type}/{key}/versions` (new) lists a component's published versions,
@@ -50,10 +50,10 @@ GET /api/v1/contract/components/workflows/contract-approval-workflow/versions?pa
   "domain": "contract",
   "key": "contract-approval-workflow",
   "totalVersions": 190,
-  "latest": { "version": "1.0.0-pkg.1.0.350+contract", "outcome": "resolved", "source": "automatic" },
+  "latest": { "version": "1.0.1", "outcome": "resolved", "source": "automatic" },
   "items": [
-    { "version": "1.0.0-pkg.1.0.350+contract", "publishedAt": "2026-11-09T09:28:04Z", "latestRow": true },
-    { "version": "1.0.0-pkg.1.0.349+contract", "publishedAt": "2026-11-08T14:02:11Z", "latestRow": false }
+    { "version": "1.0.1", "publishedAt": "2026-11-09T09:28:04Z", "latestRow": true },
+    { "version": "1.0.0", "publishedAt": "2026-11-08T14:02:11Z", "latestRow": false }
   ],
   "page": 1,
   "pageSize": 20,
@@ -75,7 +75,7 @@ Re-resolution:
 
 ```http
 POST /api/v1/utilities/invalidate
-{ "domain": "contract", "flow": "sys-flows", "key": "contract-approval-workflow", "version": "1.0.0-pkg.1.0.350+contract" }
+{ "domain": "contract", "flow": "sys-flows", "key": "contract-approval-workflow", "version": "1.0.1" }
 ```
 
 It bumps the component's cache generation (every cached resolution becomes unreachable) and re-warms the

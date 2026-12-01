@@ -1,0 +1,20 @@
+{
+  "releaseNote": {
+    "summary": "The -pkg.PKG_VERSION+PKG_NAME version suffix is removed: versions are MAJOR.MINOR.PATCH, publish requires an exact version, and a one-way data migration strips the suffix from stored rows.",
+    "breaking": true,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "remove-pkg-version-format",
+      "type": "behavior",
+      "component": "definition",
+      "path": "component.version",
+      "since": "next",
+      "severity": "error",
+      "title": "Component and flow versions lose the -pkg suffix",
+      "description": "A version is MAJOR.MINOR.PATCH[-PRERELEASE]; the package suffix (-pkg.PKG_VERSION) and build metadata (+PKG_NAME) are gone. POST /api/v1/definitions/publish stores the version as given and rejects anything that is not exact (App:900008); a version that is already published answers 409 and is never overwritten. The init host no longer stamps the package version, so re-installing a package leaves an already published component version as it is (reported under 'existing'): a changed component needs a raised version. An exact request (1.0.1) resolves that version only; 1.0 and 1 still float. A default-version pointer accepts major, minor, exact or latest; the package-build pin is gone.",
+      "action": "Stop the runtime, back up the database, then run the DbMigrator of this release: migration RemovePackageSuffixFromVersions strips the suffix from InstancesData.Version, Instances.FlowVersion, InstancesCorrelations.SubFlowVersion, the agent version columns and, in the sys_* schemas, from versions written inside stored bodies. It cannot be reverted. Several package builds of one artifact collapse onto that version and the newest build stays the effective one, so an instance that pinned an older build of a re-shipped artifact runs the newest body afterwards. Replace package-stamped versions in component references, cross-domain references and client requests with the plain version, and flush the component cache (Redis) after the migration."
+    }
+  ]
+}

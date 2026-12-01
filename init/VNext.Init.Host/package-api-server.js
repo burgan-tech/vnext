@@ -6,10 +6,9 @@
  * This server provides an API endpoint to download npm packages and publish them to vnext API.
  * It replicates the functionality of init-vnext-core.sh but exposes it as a REST API.
  * 
- * Version Format: MAJOR.MINOR.PATCH-pkg.PKG_VERSION+PKG_NAME
- * - MAJOR.MINOR.PATCH → Artifact version (from component's version field)
- * - pkg.PKG_VERSION → Package version (from vnext.config.json)
- * - PKG_NAME → Domain/Package name (from vnext.config.json)
+ * Versions: a component is published under the version its JSON file carries
+ * (MAJOR.MINOR.PATCH). Nothing is stamped onto it. A component whose version is already
+ * published is left as it is and reported under `existing`.
  */
 
 const http = require('http');
@@ -273,54 +272,7 @@ async function readVNextConfig(packagePath) {
 }
 
 /**
- * Generate version string in the format: MAJOR.MINOR.PATCH-pkg.PKG_VERSION+PKG_NAME
- * 
- * @param {string} artifactVersion - Component version (e.g., "1.0.0")
- * @param {string} packageVersion - Package version from vnext.config.json (e.g., "1.17.0")
- * @param {string} domain - Domain/Package name from vnext.config.json (e.g., "account")
- * @returns {string} Generated version (e.g., "1.0.0-pkg.1.17.0+account")
- */
-function generateVersion(artifactVersion, packageVersion, domain) {
-    if (!artifactVersion) {
-        artifactVersion = '1.0.0';
-    }
-    
-    return `${artifactVersion}-pkg.${packageVersion}+${domain}`;
-}
-
-/**
- * Update version fields in a component object
- * Updates version at root level only
- * 
- * NOTE: data[] items are processed separately by processSysFileData,
- * so we don't process them here to avoid double-processing.
- * 
- * @param {Object} component - Component object to update
- * @param {string} packageVersion - Package version from vnext.config.json
- * @param {string} domain - Domain from vnext.config.json
- * @returns {Object} Updated component object
- */
-function updateComponentVersions(component, packageVersion, domain) {
-    if (typeof component !== 'object' || component === null) {
-        return component;
-    }
-    
-    const updated = { ...component };
-    
-    // Update root level version (component's artifact version)
-    if (updated.version && typeof updated.version === 'string') {
-        const newVersion = generateVersion(updated.version, packageVersion, domain);
-        updated.version = newVersion;
-    }
-    
-    // NOTE: data[] items are NOT processed here - they are processed separately
-    // by processSysFileData which calls processComponentFile for each item
-    
-    return updated;
-}
-
-/**
- * Process component file: update versions and optionally replace domain
+ * Process component file: optionally replace domain
  * 
  * @param {Object} jsonData - Parsed JSON data from component file
  * @param {Object} vnextConfig - Config from vnext.config.json
@@ -331,10 +283,7 @@ function updateComponentVersions(component, packageVersion, domain) {
 function processComponentFile(jsonData, vnextConfig, shouldReplaceDomain, targetDomain) {
     let processed = { ...jsonData };
     
-    // Step 1: Update versions in the component
-    processed = updateComponentVersions(processed, vnextConfig.version, vnextConfig.domain);
-    
-    // Step 2: Replace domain at ALL levels if requested
+    // Replace domain at ALL levels if requested
     // Skip root-level crossDomain components — they intentionally target another domain
     if (shouldReplaceDomain && targetDomain) {
         if (processed.crossDomain === true) {
@@ -349,13 +298,13 @@ function processComponentFile(jsonData, vnextConfig, shouldReplaceDomain, target
 }
 
 /**
- * Process sys file data: update versions and domains for root object and data array items
+ * Process sys file data: replace domains for root object and data array items
  * 
  * Supports two structures:
  * 1. Object with data array: { key, version, domain, ..., data: [{ key, version, ... }, ...] }
  * 2. Plain array of components: [{ key, version, ... }, ...]
  * 
- * IMPORTANT: Both root object AND data[] items are processed for version/domain replacement
+ * IMPORTANT: Both root object AND data[] items are processed for domain replacement
  * 
  * @param {Object|Array} sysFileData - Parsed sys-*.json file (object with data array OR plain array)
  * @param {Object} vnextConfig - Config from vnext.config.json
@@ -606,12 +555,18 @@ async function uploadToVNextApi(jsonData, description) {
     });
     
     if (response.statusCode === 200 || response.statusCode === 201) {
-        return true;
+        return 'published';
+    } else if (response.statusCode === 409) {
+        // The runtime never overwrites a published version. A package that re-ships a component
+        // unchanged lands here on every install; one that changed the body without raising the
+        // version lands here too, and that change is NOT applied.
+        log.warn(`Already published, left unchanged: ${description} (raise the component version to publish a change)`);
+        return 'existing';
     } else {
         log.error(`Failed to upload ${description} — HTTP ${response.statusCode}`);
         logErrorResponse(response.body, description);
         log.detail(`Raw response body: ${response.body}`);
-        return false;
+        return 'failed';
     }
 }
 
@@ -725,13 +680,16 @@ async function processJsonFile(jsonFilePath, packagePath, componentType, vnextCo
                 const fileContent = await fs.readFile(jsonFilePath, 'utf8');
                 let jsonData = JSON.parse(fileContent);
                 
-                // Process: update versions and optionally replace domain
+                // Process: optionally replace domain
         jsonData = processSysFileData(jsonData, vnextConfig, shouldReplaceDomain, appDomain);
                 
                 // Upload to API
-                if (await uploadToVNextApi(jsonData, relativePath)) {
+                const outcome = await uploadToVNextApi(jsonData, relativePath);
+                if (outcome === 'published') {
                     results.success.push(relativePath);
             log.success(`Uploaded: ${relativePath}`);
+                } else if (outcome === 'existing') {
+                    results.existing.push(relativePath);
                 } else {
                     results.failed.push(relativePath);
             log.error(`Failed to upload: ${relativePath}`);
@@ -746,7 +704,7 @@ async function processJsonFile(jsonFilePath, packagePath, componentType, vnextCo
             }
 
     if (job) {
-        const current = results.success.length + results.failed.length;
+        const current = results.success.length + results.failed.length + results.existing.length;
         updateJob(job, {
             progress: {
                 ...job.progress,
@@ -899,7 +857,8 @@ async function processPackage(packagePath, packageName, appDomain, isRuntimePack
     const results = {
         success: [],
         failed: [],
-        skipped: []
+        skipped: [],
+        existing: []
     };
     
     if (isRuntimePackage) {
@@ -1225,6 +1184,7 @@ async function runPackagePublishJob(job, opts) {
                 successful: results.success,
                 failed: results.failed,
                 skipped: results.skipped,
+                existing: results.existing,
                 publishCompleted: publishCompletedResult,
             },
             progress: { ...job.progress, phase: 'done' },
@@ -1246,6 +1206,7 @@ async function runPackagePublishJob(job, opts) {
                     successful: results.success,
                     failed: results.failed,
                     skipped: results.skipped,
+                    existing: results.existing,
                 } : {
                     success: false,
                     message: 'Job cancelled by user before any uploads occurred.',

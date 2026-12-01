@@ -39,56 +39,53 @@ public sealed class RuntimeCacheBackendTests
     [Fact]
     public async Task LoadVersionsAsync_ReturnsTheStoredVersionStrings()
     {
-        Published("1.0.0-pkg.1.0.9+core", "1.0.0-pkg.1.0.123+core");
+        Published("1.0.9", "1.0.123");
 
         var result = await _sut.LoadVersionsAsync(Domain, Key);
 
-        result.Value!.ShouldBe(["1.0.0-pkg.1.0.9+core", "1.0.0-pkg.1.0.123+core"]);
+        result.Value!.ShouldBe(["1.0.9", "1.0.123"]);
     }
 
     [Fact]
-    public async Task FullVersionWithoutBuildMetadata_LoadsTheStoredRowAlone()
+    public async Task ExactVersion_LoadsTheStoredRowAlone()
     {
-        Published("1.0.0-pkg.1.0.99+core", "1.0.0-pkg.1.0.123+core");
-        Body("1.0.0-pkg.1.0.123+core");
+        Published("1.0.99", "1.0.123");
+        Body("1.0.123");
 
-        var result = await _sut.LoadAsync(Domain, Key, "1.0.0-pkg.1.0.123");
+        var result = await _sut.LoadAsync(Domain, Key, "1.0.123");
 
         result.IsSuccess.ShouldBeTrue();
-        result.Value!.Version.ShouldBe("1.0.0-pkg.1.0.123+core");
+        result.Value!.Version.ShouldBe("1.0.123");
+        await _runtime.DidNotReceive().GetVersionsAsync<View>(Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task FullVersionMatchingTwoBuildMetadataSpellings_PicksTheOrdinalFirstEveryTime()
+    public async Task ExactVersionNotPublished_IsNotFound_AndNeverAnsweredByANeighbour()
     {
-        Published("2.1.0-pkg.1.0.168+customer", "2.1.0-pkg.1.0.168+core");
-        Body("2.1.0-pkg.1.0.168+core");
+        Published("1.0.99", "1.0.124");
+        Body("1.0.99");
+        Body("1.0.124");
 
-        var result = await _sut.LoadAsync(Domain, Key, "2.1.0-pkg.1.0.168");
-
-        result.Value!.Version.ShouldBe("2.1.0-pkg.1.0.168+core");
-        await _runtime.DidNotReceive().GetAsync<View>(Key, "2.1.0-pkg.1.0.168+customer", Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task FullVersionNotPublished_IsNotFound()
-    {
-        Published("1.0.0-pkg.1.0.99+core");
-
-        var result = await _sut.LoadAsync(Domain, Key, "1.0.0-pkg.1.0.123");
+        var result = await _sut.LoadAsync(Domain, Key, "1.0.123");
 
         result.IsSuccess.ShouldBeFalse();
+        await _runtime.Received(1).GetAsync<View>(Key, "1.0.123", Arg.Any<CancellationToken>());
+        await _runtime.DidNotReceive().GetVersionsAsync<View>(Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
-    [Fact]
-    public async Task ArtifactVersion_IsResolvedByTheSingleRowLookup()
+    [Theory]
+    [InlineData("1.0", "1.0")]
+    [InlineData("1", "1")]
+    [InlineData("latest", "latest")]
+    [InlineData(null, "latest")]
+    public async Task FloatingVersion_IsResolvedByTheSingleRowLookup(string? requested, string forwarded)
     {
-        _runtime.GetAsync<View>(Key, "1.0.0", Arg.Any<CancellationToken>())
-            .Returns(CacheSetTestHarness.CreateView("1.0.0-pkg.1.0.123+core"));
+        _runtime.GetAsync<View>(Key, forwarded, Arg.Any<CancellationToken>())
+            .Returns(CacheSetTestHarness.CreateView("1.0.123"));
 
-        var result = await _sut.LoadAsync(Domain, Key, "1.0.0");
+        var result = await _sut.LoadAsync(Domain, Key, requested);
 
-        result.Value!.Version.ShouldBe("1.0.0-pkg.1.0.123+core");
+        result.Value!.Version.ShouldBe("1.0.123");
     }
 
     private void Published(params string[] versions)

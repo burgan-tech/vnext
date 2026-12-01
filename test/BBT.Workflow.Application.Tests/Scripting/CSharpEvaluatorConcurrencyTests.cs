@@ -226,7 +226,7 @@ public sealed class CSharpEvaluatorConcurrencyTests
     [Fact]
     public async Task CompileToInstanceAsync_WhenContentChanges_ShouldCompileFreshAndKeepTheOldTypeUsable()
     {
-        // The version-bump contract: a domain package publish (1.0.0-pkg.1.0.1 -> 1.0.0-pkg.1.0.2)
+        // The version-bump contract: a domain package publish (1.0.1 -> 1.0.2)
         // changes the mapping's decoded content while its authored name/reference stays the same.
         // The cache key is content-addressed, so the new content MUST compile fresh — a stale cached
         // type served for new content would silently run the old version's logic — and the old

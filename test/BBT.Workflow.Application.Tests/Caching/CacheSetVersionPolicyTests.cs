@@ -197,18 +197,18 @@ public class CacheSetVersionPolicyTests
     }
 
     [Fact]
-    public async Task FullVersion_ShouldBypassPolicy()
+    public async Task ExactVersion_ShouldBypassPolicy()
     {
-        // Arrange - the pointer holds the flow at 1.0.0; the full version above it stays reachable.
-        var (harness, policy) = Create("1.0.0-pkg.1.0.0");
-        harness.Publish("1.0.0-pkg.1.0.0", "1.1.0-pkg.1.0.0");
+        // Arrange - the pointer holds the flow at 1.0.0; the exact version above it stays reachable.
+        var (harness, policy) = Create("1.0.0");
+        harness.Publish("1.0.0", "1.1.0");
 
         // Act
-        var result = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.1.0-pkg.1.0.0");
+        var result = await harness.Sut.GetByVersionAsync(TestDomain, TestKey, "1.1.0");
 
         // Assert
         result.IsSuccess.ShouldBeTrue();
-        result.Value!.Version.ShouldBe("1.1.0-pkg.1.0.0");
+        result.Value!.Version.ShouldBe("1.1.0");
         policy.Calls.ShouldBe(0);
     }
 

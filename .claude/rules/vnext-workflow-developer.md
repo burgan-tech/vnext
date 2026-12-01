@@ -296,7 +296,7 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 
 ## Flow default version
 
-- A flow's `sys-version-registry` pointer caps floating version requests; `sys-*` and full versions bypass it, a bad pointer fails closed. Full guide: `docs/runtime/flow-default-version.md`.
+- A flow's `sys-version-registry` pointer caps floating version requests; `sys-*` and exact (`M.m.p`) versions bypass it, a bad pointer fails closed. Full guide: `docs/runtime/flow-default-version.md`.
 
 ## Status / State / Type Semantics
 

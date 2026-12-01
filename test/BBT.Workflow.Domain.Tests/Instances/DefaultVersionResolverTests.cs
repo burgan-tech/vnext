@@ -57,7 +57,7 @@ public class DefaultVersionResolverTests
     [InlineData("2.4", null, null, VersionResolutionOutcome.PointerInvalid, VersionResolutionSource.Default)]
     [InlineData("2.4", "2", null, VersionResolutionOutcome.PointerInvalid, VersionResolutionSource.Default)]
     [InlineData("2.4", "2.2.0", "2.2.0", VersionResolutionOutcome.Resolved, VersionResolutionSource.Explicit)]
-    [InlineData("2.4", "2.2.0-pkg.1.0.0", null, VersionResolutionOutcome.NotFound, VersionResolutionSource.Explicit)]
+    [InlineData("2.4", "2.2.0-alpha.1", null, VersionResolutionOutcome.NotFound, VersionResolutionSource.Explicit)]
     [InlineData("2.1.0", "9.9.9", null, VersionResolutionOutcome.NotFound, VersionResolutionSource.Explicit)]
     public void Resolve_ShouldFollowPolicyTable(
         string? pointer,
@@ -74,46 +74,33 @@ public class DefaultVersionResolverTests
     }
 
     [Theory]
-    [InlineData("2.1.0-pkg.1.0.168", null, "2.1.0-pkg.1.0.168+core", VersionResolutionSource.Default)]
-    [InlineData("2.1.0-pkg.1.0.168", "2.1", "2.1.0-pkg.1.0.168+core", VersionResolutionSource.Ceiling)]
-    [InlineData("2.1.0-pkg.1.0.168", "2.1.0-pkg.1.0.169", "2.1.0-pkg.1.0.169+core", VersionResolutionSource.Explicit)]
-    [InlineData("2.1.0-pkg.1.0.168+core", null, "2.1.0-pkg.1.0.168+core", VersionResolutionSource.Default)]
-    public void Resolve_ShouldMatchFullPointerIgnoringBuildMetadata(
-        string pointer,
-        string? requested,
-        string expectedVersion,
-        VersionResolutionSource expectedSource)
+    [InlineData("2.1.1")]
+    [InlineData("2.1.0-alpha.1")]
+    [InlineData("9.9.9")]
+    public void Resolve_ShouldReportPointerInvalid_WhenExactPointerMatchesNoPublishedVersion(string pointer)
     {
-        string[] published = ["2.1.0-pkg.1.0.168+core", "2.1.0-pkg.1.0.169+core", "2.2.0-pkg.1.0.170+core"];
-
-        var result = DefaultVersionResolver.Resolve(published, pointer, requested);
-
-        result.Version.ShouldBe(expectedVersion);
-        result.Outcome.ShouldBe(VersionResolutionOutcome.Resolved);
-        result.Source.ShouldBe(expectedSource);
-    }
-
-    [Fact]
-    public void Resolve_ShouldReportPointerInvalid_WhenFullPointerMatchesNoBuild()
-    {
-        string[] published = ["2.1.0-pkg.1.0.168+core", "2.1.0-pkg.1.0.169+core"];
-
-        var result = DefaultVersionResolver.Resolve(published, "2.1.0-pkg.1.0.999", requested: null);
+        // An exact pointer pins that one version: it never settles on a neighbour (2.1.0 / 2.1.3).
+        var result = DefaultVersionResolver.Resolve(Published, pointer, requested: null);
 
         result.Outcome.ShouldBe(VersionResolutionOutcome.PointerInvalid);
+        result.Version.ShouldBeNull();
+        result.EffectiveDefault.ShouldBeNull();
     }
 
     [Theory]
-    [InlineData("2.1.0", null, "2.1.0-pkg.1.1.0", VersionResolutionSource.Default)]
-    [InlineData("2.1.0-pkg.1.0.0", "2", "2.1.0-pkg.1.0.0", VersionResolutionSource.Ceiling)]
-    [InlineData("2.1", "2.2.0-pkg.1.0.0", "2.2.0-pkg.1.0.0", VersionResolutionSource.Explicit)]
-    public void Resolve_ShouldHandlePackageForms(
+    [InlineData("2.1.0-rc.1", null, "2.1.0-rc.1", VersionResolutionSource.Default)]
+    [InlineData("2.1.0-rc.1", "2.1", "2.1.0-rc.1", VersionResolutionSource.Ceiling)]
+    [InlineData("2.1.0-rc.1", "2", "2.1.0-rc.1", VersionResolutionSource.Ceiling)]
+    [InlineData("2.1.0-rc.1", "2.1.0", "2.1.0", VersionResolutionSource.Explicit)]
+    [InlineData("2.1", "2.1.0-rc.1", "2.1.0-rc.1", VersionResolutionSource.Explicit)]
+    public void Resolve_ShouldHandlePreReleaseForms(
         string pointer,
         string? requested,
         string expectedVersion,
         VersionResolutionSource expectedSource)
     {
-        string[] published = ["2.1.0-pkg.1.0.0", "2.1.0-pkg.1.1.0", "2.2.0-pkg.1.0.0"];
+        // A pre-release sorts below its release, so a pre-release pointer caps floating requests under it.
+        string[] published = ["2.1.0-rc.1", "2.1.0", "2.2.0"];
 
         var result = DefaultVersionResolver.Resolve(published, pointer, requested);
 
@@ -129,9 +116,7 @@ public class DefaultVersionResolverTests
     [InlineData("2")]
     [InlineData("2.1")]
     [InlineData("2.1.0")]
-    [InlineData("2.1.0-pkg.1.0.0")]
-    [InlineData("2.1.0-pkg.1.0.168")]
-    [InlineData("2.1.0-pkg.1.0.168+core")]
+    [InlineData("2.1.0-alpha.1")]
     public void IsValidPointer_ShouldAccept(string? pointer)
     {
         DefaultVersionResolver.IsValidPointer(pointer).ShouldBeTrue();
@@ -142,8 +127,10 @@ public class DefaultVersionResolverTests
     [InlineData("  ")]
     [InlineData("2.x")]
     [InlineData("v2")]
-    [InlineData("2.1.0-pkg.1.0")]
-    [InlineData("2.1.0-pkg.1")]
+    [InlineData("2.1.0.0")]
+    [InlineData("2.1.0-")]
+    [InlineData("2.1.0+core")]
+    [InlineData("2.1.0-pkg.1.0.168+core")]
     public void IsValidPointer_ShouldReject(string pointer)
     {
         DefaultVersionResolver.IsValidPointer(pointer).ShouldBeFalse();

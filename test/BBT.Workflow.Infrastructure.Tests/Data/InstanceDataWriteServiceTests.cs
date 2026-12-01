@@ -80,13 +80,6 @@ public class InstanceDataWriteServiceTests
     }
 
     [Fact]
-    public void IncrementVersion_PreservesPkgSuffixAndMetadata()
-    {
-        InstanceData.IncrementVersion("1.0.5-pkg.1.17.0+account", VersionStrategy.IncreasePatch)
-            .ShouldBe("1.0.6-pkg.1.17.0+account");
-    }
-
-    [Fact]
     public void PlanAppend_NoHead_StartsTheChainAtDefaultVersion()
     {
         // Exercises the default (new, single-pass) pipeline — legacyPipeline: false — since that

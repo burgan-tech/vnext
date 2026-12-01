@@ -39,6 +39,12 @@ public sealed class DefinitionAppService(
     public async Task<Result> PublishAsync(PublishInput input, CancellationToken cancellationToken = default)
     {
         runtimeInfoProvider.Check(input.Domain);
+
+        // Publish stores the version exactly as given and never derives one: only an exact
+        // MAJOR.MINOR.PATCH names a single row, so the version-exists check below is an equality check.
+        if (!InstanceDataVersionComparer.IsExactVersion(input.Version))
+            return Result.Fail(WorkflowErrors.InvalidComponentVersion(input.Version));
+
         // The publish route carries no {domain}: serve the call as the component's domain, so a
         // co-hosted domain's definitions land in its own (prefixed) schemas.
         using var domainScope = runtimeInfoProvider.UseDomain(input.Domain);

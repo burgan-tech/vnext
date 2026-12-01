@@ -386,212 +386,14 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
             Assert.Equal(0, result);
     }
 
-    #region Extended Version Format Tests (MAJOR.MINOR.PATCH-pkg.PKG_VERSION+PKG_NAME)
+    #region Pre-Release Versions
 
     [Theory]
-    [InlineData("1.0.0-pkg.1.2.1+account", "1.0.0-pkg.1.2.2+account", -1)] // Same artifact, lower pkg version
-    [InlineData("1.0.0-pkg.1.2.2+account", "1.0.0-pkg.1.2.1+account", 1)]  // Same artifact, higher pkg version
-    [InlineData("1.0.0-pkg.1.2.0+account", "1.0.0-pkg.1.2.0+account", 0)]  // Same artifact and pkg version
-    [InlineData("2.0.0-pkg.1.3.0+account", "1.0.0-pkg.1.2.2+account", 1)]  // Higher artifact version wins
-    [InlineData("1.0.0-pkg.1.2.2+account", "2.0.0-pkg.1.3.0+account", -1)] // Lower artifact version loses
-    [InlineData("2.0.0-pkg.1.3.1+account", "2.0.0-pkg.1.3.0+account", 1)]  // Same artifact, higher pkg version
-    public void Compare_ShouldHandleExtendedVersionFormat(string version1, string version2, int expected)
-    {
-        // Arrange
-        var data1 = CreateInstanceData(version1);
-        var data2 = CreateInstanceData(version2);
-
-        // Act
-        var result = _comparer.Compare(data1, data2);
-
-        // Assert
-        if (expected < 0)
-            Assert.True(result < 0, $"Expected {version1} < {version2}");
-        else if (expected > 0)
-            Assert.True(result > 0, $"Expected {version1} > {version2}");
-        else
-            Assert.Equal(0, result);
-    }
-
-    [Theory]
-    [InlineData("1.0.0-pkg.1.2.0+account", "1.0.0-pkg.1.2.0+different", 0)] // Build metadata doesn't affect comparison
-    [InlineData("1.0.0-pkg.1.2.0+aaa", "1.0.0-pkg.1.2.0+zzz", 0)]           // Build metadata doesn't affect comparison
-    [InlineData("2.0.0-pkg.1.0.0+app1", "1.0.0-pkg.9.9.9+app2", 1)]         // Artifact version takes priority
-    public void Compare_ShouldIgnoreBuildMetadata(string version1, string version2, int expected)
-    {
-        // Arrange
-        var data1 = CreateInstanceData(version1);
-        var data2 = CreateInstanceData(version2);
-
-        // Act
-        var result = _comparer.Compare(data1, data2);
-
-        // Assert
-        if (expected < 0)
-            Assert.True(result < 0, $"Expected {version1} < {version2}");
-        else if (expected > 0)
-            Assert.True(result > 0, $"Expected {version1} > {version2}");
-        else
-            Assert.Equal(0, result);
-    }
-
-    [Theory]
-    [InlineData("1.0.0", "1.0.0-pkg.1.0.0+account", -1)] // Simple version < extended with pkg
-    [InlineData("1.0.0-pkg.1.0.0+account", "1.0.0", 1)]  // Extended with pkg > simple version
-    [InlineData("2.0.0", "1.0.0-pkg.9.9.9+account", 1)]  // Higher artifact wins
-    public void Compare_ShouldHandleMixedSimpleAndExtendedVersions(string version1, string version2, int expected)
-    {
-        // Arrange
-        var data1 = CreateInstanceData(version1);
-        var data2 = CreateInstanceData(version2);
-
-        // Act
-        var result = _comparer.Compare(data1, data2);
-
-        // Assert
-        if (expected < 0)
-            Assert.True(result < 0, $"Expected {version1} < {version2}");
-        else if (expected > 0)
-            Assert.True(result > 0, $"Expected {version1} > {version2}");
-        else
-            Assert.Equal(0, result);
-    }
-
-    [Fact]
-    public void Compare_WithExtendedVersionList_ShouldSortCorrectly()
-    {
-        // Arrange
-        var list = new List<InstanceData>
-        {
-            CreateInstanceData("1.0.0-pkg.1.2.2+account"),
-            CreateInstanceData("1.0.0-pkg.1.2.0+account"),
-            CreateInstanceData("2.0.0-pkg.1.3.0+account"),
-            CreateInstanceData("1.0.0-pkg.1.2.1+account"),
-            CreateInstanceData("2.0.0-pkg.1.3.1+account")
-        };
-
-        // Act
-        var sorted = list.OrderBy(x => x, _comparer).ToList();
-
-        // Assert - Should be sorted by artifact version first, then by pkg version
-        Assert.Equal("1.0.0-pkg.1.2.0+account", sorted[0].Version);
-        Assert.Equal("1.0.0-pkg.1.2.1+account", sorted[1].Version);
-        Assert.Equal("1.0.0-pkg.1.2.2+account", sorted[2].Version);
-        Assert.Equal("2.0.0-pkg.1.3.0+account", sorted[3].Version);
-        Assert.Equal("2.0.0-pkg.1.3.1+account", sorted[4].Version);
-    }
-
-    [Fact]
-    public void Compare_WithExtendedVersionDescending_ShouldReturnHighestFirst()
-    {
-        // Arrange
-        var list = new List<InstanceData>
-        {
-            CreateInstanceData("1.0.0-pkg.1.2.0+account"),
-            CreateInstanceData("2.0.0-pkg.1.3.0+account"),
-            CreateInstanceData("1.0.0-pkg.1.2.2+account"),
-            CreateInstanceData("2.0.0-pkg.1.3.1+account"),
-            CreateInstanceData("1.0.0-pkg.1.2.1+account")
-        };
-
-        // Act
-        var sorted = list.OrderByDescending(x => x, _comparer).ToList();
-
-        // Assert - Highest version first
-        Assert.Equal("2.0.0-pkg.1.3.1+account", sorted[0].Version);
-        Assert.Equal("2.0.0-pkg.1.3.0+account", sorted[1].Version);
-        Assert.Equal("1.0.0-pkg.1.2.2+account", sorted[2].Version);
-        Assert.Equal("1.0.0-pkg.1.2.1+account", sorted[3].Version);
-        Assert.Equal("1.0.0-pkg.1.2.0+account", sorted[4].Version);
-    }
-
-    [Theory]
-    [InlineData("1.0.0-pkg.1.2.0+account", true)]
-    [InlineData("2.0.0-pkg.10.20.30+myapp", true)]
-    [InlineData("1.0.0", false)]
-    [InlineData("1.0.0+metadata", false)]
-    [InlineData("invalid", false)]
-    public void HasPackageVersion_ShouldDetectPackageVersionCorrectly(string version, bool expected)
-    {
-        // Act
-        var result = InstanceDataVersionComparer.HasPackageVersion(version);
-
-        // Assert
-        Assert.Equal(expected, result);
-    }
-
-    [Theory]
-    [InlineData("1.0.0-pkg.1.2.0+account", "1.0.0")]
-    [InlineData("2.5.3-pkg.10.20.30+myapp", "2.5.3")]
-    [InlineData("1.0.0", "1.0.0")]
-    [InlineData("1.0.0+metadata", "1.0.0")]
-    public void GetArtifactVersion_ShouldExtractArtifactVersionCorrectly(string fullVersion, string expectedArtifact)
-    {
-        // Act
-        var result = InstanceDataVersionComparer.GetArtifactVersion(fullVersion);
-
-        // Assert
-        Assert.Equal(expectedArtifact, result);
-    }
-
-    [Fact]
-    public void ParseVersion_ShouldParseExtendedFormatCorrectly()
-    {
-        // Arrange & Act
-        var parsed = InstanceDataVersionComparer.ParseVersion("1.2.3-pkg.4.5.6+myapp");
-
-        // Assert
-        Assert.Equal("1.2.3", parsed.ArtifactVersion);
-        Assert.Equal("4.5.6", parsed.PackageVersion);
-    }
-
-    [Fact]
-    public void ParseVersion_ShouldParseSimpleVersionCorrectly()
-    {
-        // Arrange & Act
-        var parsed = InstanceDataVersionComparer.ParseVersion("1.2.3");
-
-        // Assert
-        Assert.Equal("1.2.3", parsed.ArtifactVersion);
-        Assert.Null(parsed.PackageVersion);
-    }
-
-    [Fact]
-    public void ParseVersion_ShouldHandleVersionWithOnlyMetadata()
-    {
-        // Arrange & Act
-        var parsed = InstanceDataVersionComparer.ParseVersion("1.2.3+metadata");
-
-        // Assert
-        Assert.Equal("1.2.3", parsed.ArtifactVersion);
-        Assert.Null(parsed.PackageVersion);
-    }
-
-    #endregion
-
-    #region Pre-Release Version Format Tests
-
-    [Theory]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "1.0.0-alpha.1", "1.17.0")]
-    [InlineData("1.0.0-beta-pkg.1.2.0+customer", "1.0.0-beta", "1.2.0")]
-    [InlineData("2.0.0-rc.1-pkg.2.5.1+myapp", "2.0.0-rc.1", "2.5.1")]
-    [InlineData("1.0.0-alpha.1.2-pkg.1.0.0+test", "1.0.0-alpha.1.2", "1.0.0")]
-    public void ParseVersion_ShouldParsePreReleaseVersionCorrectly(string version, string expectedArtifact, string expectedPackage)
-    {
-        // Act
-        var parsed = InstanceDataVersionComparer.ParseVersion(version);
-
-        // Assert
-        Assert.Equal(expectedArtifact, parsed.ArtifactVersion);
-        Assert.Equal(expectedPackage, parsed.PackageVersion);
-    }
-
-    [Theory]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "1.0.0-alpha.1-pkg.1.17.0+different", 0)] // Same version, different metadata
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "1.0.0-alpha.1-pkg.1.18.0+account", -1)] // Same artifact, lower pkg
-    [InlineData("1.0.0-alpha.1-pkg.1.18.0+account", "1.0.0-alpha.1-pkg.1.17.0+account", 1)]  // Same artifact, higher pkg
-    [InlineData("1.0.0-beta-pkg.1.0.0+account", "1.0.0-alpha-pkg.1.0.0+account", 1)]         // beta > alpha (string comparison)
-    [InlineData("2.0.0-alpha.1-pkg.1.0.0+account", "1.0.0-pkg.1.0.0+account", 1)]            // 2.0.0-alpha.1 > 1.0.0
+    [InlineData("1.0.0-alpha", "1.0.0", -1)]        // a pre-release orders below its release
+    [InlineData("1.0.0", "1.0.0-alpha", 1)]
+    [InlineData("1.0.0-beta", "1.0.0-alpha", 1)]    // beta > alpha
+    [InlineData("1.0.0-alpha.1", "1.0.0-ALPHA.1", 0)]
+    [InlineData("2.0.0-alpha.1", "1.0.0", 1)]       // the core version dominates
     public void Compare_ShouldHandlePreReleaseVersions(string version1, string version2, int expected)
     {
         // Arrange
@@ -616,166 +418,147 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
         // Arrange
         var list = new List<InstanceData>
         {
-            CreateInstanceData("1.0.0-alpha.1-pkg.1.17.0+account"),
-            CreateInstanceData("1.0.0-pkg.1.17.0+account"),
-            CreateInstanceData("1.0.0-beta-pkg.1.17.0+account"),
-            CreateInstanceData("1.0.0-alpha.1-pkg.1.18.0+account"),
-            CreateInstanceData("2.0.0-rc.1-pkg.1.0.0+account")
+            CreateInstanceData("1.0.0-alpha.1"),
+            CreateInstanceData("1.0.0"),
+            CreateInstanceData("1.0.0-beta"),
+            CreateInstanceData("2.0.0-rc.1"),
+            CreateInstanceData("1.0.1")
         };
 
         // Act
-        var sorted = list.OrderByDescending(x => x, _comparer).ToList();
-
-        // Assert - Higher versions first
-        Assert.StartsWith("2.0.0", sorted[0].Version); // 2.0.0-rc.1 is highest
-    }
-
-    [Theory]
-    [InlineData("1.0.0-pkg.1.17.0+account+build.123", "1.0.0", "1.17.0")] // Multiple build metadata
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account+build.456", "1.0.0-alpha.1", "1.17.0")] // Pre-release with multiple metadata
-    public void ParseVersion_ShouldHandleMultipleBuildMetadata(string version, string expectedArtifact, string expectedPackage)
-    {
-        // Act
-        var parsed = InstanceDataVersionComparer.ParseVersion(version);
+        var sorted = list.OrderByDescending(x => x, _comparer).Select(x => x.Version).ToList();
 
         // Assert
-        Assert.Equal(expectedArtifact, parsed.ArtifactVersion);
-        Assert.Equal(expectedPackage, parsed.PackageVersion);
-    }
-
-    [Theory]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "1.0.0-alpha.1")]
-    [InlineData("1.0.0-beta.2-pkg.1.2.0+customer", "1.0.0-beta.2")]
-    [InlineData("2.0.0-rc.1-pkg.2.5.1+myapp", "2.0.0-rc.1")]
-    public void GetArtifactVersion_ShouldExtractPreReleaseArtifact(string fullVersion, string expectedArtifact)
-    {
-        // Act
-        var result = InstanceDataVersionComparer.GetArtifactVersion(fullVersion);
-
-        // Assert
-        Assert.Equal(expectedArtifact, result);
+        Assert.Equal(new[] { "2.0.0-rc.1", "1.0.1", "1.0.0", "1.0.0-beta", "1.0.0-alpha.1" }, sorted);
     }
 
     #endregion
 
-    #region Package Version Only Matching Tests
+    #region Exact Versions
 
-    [Fact]
-    public void MatchesPackage_ShouldMatchPackageVersionPart()
+    [Theory]
+    [InlineData("1.0.0")]
+    [InlineData("10.20.30")]
+    [InlineData("1.0.0-alpha")]
+    [InlineData("1.0.0-alpha.1")]
+    [InlineData("2.0.0-rc.1")]
+    public void IsExactVersion_ShouldAccept_MajorMinorPatch(string version)
     {
-        // Arrange & Act & Assert
-        Assert.True(InstanceDataVersionComparer.MatchesPackage("1.0.0-pkg.00.01.417+onboarding", "00.01.417"));
-        Assert.True(InstanceDataVersionComparer.MatchesPackage("1.0.0-pkg.1.17.0+account", "1.17.0"));
+        Assert.True(InstanceDataVersionComparer.IsExactVersion(version));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("latest")]
+    [InlineData("1")]
+    [InlineData("1.0")]
+    [InlineData("1.0.0.0")]
+    [InlineData("v1.0.0")]
+    [InlineData("1.0.0+core")]                 // build metadata is not part of the format
+    [InlineData("1.0.0-pkg.1.17.0+account")]   // the retired package-stamped form
+    [InlineData("1.0.0-pkg.1.17.0")]           // parses as a pre-release, but see the next test
+    public void IsExactVersion_ShouldReject_EverythingElse(string? version)
+    {
+        // "1.0.0-pkg.1.17.0" is syntactically a pre-release, so it is the one row that is exact.
+        var expected = version == "1.0.0-pkg.1.17.0";
+
+        Assert.Equal(expected, InstanceDataVersionComparer.IsExactVersion(version));
     }
 
     [Fact]
-    public void MatchesPackage_ShouldNormalizeLeadingZeros()
-    {
-        Assert.True(InstanceDataVersionComparer.MatchesPackage("1.0.0-pkg.00.01.417+onboarding", "0.1.417"));
-        Assert.True(InstanceDataVersionComparer.MatchesPackage("1.0.0-pkg.0.1.417+onboarding", "00.01.417"));
-    }
-
-    [Fact]
-    public void MatchesPackage_ShouldReturnFalse_WhenNoPackageVersion()
-    {
-        Assert.False(InstanceDataVersionComparer.MatchesPackage("1.0.0", "1.0.0"));
-        Assert.False(InstanceDataVersionComparer.MatchesPackage("1.0.0+metadata", "1.0.0"));
-    }
-
-    [Fact]
-    public void MatchesPackage_ShouldReturnFalse_WhenPackageVersionDoesNotMatch()
-    {
-        Assert.False(InstanceDataVersionComparer.MatchesPackage("1.0.0-pkg.1.17.0+account", "2.0.0"));
-        Assert.False(InstanceDataVersionComparer.MatchesPackage("1.0.0-pkg.00.01.417+onboarding", "00.02.417"));
-    }
-
-    [Fact]
-    public void FindBestMatch_ShouldMatchByPackageVersion_WhenNoArtifactMatch()
-    {
-        // Arrange - DB'deki versiyonlar
-        var versions = new List<string>
-        {
-            "1.0.0-pkg.00.01.417+onboarding",
-            "1.0.0-pkg.00.01.418+onboarding",
-            "2.0.0-pkg.00.02.100+account"
-        };
-
-        // Act - İstekteki versiyon sadece package version kısmı
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "00.01.417");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.00.01.417+onboarding", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ShouldReturnHighestVersion_WhenMultiplePackageMatches()
-    {
-        // Arrange - Farklı artifact versiyonları aynı package version ile
-        var versions = new List<string>
-        {
-            "1.0.0-pkg.00.01.417+onboarding",
-            "2.0.0-pkg.00.01.417+account"
-        };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "00.01.417");
-
-        // Assert - En yüksek versiyon dönmeli
-        Assert.Equal("2.0.0-pkg.00.01.417+account", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ShouldPreferArtifactMatch_OverPackageMatch()
-    {
-        // Arrange - "1.0.0" hem artifact hem de başka bir versiyonun package'ı olabilir
-        var versions = new List<string>
-        {
-            "1.0.0-pkg.1.17.0+account",
-            "2.0.0-pkg.1.0.0+other"
-        };
-
-        // Act - "1.0.0" artifact version olarak match bulmalı
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0");
-
-        // Assert - Artifact match öncelikli olmalı
-        Assert.Equal("1.0.0-pkg.1.17.0+account", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ShouldMatchPackageVersion_WithLeadingZerosNormalized()
+    public void FindBestMatch_ExactRequest_ShouldReturnThatVersionOnly()
     {
         // Arrange
-        var versions = new List<string>
-        {
-            "1.0.0-pkg.00.01.417+onboarding"
-        };
+        var versions = new List<string> { "1.0.0", "1.0.1", "1.0.2", "1.1.0" };
 
-        // Act - Leading zero farkı olan aynı versiyon
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "0.1.417");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.00.01.417+onboarding", result);
+        // Act & Assert
+        Assert.Equal("1.0.1", InstanceDataVersionComparer.FindBestMatch(versions, "1.0.1"));
     }
 
     [Fact]
-    public void FindBestMatch_ShouldReturnNull_WhenNoPackageMatch()
+    public void FindBestMatch_ExactRequest_ShouldNotFallBackToANeighbour()
+    {
+        // Arrange - the line exists, the patch does not: an exact request never floats.
+        var versions = new List<string> { "1.0.0", "1.0.2", "1.1.0" };
+
+        // Act & Assert
+        Assert.Null(InstanceDataVersionComparer.FindBestMatch(versions, "1.0.1"));
+        Assert.Null(InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-alpha"));
+    }
+
+    [Fact]
+    public void FindBestMatch_ExactRequest_ShouldBeCaseInsensitive_ForPrerelease()
     {
         // Arrange
-        var versions = new List<string>
-        {
-            "1.0.0-pkg.00.01.417+onboarding"
-        };
+        var versions = new List<string> { "1.0.0-alpha.1", "1.0.0" };
 
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "99.99.999");
+        // Act & Assert
+        Assert.Equal("1.0.0-alpha.1", InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-ALPHA.1"));
+    }
 
-        // Assert
-        Assert.Null(result);
+    [Fact]
+    public void FindBestMatch_PartialRequest_ShouldReturnHighestPatchOfTheLine()
+    {
+        // Arrange
+        var versions = new List<string> { "1.0.0", "1.0.9", "1.0.10", "1.1.0", "2.0.0" };
+
+        // Act & Assert - numeric, not lexicographic: 1.0.10 > 1.0.9
+        Assert.Equal("1.0.10", InstanceDataVersionComparer.FindBestMatch(versions, "1.0"));
+    }
+
+    [Fact]
+    public void FindBestMatch_MajorRequest_ShouldReturnHighestOfTheMajor()
+    {
+        // Arrange
+        var versions = new List<string> { "1.0.0", "1.9.0", "1.10.0", "2.0.0", "12.0.0" };
+
+        // Act & Assert
+        Assert.Equal("1.10.0", InstanceDataVersionComparer.FindBestMatch(versions, "1"));
+        Assert.Equal("12.0.0", InstanceDataVersionComparer.FindBestMatch(versions, "12"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("latest")]
+    [InlineData("LATEST")]
+    public void FindBestMatch_LatestRequest_ShouldReturnHighest(string? requested)
+    {
+        // Arrange
+        var versions = new List<string> { "1.0.0", "2.1.0", "2.0.5", "2.1.0-rc.1" };
+
+        // Act & Assert
+        Assert.Equal("2.1.0", InstanceDataVersionComparer.FindBestMatch(versions, requested));
+    }
+
+    [Fact]
+    public void FindBestMatch_FloatingRequest_ShouldReturnNull_WhenTheLineIsEmpty()
+    {
+        // Arrange
+        var versions = new List<string> { "1.0.0", "1.0.1" };
+
+        // Act & Assert
+        Assert.Null(InstanceDataVersionComparer.FindBestMatch(versions, "1.1"));
+        Assert.Null(InstanceDataVersionComparer.FindBestMatch(versions, "2"));
+        Assert.Null(InstanceDataVersionComparer.FindBestMatch(new List<string>(), "1.0"));
+    }
+
+    [Fact]
+    public void FindBestMatch_UnknownSpelling_ShouldResolveOnlyVerbatim()
+    {
+        // Arrange - a stored spelling outside the format still resolves when asked for verbatim.
+        var versions = new List<string> { "1.0.0", "draft" };
+
+        // Act & Assert
+        Assert.Equal("draft", InstanceDataVersionComparer.FindBestMatch(versions, "DRAFT"));
+        Assert.Null(InstanceDataVersionComparer.FindBestMatch(versions, "other"));
     }
 
     #endregion
 
-    #region Cache Key Algebra (NormalizeRequest / CanonicalFullVersion / GetMajor / GetMajorMinor)
+    #region Cache Key Algebra (NormalizeRequest / GetMajor / GetMajorMinor)
 
     [Theory]
     [InlineData(null, "latest")]
@@ -787,7 +570,7 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
     [InlineData("1", "1")]
     [InlineData(" 1.2 ", "1.2")]
     [InlineData("2.3.5", "2.3.5")]
-    [InlineData(" 1.5.6-PKG.1.1.56+Core ", "1.5.6-pkg.1.1.56+core")]
+    [InlineData(" 1.5.6-RC.1 ", "1.5.6-rc.1")]
     public void NormalizeRequest_ShouldCollapseEquivalentSpellings(string? requested, string expected)
     {
         // Act
@@ -816,47 +599,13 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Theory]
-    [InlineData("1.5.6-pkg.1.1.56+core", "1.5.6-pkg.1.1.56")]
-    [InlineData("1.5.6-pkg.1.1.56", "1.5.6-pkg.1.1.56")]
-    [InlineData("1.0.0-pkg.1.17.0+account+build.123", "1.0.0-pkg.1.17.0")]
-    [InlineData("1.0.0", "1.0.0")]
-    [InlineData("1", "1")]
-    [InlineData(null, "")]
-    [InlineData("", "")]
-    public void CanonicalFullVersion_ShouldStripBuildMetadata(string? version, string expected)
-    {
-        // Act
-        var result = InstanceDataVersionComparer.CanonicalFullVersion(version);
-
-        // Assert
-        Assert.Equal(expected, result);
-    }
-
-    [Fact]
-    public void CanonicalFullVersion_ShouldGiveSameIdentityToVersionsThatCompareEqual()
-    {
-        // Arrange - build metadata does not affect ordering, so these are the same version and must
-        // therefore canonicalize to a single identity.
-        const string withMetadata = "1.5.6-pkg.1.1.56+core";
-        const string withoutMetadata = "1.5.6-pkg.1.1.56";
-
-        // Act & Assert
-        Assert.Equal(0, InstanceDataVersionComparer.StringVersionComparer.Instance
-            .Compare(withMetadata, withoutMetadata));
-        Assert.Equal(
-            InstanceDataVersionComparer.CanonicalFullVersion(withMetadata),
-            InstanceDataVersionComparer.CanonicalFullVersion(withoutMetadata));
-    }
-
-    [Theory]
-    [InlineData("1.2.3-pkg.1.0.0+account", "1")]
-    [InlineData("12.0.0-pkg.1.0.0+account", "12")]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "1")]
-    [InlineData("2.3.5", "2")]
+    [InlineData("1.2.3", "1")]
+    [InlineData("12.0.0", "12")]
+    [InlineData("1.0.0-alpha.1", "1")]
     [InlineData("1", null)]
     [InlineData(null, null)]
     [InlineData("", null)]
-    public void GetMajor_ShouldExtractArtifactMajor(string? version, string? expected)
+    public void GetMajor_ShouldExtractMajor(string? version, string? expected)
     {
         // Act
         var result = InstanceDataVersionComparer.GetMajor(version);
@@ -866,14 +615,13 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Theory]
-    [InlineData("1.2.3-pkg.1.0.0+account", "1.2")]
-    [InlineData("1.20.0-pkg.1.0.0+account", "1.20")]
-    [InlineData("1.0.0-alpha.1-pkg.1.17.0+account", "1.0")]
-    [InlineData("2.3.5", "2.3")]
+    [InlineData("1.2.3", "1.2")]
+    [InlineData("1.20.0", "1.20")]
+    [InlineData("1.0.0-alpha.1", "1.0")]
     [InlineData("1", null)]
     [InlineData(null, null)]
     [InlineData("", null)]
-    public void GetMajorMinor_ShouldExtractArtifactMajorMinor(string? version, string? expected)
+    public void GetMajorMinor_ShouldExtractMajorMinor(string? version, string? expected)
     {
         // Act
         var result = InstanceDataVersionComparer.GetMajorMinor(version);
@@ -883,272 +631,30 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Theory]
-    [InlineData("1.2.3-pkg.1.0.0+account", "1", true)]
-    [InlineData("12.0.0-pkg.1.0.0+account", "1", false)] // must not be a prefix false-positive
-    [InlineData("12.0.0-pkg.1.0.0+account", "12", true)]
-    public void MatchesMajor_ShouldStillAvoidPrefixFalsePositives(string fullVersion, string major, bool expected)
+    [InlineData("1.2.3", "1", true)]
+    [InlineData("12.0.0", "1", false)] // must not be a prefix false-positive
+    [InlineData("12.0.0", "12", true)]
+    public void MatchesMajor_ShouldAvoidPrefixFalsePositives(string version, string major, bool expected)
     {
         // Act
-        var result = InstanceDataVersionComparer.MatchesMajor(fullVersion, major);
+        var result = InstanceDataVersionComparer.MatchesMajor(version, major);
 
         // Assert
         Assert.Equal(expected, result);
     }
 
     [Theory]
-    [InlineData("1.0.5-pkg.1.0.0+account", "1.0", true)]
-    [InlineData("1.20.0-pkg.1.0.0+account", "1.2", false)] // must not be a prefix false-positive
-    [InlineData("1.2.3-pkg.1.0.0+account", "1.2", true)]
-    public void MatchesPartial_ShouldStillAvoidPrefixFalsePositives(string fullVersion, string partial, bool expected)
+    [InlineData("1.0.5", "1.0", true)]
+    [InlineData("1.20.0", "1.2", false)] // must not be a prefix false-positive
+    [InlineData("1.2.3", "1.2", true)]
+    [InlineData("1.2.3-alpha.1", "1.2", true)]
+    public void MatchesPartial_ShouldAvoidPrefixFalsePositives(string version, string partial, bool expected)
     {
         // Act
-        var result = InstanceDataVersionComparer.MatchesPartial(fullVersion, partial);
+        var result = InstanceDataVersionComparer.MatchesPartial(version, partial);
 
         // Assert
         Assert.Equal(expected, result);
-    }
-
-    #endregion
-
-    #region Artifact-Over-Package Priority
-
-    [Fact]
-    public void StringVersionComparer_ShouldRankArtifactVersionAbovePackageVersion()
-    {
-        // Arrange - a lower artifact with a much higher package version must still lose.
-        const string higherArtifactLowerPackage = "1.6.0-pkg.1.0.0+core";
-        const string lowerArtifactHigherPackage = "1.5.0-pkg.9.9.9+core";
-
-        // Act
-        var comparison = InstanceDataVersionComparer.StringVersionComparer.Instance
-            .Compare(higherArtifactLowerPackage, lowerArtifactHigherPackage);
-
-        // Assert
-        Assert.True(comparison > 0);
-    }
-
-    [Theory]
-    [InlineData("1")]
-    [InlineData("latest")]
-    [InlineData(null)]
-    public void FindBestMatch_ShouldPreferHigherArtifactOverHigherPackage(string? requested)
-    {
-        // Arrange
-        var versions = new List<string>
-        {
-            "1.5.0-pkg.9.9.9+core",
-            "1.6.0-pkg.1.0.0+core"
-        };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, requested);
-
-        // Assert
-        Assert.Equal("1.6.0-pkg.1.0.0+core", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ShouldPreferHighestPackageWithinTheSameArtifact()
-    {
-        // Arrange
-        var versions = new List<string>
-        {
-            "1.5.0-pkg.2.0.0+core",
-            "1.5.0-pkg.3.0.0+core"
-        };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.5.0");
-
-        // Assert
-        Assert.Equal("1.5.0-pkg.3.0.0+core", result);
-    }
-
-    #endregion
-
-    #region Bare artifact row vs package-stamped rows (#1164)
-
-    [Fact]
-    public void FindBestMatch_ArtifactRequest_ShouldPreferHighestPkgRow_OverBareRow()
-    {
-        // Arrange - a legacy bare "1.0.0" row next to package-stamped rows of the same artifact
-        var versions = new List<string>
-        {
-            "1.0.0",
-            "1.0.0-pkg.0.0.49+x",
-            "1.0.0-pkg.0.0.50+x"
-        };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.0.0.50+x", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ArtifactRequest_ShouldPreferPkgRow_RegardlessOfCandidateOrder()
-    {
-        // Arrange - bare row last; the result must not depend on enumeration order
-        var versions = new List<string>
-        {
-            "1.0.0-pkg.0.0.50+morph-touch",
-            "1.0.0-pkg.0.0.36+morph-touch",
-            "1.0.0"
-        };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.0.0.50+morph-touch", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ArtifactRequest_ShouldAgreeWithHighestOrderedRow()
-    {
-        // Arrange - the IsLatest row of an artifact line is its highest-ordered version
-        var versions = new List<string>
-        {
-            "1.0.0",
-            "1.0.0-pkg.0.0.38+x",
-            "1.0.0-pkg.0.0.50+x",
-            "1.0.0-pkg.0.0.49+x"
-        };
-        var highest = versions
-            .OrderByDescending(v => v, InstanceDataVersionComparer.StringVersionComparer.Instance)
-            .First();
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0");
-
-        // Assert
-        Assert.Equal(highest, result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ArtifactRequest_ShouldReturnBareRow_WhenNoPkgRowExists()
-    {
-        // Arrange - plain SemVer instance data (no package stamping)
-        var versions = new List<string> { "1.0.0", "1.0.1", "2.0.0" };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0");
-
-        // Assert
-        Assert.Equal("1.0.0", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ArtifactRequest_ShouldIgnorePkgRowsOfOtherArtifacts()
-    {
-        // Arrange
-        var versions = new List<string> { "1.0.0", "1.0.1-pkg.0.0.50+x", "2.0.0-pkg.0.0.60+x" };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0");
-
-        // Assert
-        Assert.Equal("1.0.0", result);
-    }
-
-    [Fact]
-    public void FindBestMatch_ArtifactRequest_ShouldBeCaseInsensitive_ForPrereleaseArtifact()
-    {
-        // Arrange
-        var versions = new List<string>
-        {
-            "1.0.0-alpha.1",
-            "1.0.0-alpha.1-pkg.0.0.2+x"
-        };
-
-        // Act
-        var lower = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-alpha.1");
-        var upper = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-ALPHA.1");
-
-        // Assert
-        Assert.Equal("1.0.0-alpha.1-pkg.0.0.2+x", lower);
-        Assert.Equal(lower, upper);
-    }
-
-    [Fact]
-    public void FindBestMatch_FullVersionRequest_ShouldMatchExactlyOnly()
-    {
-        // Arrange
-        var versions = new List<string>
-        {
-            "1.0.0",
-            "1.0.0-pkg.0.0.49+x",
-            "1.0.0-pkg.0.0.50+x"
-        };
-
-        // Act
-        var exact = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-pkg.0.0.49+x");
-        var exactOtherCase = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-PKG.0.0.49+X");
-        var miss = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-pkg.0.0.51+x");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.0.0.49+x", exact);
-        Assert.Equal("1.0.0-pkg.0.0.49+x", exactOtherCase);
-        Assert.Null(miss);
-    }
-
-    [Fact]
-    public void FindBestMatch_FullVersionWithoutBuildMetadata_ShouldNameTheStoredVersion()
-    {
-        // "+core" is build metadata: it takes no part in comparison, and the full-version cache key and the
-        // default-version policy already drop it. The comparer has to agree, or the same request means a
-        // version through one path and "not found" through another.
-        var versions = new List<string> { "1.0.0-pkg.1.0.99+core", "1.0.0-pkg.1.0.123+core" };
-
-        Assert.Equal("1.0.0-pkg.1.0.123+core",
-            InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-pkg.1.0.123"));
-        Assert.Null(InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-pkg.1.0.124"));
-    }
-
-    [Fact]
-    public void FindBestMatch_FullVersionSpelledExactly_ShouldWinOverABuildMetadataSibling()
-    {
-        var versions = new List<string> { "2.1.0-pkg.1.0.168+core", "2.1.0-pkg.1.0.168+customer" };
-
-        Assert.Equal("2.1.0-pkg.1.0.168+customer",
-            InstanceDataVersionComparer.FindBestMatch(versions, "2.1.0-pkg.1.0.168+customer"));
-        Assert.Equal("2.1.0-pkg.1.0.168+core",
-            InstanceDataVersionComparer.FindBestMatch(versions, "2.1.0-pkg.1.0.168"));
-    }
-
-    [Fact]
-    public void FindBestMatch_UpperCasePkgSpelling_ShouldResolveLikeLowerCase()
-    {
-        // Arrange - "1.0.0-PKG.0.0.49" fails the case-sensitive full-version test and parses as an
-        // artifact version; NormalizeRequest maps both spellings to one cache key, so they must agree.
-        var versions = new List<string> { "1.0.0", "1.0.0-pkg.0.0.49", "1.0.0-pkg.0.0.50" };
-
-        // Act
-        var lower = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-pkg.0.0.49");
-        var upper = InstanceDataVersionComparer.FindBestMatch(versions, "1.0.0-PKG.0.0.49");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.0.0.49", lower);
-        Assert.Equal(lower, upper);
-    }
-
-    [Fact]
-    public void FindBestMatch_PackageOnlyRequest_ShouldStillResolve_WithBareRowsPresent()
-    {
-        // Arrange
-        var versions = new List<string>
-        {
-            "1.0.0",
-            "1.0.0-pkg.00.01.417+onboarding",
-            "1.0.0-pkg.00.01.418+onboarding"
-        };
-
-        // Act
-        var result = InstanceDataVersionComparer.FindBestMatch(versions, "00.01.417");
-
-        // Assert
-        Assert.Equal("1.0.0-pkg.00.01.417+onboarding", result);
     }
 
     #endregion
@@ -1161,66 +667,5 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
             JsonData.CreateFrom("{}"),
             version
         );
-    }
-
-    [Theory]
-    [InlineData("1.0.0-pkg.1.0.0")]
-    [InlineData("1.0.0-pkg.1.0.0+core")]
-    [InlineData("1.0.0-pkg.00.01.417+onboarding")]
-    [InlineData("1.0.0-alpha.1-pkg.1.0.0")]
-    public void IsWellFormedFullVersion_ShouldAccept_FullForms(string version)
-    {
-        Assert.True(InstanceDataVersionComparer.IsWellFormedFullVersion(version));
-    }
-
-    [Theory]
-    [InlineData("1.0.0-pkg.1.0")]
-    [InlineData("1.0.0-pkg.1")]
-    [InlineData("1.0.0")]
-    [InlineData("")]
-    [InlineData("   ")]
-    [InlineData(null)]
-    [InlineData(" 1.0.0-pkg.1.0.0 ")]
-    public void IsWellFormedFullVersion_ShouldReject_NonFullForms(string? version)
-    {
-        Assert.False(InstanceDataVersionComparer.IsWellFormedFullVersion(version));
-    }
-
-    [Fact]
-    public void FindFullVersionMatch_ShouldMatchCanonically_IgnoringMetadata()
-    {
-        var published = new[] { "1.0.0-pkg.1.0.0+core", "2.0.0-pkg.1.0.0+core" };
-
-        Assert.Equal("2.0.0-pkg.1.0.0+core",
-            InstanceDataVersionComparer.FindFullVersionMatch(published, "2.0.0-pkg.1.0.0"));
-        Assert.Equal("2.0.0-pkg.1.0.0+core",
-            InstanceDataVersionComparer.FindFullVersionMatch(published, "2.0.0-pkg.1.0.0+other"));
-    }
-
-    [Fact]
-    public void FindFullVersionMatch_ShouldBeCaseInsensitive()
-    {
-        var published = new[] { "1.0.0-Alpha.1-pkg.1.0.0+core" };
-
-        Assert.Equal("1.0.0-Alpha.1-pkg.1.0.0+core",
-            InstanceDataVersionComparer.FindFullVersionMatch(published, "1.0.0-alpha.1-PKG.1.0.0"));
-    }
-
-    [Fact]
-    public void FindFullVersionMatch_ShouldReturnNull_WhenNothingMatches()
-    {
-        Assert.Null(InstanceDataVersionComparer.FindFullVersionMatch(
-            new[] { "1.0.0-pkg.1.0.0+core" }, "3.0.0-pkg.1.0.0"));
-    }
-
-    [Fact]
-    public void FindFullVersionMatch_ShouldPickOrdinallyFirst_WhenCanonicalFormsCollide()
-    {
-        var published = new[] { "2.1.0-pkg.1.0.168+customer", "2.1.0-pkg.1.0.168+core" };
-
-        Assert.Equal("2.1.0-pkg.1.0.168+core",
-            InstanceDataVersionComparer.FindFullVersionMatch(published, "2.1.0-pkg.1.0.168"));
-        Assert.Equal("2.1.0-pkg.1.0.168+core",
-            InstanceDataVersionComparer.FindFullVersionMatch(published.Reverse(), "2.1.0-pkg.1.0.168"));
     }
 }

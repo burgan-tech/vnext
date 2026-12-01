@@ -379,7 +379,7 @@ equal to `core` is rewritten to `my-domain`.
 {
   "key": "my-flow",
   "domain": "my-domain",
-  "version": "1.0.0-pkg.1.0.0+core",
+  "version": "1.0.0",
   "attributes": {
     "domain": "my-domain",
     "type": "F"
@@ -398,14 +398,17 @@ equal to `core` is rewritten to `my-domain`.
 
 ---
 
-## Version Format
+## Versions
 
-The service generates versions in the format: `MAJOR.MINOR.PATCH-pkg.PKG_VERSION+PKG_NAME`
+A component is published under the version its JSON file carries (`MAJOR.MINOR.PATCH`, optionally with a
+pre-release suffix). The service stamps nothing onto it: there is no `-pkg.` suffix and no `+domain`
+build metadata.
 
-### Components
+The runtime never overwrites a published version. A component whose version is already published
+answers `409`; the service leaves it as it is, logs a warning and lists the file under `existing` in the
+job result (not under `failed`). A changed component therefore needs a raised version to take effect.
 
-| Part | Description | Source |
-|------|-------------|--------|
+------|-------------|--------|
 | `MAJOR.MINOR.PATCH` | Artifact version | Component's `version` field |
 | `-pkg.PKG_VERSION` | Package version | `vnext.config.json` → `version` |
 | `+PKG_NAME` | Build metadata (package name) | `vnext.config.json` → `domain` |

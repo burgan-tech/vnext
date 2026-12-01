@@ -21,7 +21,7 @@ namespace BBT.Workflow.Caching;
 /// </summary>
 public sealed class CacheSetSpanTests : IDisposable
 {
-    private const string Full = "1.0.0-pkg.1.0.0";
+    private const string Full = "1.0.0";
 
     /// <summary>
     /// Root source for the per-test ambient activity. Cache spans inherit its trace id, which is how

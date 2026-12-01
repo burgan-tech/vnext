@@ -28,7 +28,7 @@ public interface ICacheBackend<T>
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Returns the stored version strings (build metadata included) of every active version of an entity for a
+    /// Returns the stored version strings of every active version of an entity for a
     /// given domain and key, without loading any body.
     /// </summary>
     /// <remarks>

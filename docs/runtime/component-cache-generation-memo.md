@@ -36,7 +36,7 @@ The generation token is the **only** freshness signal. Memoizing it for N second
 |---|---|
 | Publishing pod | **Immediately fresh** — `BumpAsync` drops its own memo before writing the new token |
 | Every other pod | May serve resolutions of the **old** generation for up to N seconds after the bump |
-| Pinned full versions (`1.0.0-pkg.*`) | Unaffected — immutable bodies, no generation involved |
+| Exact versions (`1.0.0`) | Unaffected — immutable bodies, no generation involved |
 | Running instances | Unaffected — pinned to their `FlowVersion` |
 | `latest` / range requests (`1`, `1.0`, artifact) | The affected surface: new starts and range-referenced sub-components |
 | Newly published reference that was 404 just before | The negative answer can persist up to N seconds on pods that had requested it |

@@ -240,52 +240,6 @@ public class SemVersionComparerTests
 
     #endregion
 
-    #region Build Metadata
-
-    [Fact]
-    public void Compare_WithBuildMetadata_ShouldIgnoreBuildMetadata()
-    {
-        // Arrange
-        var version1 = "1.2.3+build.100";
-        var version2 = "1.2.3+build.200";
-
-        // Act
-        var result = _comparer.Compare(version1, version2);
-
-        // Assert
-        Assert.Equal(0, result); // Build metadata should not affect comparison
-    }
-
-    [Fact]
-    public void Compare_WithAndWithoutBuildMetadata_ShouldBeEqual()
-    {
-        // Arrange
-        var version1 = "1.2.3";
-        var version2 = "1.2.3+build.99";
-
-        // Act
-        var result = _comparer.Compare(version1, version2);
-
-        // Assert
-        Assert.Equal(0, result);
-    }
-
-    [Fact]
-    public void Compare_CompleteVersions_ShouldIgnoreBuildMetadata()
-    {
-        // Arrange
-        var version1 = "1.2.3-alpha.1+build.99";
-        var version2 = "1.2.3-alpha.1+build.100";
-
-        // Act
-        var result = _comparer.Compare(version1, version2);
-
-        // Assert
-        Assert.Equal(0, result);
-    }
-
-    #endregion
-
     #region Edge Cases
 
     [Fact]
@@ -388,27 +342,6 @@ public class SemVersionComparerTests
         Assert.Equal("2.0.0", versions[5]);
     }
 
-    [Fact]
-    public void Compare_SortingWithBuildMetadata_ShouldIgnoreBuild()
-    {
-        // Arrange
-        var versions = new List<string>
-        {
-            "1.2.3+build.200",
-            "1.2.3+build.100",
-            "1.2.3"
-        };
-
-        // Act
-        versions.Sort(_comparer);
-
-        // Assert
-        // All should be considered equal, original order might be preserved
-        Assert.Contains("1.2.3", versions);
-        Assert.Contains("1.2.3+build.200", versions);
-        Assert.Contains("1.2.3+build.100", versions);
-    }
-
     #endregion
 
     #region Complex Scenarios
@@ -435,11 +368,11 @@ public class SemVersionComparerTests
     }
 
     [Fact]
-    public void Compare_FullSemVerFormat_ShouldHandleCorrectly()
+    public void Compare_PreReleasesOfDifferentPatches_ShouldCompareByCoreFirst()
     {
         // Arrange
-        var version1 = "1.2.3-alpha.1+build.99";
-        var version2 = "1.2.4-alpha.1+build.100";
+        var version1 = "1.2.3-beta.1";
+        var version2 = "1.2.4-alpha.1";
 
         // Act
         var result = _comparer.Compare(version1, version2);

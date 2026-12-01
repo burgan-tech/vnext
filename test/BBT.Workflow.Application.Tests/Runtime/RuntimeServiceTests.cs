@@ -47,11 +47,11 @@ public sealed class RuntimeServiceTests
     public async Task GetVersionsAsync_ReadsVersionStringsOnly()
     {
         _repository.GetActiveVersionsByKeyAsync(Key, Arg.Any<CancellationToken>())
-            .Returns(["1.0.0-pkg.1.0.9+core", "1.0.0-pkg.1.0.123+core"]);
+            .Returns(["1.0.9", "1.0.123"]);
 
         var versions = await _sut.GetVersionsAsync<ProbeEntity>(Key);
 
-        versions.ShouldBe(["1.0.0-pkg.1.0.9+core", "1.0.0-pkg.1.0.123+core"]);
+        versions.ShouldBe(["1.0.9", "1.0.123"]);
         _currentSchema.Received(1).Change("sys_probe");
     }
 
@@ -60,11 +60,11 @@ public sealed class RuntimeServiceTests
     {
         var publishedAt = new DateTime(2026, 11, 9, 9, 28, 0, DateTimeKind.Utc);
         _repository.GetVersionsPagedAsync(Key, 20, 21, Arg.Any<CancellationToken>())
-            .Returns([new ComponentVersionSummary("1.0.0-pkg.1.0.350+contract", true, "1.0.0", publishedAt)]);
+            .Returns([new ComponentVersionSummary("1.0.350", true, "1.0.0", publishedAt)]);
 
         var page = await _sut.GetVersionPageAsync<ProbeEntity>(Key, skip: 20, take: 21);
 
-        page.ShouldHaveSingleItem().Version.ShouldBe("1.0.0-pkg.1.0.350+contract");
+        page.ShouldHaveSingleItem().Version.ShouldBe("1.0.350");
         _currentSchema.Received(1).Change("sys_probe");
     }
 
@@ -74,13 +74,13 @@ public sealed class RuntimeServiceTests
         var publishedAt = new DateTime(2026, 11, 9, 9, 28, 0, DateTimeKind.Utc);
         _repository.GetActiveComponentVersionsAsync(Arg.Any<CancellationToken>())
             .Returns([
-                new PublishedComponentVersion("flow-a", "1.0.0-pkg.1.0.2+core", publishedAt),
-                new PublishedComponentVersion("flow-b", "2.0.0-pkg.1.0.1+core", publishedAt)
+                new PublishedComponentVersion("flow-a", "1.0.2", publishedAt),
+                new PublishedComponentVersion("flow-b", "2.0.1", publishedAt)
             ]);
 
         var versions = await _sut.GetPublishedVersionsAsync<ProbeEntity>();
 
-        versions.Select(v => (v.Key, v.Version)).ShouldBe([("flow-a", "1.0.0-pkg.1.0.2+core"), ("flow-b", "2.0.0-pkg.1.0.1+core")]);
+        versions.Select(v => (v.Key, v.Version)).ShouldBe([("flow-a", "1.0.2"), ("flow-b", "2.0.1")]);
         _currentSchema.Received(1).Change("sys_probe");
     }
 
@@ -88,7 +88,7 @@ public sealed class RuntimeServiceTests
     public async Task GetAsyncByKeyAndVersion_WhenTheRowRunsOutOfMemory_FailsInsteadOfReportingNotFound()
     {
         _repository.FindActiveDataAsync(Key, "1.0.0", Arg.Any<CancellationToken>())
-            .Returns(Row("1.0.0-pkg.1.0.123+core", """{"explode":true}"""));
+            .Returns(Row("1.0.0", """{"explode":true}"""));
 
         await Should.ThrowAsync<OutOfMemoryException>(() => _sut.GetAsync<ProbeEntity>(Key, "1.0.0"));
     }
@@ -97,7 +97,7 @@ public sealed class RuntimeServiceTests
     public async Task GetAsyncByKeyAndVersion_ReturnsNullForAMalformedRow()
     {
         _repository.FindActiveDataAsync(Key, "1.0.0", Arg.Any<CancellationToken>())
-            .Returns(Row("1.0.0-pkg.1.0.123+core", """{"name":42}"""));
+            .Returns(Row("1.0.0", """{"name":42}"""));
 
         (await _sut.GetAsync<ProbeEntity>(Key, "1.0.0")).ShouldBeNull();
     }

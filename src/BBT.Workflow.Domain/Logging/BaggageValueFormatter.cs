@@ -6,8 +6,8 @@ namespace BBT.Workflow.Logging;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A flow version carries SemVer build metadata (<c>1.0.0-pkg.1.0.346+contract</c>). The <c>+</c>
-/// is a valid baggage octet, but a .NET 8 service loading <c>System.Diagnostics.DiagnosticSource</c>
+/// A propagated value may carry a <c>+</c> (flow versions once did, as SemVer build metadata:
+/// <c>1.0.0-pkg.1.0.346+contract</c>). The <c>+</c> is a valid baggage octet, but a .NET 8 service loading <c>System.Diagnostics.DiagnosticSource</c>
 /// older than 10 reads baggage with the legacy propagator, which url-decodes it into a space. The
 /// Elastic agent forwards that space raw and Dapr 1.18 rejects the next call with
 /// <c>invalid baggage header</c>.
@@ -17,8 +17,7 @@ namespace BBT.Workflow.Logging;
 /// set as <c>%2B</c> leaves as <c>%252B</c>; and a compliant receiver decodes it and forwards a raw
 /// <c>+</c> again, which the next legacy hop breaks. Only RFC 3986 unreserved characters
 /// (<c>A-Z a-z 0-9 - . _ ~</c>) pass every hop unchanged, so every other character becomes
-/// <see cref="Replacement"/>. SemVer never contains <c>_</c>, so for a version the result stays
-/// unambiguous: <c>1.0.0-pkg.1.0.346_contract</c>.
+/// <see cref="Replacement"/>.
 /// </para>
 /// <para>
 /// Applies to the propagated baggage only. Span tags are not propagated and keep the raw value.

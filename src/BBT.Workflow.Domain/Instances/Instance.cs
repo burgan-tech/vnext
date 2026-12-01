@@ -1619,8 +1619,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// Supports multiple version formats:
     /// <list type="bullet">
     ///     <item><description>null/empty or "latest": Returns the highest available version</description></item>
-    ///     <item><description>Exact match: "1.0.0-pkg.1.17.0+account" or "1.0.0-alpha.1-pkg.1.17.0+account"</description></item>
-    ///     <item><description>Artifact version only: "1.0.0" or "1.0.0-alpha.1" → finds highest pkg version for that artifact</description></item>
+    ///     <item><description>Exact version: "1.0.0" or "1.0.0-alpha.1" → that version only</description></item>
     ///     <item><description>Partial version: "1.0" → finds highest version among all 1.0.x versions</description></item>
     ///     <item><description>Major-only version: "1" → finds highest version among all 1.x.x versions</description></item>
     /// </list>

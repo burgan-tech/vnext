@@ -152,98 +152,46 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
         Assert.Equal("1.0.2", result.Version);
     }
 
-    #region FindData with Extended Version Format Tests
+    #region FindData with exact versions
 
     [Fact]
-    public void FindData_ShouldReturnExactMatch_WhenExtendedVersionExists()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-        var version = "1.0.0-pkg.1.17.0+account";
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), version);
-
-        // Act
-        var result = instance.FindData(version);
-
-        // Assert
-        Assert.NotNull(result);
-        Assert.Equal(version, result.Version);
-    }
-
-    [Fact]
-    public void FindData_ShouldReturnHighestPkgVersion_WhenArtifactVersionOnly()
+    public void FindData_ShouldReturnOnlyTheNamedVersion_WhenExactVersionRequested()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
 
-        // Add multiple versions with same artifact version but different pkg versions
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.17.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-pkg.1.18.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "1.0.0-pkg.1.16.0+account");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.1");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "2.0.0");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":4}"), "2.0.1");
 
-        // Act - Client sends only artifact version
-        var result = instance.FindData("1.0.0");
-
-        // Assert - Should return highest pkg version for that artifact
-        Assert.NotNull(result);
-        Assert.Equal("1.0.0-pkg.1.18.0+account", result.Version);
-    }
-
-    [Fact]
-    public void FindData_ShouldReturnCorrectVersion_WhenMultipleArtifactVersionsExist()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.2.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-pkg.1.2.1+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "2.0.0-pkg.1.3.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":4}"), "2.0.0-pkg.1.3.1+account");
-
-        // Act - Query for artifact version 1.0.0
+        // Act - an exact request names one stored version and never floats to a higher patch
         var result1 = instance.FindData("1.0.0");
-        // Query for artifact version 2.0.0
         var result2 = instance.FindData("2.0.0");
 
         // Assert
         Assert.NotNull(result1);
-        Assert.Equal("1.0.0-pkg.1.2.1+account", result1.Version);
+        Assert.Equal("1.0.0", result1.Version);
 
         Assert.NotNull(result2);
-        Assert.Equal("2.0.0-pkg.1.3.1+account", result2.Version);
+        Assert.Equal("2.0.0", result2.Version);
     }
 
-    [Fact]
-    public void FindData_ShouldReturnNull_WhenArtifactVersionNotFound()
+    [Theory]
+    [InlineData("2.0.0")]
+    [InlineData("1.0.1")]
+    [InlineData("1.0.0-alpha.1")]
+    public void FindData_ShouldReturnNull_WhenExactVersionNotFound(string requested)
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.2.0+account");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0");
 
-        // Act
-        var result = instance.FindData("2.0.0");
+        // Act - neither a neighbouring patch nor the release of a pre-release answers an exact request
+        var result = instance.FindData(requested);
 
         // Assert
         Assert.Null(result);
-    }
-
-    [Fact]
-    public void FindData_ShouldHandlePartialVersion_WithExtendedFormat()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.2.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.1-pkg.1.2.1+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "1.1.0-pkg.1.3.0+account");
-
-        // Act - Partial version "1.0" should find highest matching
-        var result = instance.FindData("1.0");
-
-        // Assert
-        Assert.NotNull(result);
-        // Should find highest version starting with 1.0.x
-        Assert.StartsWith("1.0.", InstanceDataVersionComparer.GetArtifactVersion(result.Version));
     }
 
     [Fact]
@@ -262,90 +210,22 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Fact]
-    public void FindData_ShouldPreferPkgRow_OverBareRow_ForArtifactVersion()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-
-        // Add a simple version and an extended version with same artifact
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-pkg.1.2.0+account");
-
-        // Act - Query by artifact version
-        var result = instance.FindData("1.0.0");
-
-        // Assert - #1164 (77566f352): an artifact request takes the highest pkg row; the bare
-        // row orders below every pkg row and is returned only when no pkg row exists.
-        Assert.NotNull(result);
-        Assert.Equal("1.0.0-pkg.1.2.0+account", result.Version);
-    }
-
-    [Fact]
-    public void FindData_ShouldReturnExactRow_ForFullVersion()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.1.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-pkg.1.2.0+account");
-
-        // Act
-        var result = instance.FindData("1.0.0-pkg.1.1.0+account");
-
-        // Assert
-        Assert.NotNull(result);
-        Assert.Equal("1.0.0-pkg.1.1.0+account", result.Version);
-    }
-
-    [Fact]
-    public void FindData_ShouldFindPreReleaseArtifactVersion()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-alpha.1-pkg.1.17.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-alpha.1-pkg.1.18.0+account");
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "1.0.0-pkg.1.0.0+account");
-
-        // Act - Query for pre-release artifact version
-        var result = instance.FindData("1.0.0-alpha.1");
-
-        // Assert - Should return highest pkg version for 1.0.0-alpha.1
-        Assert.NotNull(result);
-        Assert.Equal("1.0.0-alpha.1-pkg.1.18.0+account", result.Version);
-    }
-
-    [Fact]
     public void FindData_ShouldFindExactPreReleaseVersion()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
 
-        var exactVersion = "1.0.0-beta.2-pkg.1.5.0+customer";
+        var exactVersion = "1.0.0-beta.2";
         instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), exactVersion);
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-beta.2-pkg.1.6.0+customer");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0-beta.3");
+        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "1.0.0");
 
-        // Act - Query for exact version
+        // Act - Query for the exact pre-release
         var result = instance.FindData(exactVersion);
 
-        // Assert - Should return exact match
+        // Assert - neither the later pre-release nor the release answers it
         Assert.NotNull(result);
         Assert.Equal(exactVersion, result.Version);
-    }
-
-    [Fact]
-    public void FindData_ShouldHandleMultipleBuildMetadata()
-    {
-        // Arrange
-        var instance = InstanceFactory.CreateDefault();
-
-        instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0-pkg.1.17.0+account+build.123");
-
-        // Act - Query for artifact version
-        var result = instance.FindData("1.0.0");
-
-        // Assert
-        Assert.NotNull(result);
-        Assert.Equal("1.0.0-pkg.1.17.0+account+build.123", result.Version);
     }
 
     #endregion

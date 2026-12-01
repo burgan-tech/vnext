@@ -43,7 +43,7 @@ PATCH /api/v1/{domain}/workflows/sys-version-registry/instances/{id}/transitions
 { "attributes": { "type": "Flow", "defaultVersion": "latest" } }
 ```
 
-Accepted `defaultVersion`: `2`, `2.1`, `2.1.0`, `2.1.0-pkg.1.0.168`, `latest`; `null` only at create.
+Accepted `defaultVersion`: `2`, `2.1`, `2.1.0`, `latest`; `null` only at create.
 Errors: `Instance:100051` (404, only pending versions match), `Instance:100052` (409, default matches no
 published version — also rejected when written), `Instance:100053` (503, registry unreadable).
 

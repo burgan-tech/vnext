@@ -98,6 +98,19 @@ public static class WorkflowErrors
             "A record with the same version already exists.");
 
     /// <summary>
+    /// Creates an error when a published component's version is not an exact
+    /// <c>MAJOR.MINOR.PATCH[-PRERELEASE]</c>: publish stores the version as given, so a floating
+    /// spelling ("1", "1.0", "latest") or one carrying build metadata ("1.0.0+core",
+    /// "1.0.0-pkg.1.2.3+core") is refused.
+    /// </summary>
+    public static Error InvalidComponentVersion(string? version)
+        => Error.Validation(
+            WorkflowErrorCodes.InvalidComponentVersion,
+            $"Version \"{version}\" is not valid for publish: expected MAJOR.MINOR.PATCH (for example 1.0.1), optionally with a pre-release suffix.",
+            [new System.ComponentModel.DataAnnotations.ValidationResult(
+                "Expected MAJOR.MINOR.PATCH[-PRERELEASE].", ["version"])]);
+
+    /// <summary>
     /// Workflow state was not found.
     /// </summary>
     /// <param name="stateKey">The key of the state.</param>

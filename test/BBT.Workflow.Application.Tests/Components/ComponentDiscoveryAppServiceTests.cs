@@ -32,20 +32,20 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
 
     private static readonly DateTime PublishedAt = new(2026, 11, 9, 9, 28, 0, DateTimeKind.Utc);
 
-    /// <summary>The package builds of the issue #1192 report, oldest first.</summary>
+    /// <summary>The versions of the issue #1192 report, oldest first.</summary>
     private static readonly string[] Builds =
     [
-        "1.0.0-pkg.1.0.345+contract",
-        "1.0.0-pkg.1.0.349+contract",
-        "1.0.0-pkg.1.0.350+contract"
+        "1.0.345",
+        "1.0.349",
+        "1.0.350"
     ];
 
-    /// <summary>The same builds newest publish first, published 349, 350, then 345 (an older build last).</summary>
+    /// <summary>The same versions newest publish first, published 349, 350, then 345 (an older version last).</summary>
     private static readonly string[] NewestPublishFirst =
     [
-        "1.0.0-pkg.1.0.345+contract",
-        "1.0.0-pkg.1.0.350+contract",
-        "1.0.0-pkg.1.0.349+contract"
+        "1.0.345",
+        "1.0.350",
+        "1.0.349"
     ];
 
     private readonly IRuntimeService _runtimeService = Substitute.For<IRuntimeService>();
@@ -101,9 +101,9 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
     {
         _runtimeService.GetPublishedVersionsAsync<DefWorkflow>(Arg.Any<CancellationToken>())
             .Returns([
-                new PublishedComponentVersion("flow-a", "1.0.0-pkg.1.0.2+core", PublishedAt),
-                new PublishedComponentVersion("flow-a", "1.0.0-pkg.1.0.1+core", PublishedAt.AddDays(-1)),
-                new PublishedComponentVersion("flow-b", "2.0.0-pkg.1.0.1+core", PublishedAt)
+                new PublishedComponentVersion("flow-a", "1.0.2", PublishedAt),
+                new PublishedComponentVersion("flow-a", "1.0.1", PublishedAt.AddDays(-1)),
+                new PublishedComponentVersion("flow-b", "2.0.1", PublishedAt)
             ]);
 
         var result = await _service.ListAsync(Domain, ComponentType.Workflows, page: 1, pageSize: 2);
@@ -113,13 +113,13 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
         result.Value.Items.Count.ShouldBe(2); // page size
         result.Value.Items.ShouldAllBe(i => i.Domain == Domain && i.Type == "workflows" && i.ComponentTypeKey == RuntimeSysSchemaInfo.Flows);
         result.Value.Items[0].Key.ShouldBe("flow-a");
-        result.Value.Items[0].Version.ShouldBe("1.0.0-pkg.1.0.2+core");
+        result.Value.Items[0].Version.ShouldBe("1.0.2");
         result.Value.Items[0].CreatedAt.ShouldBe(PublishedAt, "the summary carries when the version was published");
         _runtimeInfo.Received().UseDomain(Domain);
     }
 
     [Fact]
-    public async Task GetVersionsAsync_without_a_pointer_resolves_latest_to_the_highest_package_build()
+    public async Task GetVersionsAsync_without_a_pointer_resolves_latest_to_the_highest_version()
     {
         Published(Builds);
         Page(skip: 0, take: 21, NewestPublishFirst);
@@ -132,11 +132,11 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
         versions.ComponentTypeKey.ShouldBe(RuntimeSysSchemaInfo.Flows);
         versions.TotalVersions.ShouldBe(3);
         versions.DefaultVersion.ShouldBeNull();
-        versions.Latest.Version.ShouldBe("1.0.0-pkg.1.0.350+contract");
+        versions.Latest.Version.ShouldBe("1.0.350");
         versions.Latest.Outcome.ShouldBe("resolved");
         versions.Latest.Source.ShouldBe("automatic");
         versions.Items.Select(i => i.Version).ShouldBe(NewestPublishFirst, "the query's publish order is kept");
-        versions.Items.Single(i => i.LatestRow).Version.ShouldBe("1.0.0-pkg.1.0.350+contract",
+        versions.Items.Single(i => i.LatestRow).Version.ShouldBe("1.0.350",
             "the store's latest flag is mapped as the query reports it");
         versions.HasNext.ShouldBeFalse();
         _runtimeInfo.Received().UseDomain(Domain);
@@ -147,12 +147,12 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
     {
         Published(Builds);
         Page(skip: 0, take: 21, NewestPublishFirst);
-        _policy.Pointer = "1.0.0-pkg.1.0.349";
+        _policy.Pointer = "1.0.349";
 
         var result = await _service.GetVersionsAsync(Domain, ComponentType.Workflows, FlowKey, page: 1, pageSize: 20);
 
-        result.Value!.DefaultVersion.ShouldBe("1.0.0-pkg.1.0.349");
-        result.Value.Latest.Version.ShouldBe("1.0.0-pkg.1.0.349+contract");
+        result.Value!.DefaultVersion.ShouldBe("1.0.349");
+        result.Value.Latest.Version.ShouldBe("1.0.349");
         result.Value.Latest.Source.ShouldBe("default");
     }
 
@@ -201,14 +201,14 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
     public async Task GetVersionsAsync_asks_the_components_cache_set_whether_a_pointer_applies()
     {
         _runtimeService.GetVersionsAsync<View>("account-view", Arg.Any<CancellationToken>())
-            .Returns(["1.0.0-pkg.1.0.1+core", "1.1.0-pkg.1.0.1+core"]);
+            .Returns(["1.0.1", "1.1.0"]);
         _viewSet.AppliesVersionPolicy("account-view").Returns(true);
         _policy.Pointer = "1.0";
 
         var result = await _service.GetVersionsAsync(Domain, ComponentType.Views, "account-view", page: 1, pageSize: 20);
 
         result.Value!.DefaultVersion.ShouldBe("1.0", "a set wired with the policy has its pointer read and applied");
-        result.Value.Latest.Version.ShouldBe("1.0.0-pkg.1.0.1+core");
+        result.Value.Latest.Version.ShouldBe("1.0.1");
         result.Value.Latest.Source.ShouldBe("default");
         _policy.Calls.ShouldBe(1);
     }
@@ -218,14 +218,14 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
     [InlineData(ComponentType.Workflows, "sys-flows")]
     public async Task GetVersionsAsync_reads_no_pointer_where_the_policy_does_not_apply(ComponentType type, string key)
     {
-        _runtimeService.GetVersionsAsync<View>(key, Arg.Any<CancellationToken>()).Returns(["1.0.0-pkg.1.0.1+core"]);
-        _runtimeService.GetVersionsAsync<DefWorkflow>(key, Arg.Any<CancellationToken>()).Returns(["1.0.0-pkg.1.0.1+core"]);
+        _runtimeService.GetVersionsAsync<View>(key, Arg.Any<CancellationToken>()).Returns(["1.0.1"]);
+        _runtimeService.GetVersionsAsync<DefWorkflow>(key, Arg.Any<CancellationToken>()).Returns(["1.0.1"]);
         _policy.Pointer = "0.9";
 
         var result = await _service.GetVersionsAsync(Domain, type, key, page: 1, pageSize: 20);
 
         result.Value!.DefaultVersion.ShouldBeNull();
-        result.Value.Latest.Version.ShouldBe("1.0.0-pkg.1.0.1+core");
+        result.Value.Latest.Version.ShouldBe("1.0.1");
         _policy.Calls.ShouldBe(0);
     }
 
@@ -245,7 +245,7 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
     public async Task GetVersionsAsync_pages_by_one_row_past_the_page()
     {
         Published(Builds);
-        Page(skip: 2, take: 3, "1.0.0-pkg.1.0.2+contract", "1.0.0-pkg.1.0.1+contract", "1.0.0-pkg.1.0.0+contract");
+        Page(skip: 2, take: 3, "1.0.2", "1.0.1", "1.0.0");
 
         var result = await _service.GetVersionsAsync(Domain, ComponentType.Workflows, FlowKey, page: 2, pageSize: 2);
 
@@ -301,7 +301,7 @@ public sealed class ComponentDiscoveryAppServiceTests : IDisposable
 
     /// <summary>
     /// The page the version list query answers, newest publish first. The store's latest flag sits on the
-    /// highest build (<c>…350</c>) wherever it is in publish order.
+    /// highest version (<c>…350</c>) wherever it is in publish order.
     /// </summary>
     private void Page(int skip, int take, params string[] newestFirst)
         => _runtimeService.GetVersionPageAsync<DefWorkflow>(FlowKey, skip, take, Arg.Any<CancellationToken>())

@@ -37,10 +37,10 @@ public sealed class ComponentVersionLookupIntegrationTests(AttributeIndexPostgre
 
     private static readonly string[] Published =
     [
-        "1.0.0-pkg.1.0.9+core",
-        "1.0.0-pkg.1.0.99+core",
-        "1.0.0-pkg.1.0.123+core",
-        "1.1.0-pkg.1.0.1+core"
+        "1.0.9",
+        "1.0.99",
+        "1.0.123",
+        "1.1.0"
     ];
 
     private string _connection = null!;
@@ -69,14 +69,14 @@ public sealed class ComponentVersionLookupIntegrationTests(AttributeIndexPostgre
                 new JsonData("{\"body\":\"" + Published[i] + "\"}"), i == Published.Length - 1) { VersionNo = 1 });
         }
 
-        // A re-write of 1.0.0-pkg.1.0.123+core: same version string, next ordinal, newer body.
-        component.AcceptPersistedData(new InstanceData(Guid.NewGuid(), component.Id, "1.0.0-pkg.1.0.123+core",
+        // A re-write of 1.0.123: same version string, next ordinal, newer body.
+        component.AcceptPersistedData(new InstanceData(Guid.NewGuid(), component.Id, "1.0.123",
             new JsonData("{\"body\":\"rewritten\"}"), false) { VersionNo = 2 });
 
         // Another key's versions must never leak into the list.
         var other = Instance.Create(Guid.NewGuid(), "sys-flows", "1.0.0", "other-flow");
         db.Instances.Add(other);
-        other.AcceptPersistedData(new InstanceData(Guid.NewGuid(), other.Id, "9.0.0-pkg.1.0.0+core",
+        other.AcceptPersistedData(new InstanceData(Guid.NewGuid(), other.Id, "9.0.0",
             new JsonData("{}"), true) { VersionNo = 1 });
 
         await db.SaveChangesAsync();
@@ -115,7 +115,7 @@ public sealed class ComponentVersionLookupIntegrationTests(AttributeIndexPostgre
             .ShouldBe(Published.OrderBy(v => v, StringComparer.Ordinal), "one entry per version of the key, no other key's");
         all.Count.ShouldBe((await repository.GetActiveVersionsByKeyAsync(Key)).Count, "the page counts what the version list counts");
         all.Select(v => v.PublishedAt).ShouldBeInOrder(SortDirection.Descending, "newest publish first");
-        all[0].Version.ShouldBe("1.0.0-pkg.1.0.123+core", "a version written twice is dated by its re-write, the last row written");
+        all[0].Version.ShouldBe("1.0.123", "a version written twice is dated by its re-write, the last row written");
         all.Single(v => v.IsLatest).Version.ShouldBe(Published[^1], "the stored latest flag is reported as stored");
         firstTwo.Count.ShouldBe(2);
         firstTwo[0].Version.ShouldBe(all[0].Version);
@@ -132,28 +132,51 @@ public sealed class ComponentVersionLookupIntegrationTests(AttributeIndexPostgre
 
         versions.Select(v => v.Key).Distinct().ShouldBe([Key, "other-flow"], "ordered by key");
         versions.Count(v => v.Key == Key).ShouldBe(Published.Length, "one entry per version, the re-write folded in");
-        versions.First(v => v.Key == Key).Version.ShouldBe("1.0.0-pkg.1.0.123+core", "dated by its re-write, the newest publish");
-        versions.Single(v => v.Key == "other-flow").Version.ShouldBe("9.0.0-pkg.1.0.0+core");
+        versions.First(v => v.Key == Key).Version.ShouldBe("1.0.123", "dated by its re-write, the newest publish");
+        versions.Single(v => v.Key == "other-flow").Version.ShouldBe("9.0.0");
         versions.ShouldAllBe(v => v.PublishedAt > DateTime.MinValue);
         capture.Commands.ShouldHaveSingleItem();
         capture.Commands[0].ShouldNotContain("\"Data\"", customMessage: "listing components must not read any body");
     }
 
     [Fact]
-    public async Task FindActiveData_ArtifactVersion_ReturnsTheHighestPackageAndItsLatestWrite()
+    public async Task FindActiveData_MinorVersion_ReturnsTheHighestPatchAndItsLatestWrite()
     {
         await using var db = CreateContext();
 
-        var row = await CreateRepository(db).FindActiveDataAsync(Key, "1.0.0");
+        var row = await CreateRepository(db).FindActiveDataAsync(Key, "1.0");
 
         row.ShouldNotBeNull();
-        row.InstanceData.Version.ShouldBe("1.0.0-pkg.1.0.123+core");
+        row.InstanceData.Version.ShouldBe("1.0.123");
         row.InstanceData.VersionNo.ShouldBe(2);
         row.InstanceData.Data.JsonElement.GetProperty("body").GetString().ShouldBe("rewritten");
     }
 
     [Fact]
-    public async Task FindActiveData_ArtifactVersion_ReadsOneBodyOnly()
+    public async Task FindActiveData_ExactVersion_ReadsThatRowAloneWithoutListingVersions()
+    {
+        var capture = new ReadCapture();
+        await using var db = CreateContext(capture);
+
+        var row = await CreateRepository(db).FindActiveDataAsync(Key, "1.0.99");
+
+        row.ShouldNotBeNull();
+        row.InstanceData.Version.ShouldBe("1.0.99");
+        capture.Commands.ShouldHaveSingleItem("an exact version is one row lookup, no version list");
+    }
+
+    [Fact]
+    public async Task FindActiveData_ExactVersionNotStored_IsNullAndNeverANeighbour()
+    {
+        await using var db = CreateContext();
+
+        var row = await CreateRepository(db).FindActiveDataAsync(Key, "1.0.100");
+
+        row.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task FindActiveData_FloatingVersion_ReadsOneBodyOnly()
     {
         var capture = new ReadCapture();
         await using var db = CreateContext(capture);

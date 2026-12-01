@@ -12,7 +12,7 @@ namespace BBT.Workflow.Caching;
 /// </summary>
 public class CacheSetL1Tests
 {
-    private const string Full = "1.0.0-pkg.1.0.0";
+    private const string Full = "1.0.0";
 
     [Fact]
     public async Task Second_full_version_read_is_served_from_L1_without_an_L2_read()
@@ -55,11 +55,11 @@ public class CacheSetL1Tests
     public async Task A_publish_is_visible_immediately_despite_a_warm_L1()
     {
         var harness = new CacheSetTestHarness();
-        harness.Publish("1.0.0-pkg.1.0.0");
+        harness.Publish("1.0.0");
         await harness.Sut.GetByVersionAsync(
             CacheSetTestHarness.TestDomain, CacheSetTestHarness.TestKey, "latest");
 
-        const string newer = "1.1.0-pkg.1.1.0";
+        const string newer = "1.1.0";
         harness.AddPublished(newer);
         await harness.Sut.SetAsync(CacheSetTestHarness.CreateView(newer));
 

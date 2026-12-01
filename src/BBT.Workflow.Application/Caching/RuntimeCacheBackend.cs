@@ -69,24 +69,17 @@ public sealed class RuntimeCacheBackend<T>(
 
         // Infrastructure exceptions (DB, connection) will bubble up - this is expected per Railway Pattern
         
-        // Full version → try exact match first via repository
-        if (InstanceDataVersionComparer.IsFullVersion(version))
+        // An exact version names one row: a single-row lookup, no version list.
+        if (InstanceDataVersionComparer.IsExactVersion(version))
         {
             var entity = await runtimeService.GetAsync<T>(key, version!, cancellationToken);
 
-            if (entity is not null)
-            {
-                return Result<T>.Ok(entity);
-            }
-
-            // Build metadata (+packageName) does not participate in comparison, so a request that omits
-            // it names the same version as a stored value that carries it. The exact single-row lookup
-            // above covers the common case where the caller echoes a stored version verbatim; only when
-            // that misses is it worth loading the version list to compare canonical identities.
-            return await LoadByCanonicalFullVersionAsync(runtimeService, domain, key, version!, cancellationToken);
+            return entity is null
+                ? Result<T>.Fail(CacheErrors.ItemNotFoundInBackend<T>(domain, key, version))
+                : Result<T>.Ok(entity);
         }
 
-        // For null/empty, artifact, or partial version → resolved in the repository from the version
+        // For null/empty, major or minor version → resolved in the repository from the version
         // strings alone, then exactly one body is loaded.
         var resolved = await runtimeService.GetAsync<T>(
             key, version ?? InstanceDataVersionComparer.LatestKeyword, cancellationToken);
@@ -113,52 +106,4 @@ public sealed class RuntimeCacheBackend<T>(
             return Result<IReadOnlyList<string>>.Ok(versions);
         }
     }, cancellationToken);
-
-    /// <summary>
-    /// Resolves a full-version request by canonical identity, ignoring build metadata.
-    /// </summary>
-    /// <remarks>
-    /// Two stored versions can share an artifact and package version while differing in build metadata
-    /// (for example <c>+core</c> and <c>+customer</c>). Version comparison cannot separate them — they
-    /// compare equal — so one is picked by a stable rule and the collision is logged rather than left to
-    /// vary between calls.
-    /// </remarks>
-    private async Task<Result<T>> LoadByCanonicalFullVersionAsync(
-        IRuntimeService runtimeService,
-        string domain,
-        string key,
-        string version,
-        CancellationToken cancellationToken)
-    {
-        var canonicalVersion = InstanceDataVersionComparer.CanonicalFullVersion(version);
-
-        // Decided on the version strings alone; only the chosen row's body is loaded.
-        var matches = (await runtimeService.GetVersionsAsync<T>(key, cancellationToken))
-            .Where(v => string.Equals(
-                InstanceDataVersionComparer.CanonicalFullVersion(v),
-                canonicalVersion,
-                StringComparison.OrdinalIgnoreCase))
-            .OrderBy(v => v, StringComparer.Ordinal)
-            .ToList();
-
-        if (matches.Count == 0)
-        {
-            return Result<T>.Fail(CacheErrors.ItemNotFoundInBackend<T>(domain, key, version));
-        }
-
-        var resolvedVersion = matches[0];
-
-        if (matches.Count > 1)
-        {
-            logger.ComponentCacheBuildMetadataAmbiguity(
-                T.ComponentTypeKey, domain, key, matches.Count, canonicalVersion, resolvedVersion);
-        }
-
-        var resolved = await runtimeService.GetAsync<T>(key, resolvedVersion, cancellationToken);
-
-        return resolved is null
-            ? Result<T>.Fail(CacheErrors.ItemNotFoundInBackend<T>(domain, key, version))
-            : Result<T>.Ok(resolved);
-    }
 }
-

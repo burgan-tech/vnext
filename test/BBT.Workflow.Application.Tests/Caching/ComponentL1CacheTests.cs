@@ -22,7 +22,7 @@ public class ComponentL1CacheTests
             NullLogger<ComponentL1Cache>.Instance);
     }
 
-    private static CacheEnvelope<View> Envelope(string version = "1.0.0-pkg.1.0.0")
+    private static CacheEnvelope<View> Envelope(string version = "1.0.0")
     {
         var view = CacheSetTestHarness.CreateView(version);
         return new CacheEnvelope<View>
@@ -46,7 +46,7 @@ public class ComponentL1CacheTests
         var got = sut.TryGet<View>("k1");
 
         got.ShouldNotBeNull();
-        got.Version.ShouldBe("1.0.0-pkg.1.0.0");
+        got.Version.ShouldBe("1.0.0");
         got.Entity.ShouldNotBeNull();
     }
 

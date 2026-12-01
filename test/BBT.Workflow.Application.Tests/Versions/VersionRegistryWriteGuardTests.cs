@@ -112,31 +112,43 @@ public class VersionRegistryWriteGuardTests
         result.IsSuccess.ShouldBeTrue();
     }
 
-    [Theory]
-    [InlineData("2.1.0-pkg.1.0.168")]
-    [InlineData("2.1.0-pkg.1.0.168+core")]
-    public async Task Validate_ShouldAccept_FullPackagePointer(string pointer)
+    [Fact]
+    public async Task Validate_ShouldAccept_ExactPreReleasePointer()
     {
-        Publish("2.1.0-pkg.1.0.168+core", "2.2.0-pkg.1.0.170+core");
+        Publish("2.1.0-rc.1", "2.1.0", "2.2.0");
 
         var result = await _guard.ValidateAsync(
-            Domain, Flow, Parse($$"""{"type":"Flow","defaultVersion":"{{pointer}}"}"""), CancellationToken.None);
+            Domain, Flow, Parse("""{"type":"Flow","defaultVersion":"2.1.0-rc.1"}"""), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
     }
 
     [Theory]
-    [InlineData("2.1.0-pkg.1.0")]
-    [InlineData("2.1.0-pkg.1")]
-    public async Task Validate_ShouldReject_PartialPackagePointer(string pointer)
+    [InlineData("2.1.2")]
+    [InlineData("2.1.0-rc.1")]
+    public async Task Validate_ShouldReject_ExactPointerThatIsNotPublished_EvenWithNeighbours(string pointer)
     {
-        Publish("2.1.0-pkg.1.0.168+core", "2.2.0-pkg.1.0.170+core");
-
+        // 2.1.0 and 2.1.1 are published: an exact pointer pins one version and never settles on a neighbour.
         var result = await _guard.ValidateAsync(
             Domain, Flow, Parse($$"""{"type":"Flow","defaultVersion":"{{pointer}}"}"""), CancellationToken.None);
 
         result.IsSuccess.ShouldBeFalse();
         result.Error.Code.ShouldBe(WorkflowErrorCodes.FlowDefaultVersionInvalid);
+    }
+
+    [Theory]
+    [InlineData("2.1.0+core")]
+    [InlineData("2.1.0-pkg.1.0.168+core")]
+    [InlineData("2.1.0.0")]
+    [InlineData("2.x")]
+    public async Task Validate_ShouldReject_PointerThatIsNotAVersionForm_WithoutReadingVersions(string pointer)
+    {
+        var result = await _guard.ValidateAsync(
+            Domain, Flow, Parse($$"""{"type":"Flow","defaultVersion":"{{pointer}}"}"""), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FlowDefaultVersionInvalid);
+        await _backend.DidNotReceiveWithAnyArgs().LoadVersionsAsync(default!, default!, default);
     }
 
     [Fact]

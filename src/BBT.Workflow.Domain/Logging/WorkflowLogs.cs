@@ -6251,24 +6251,6 @@ public static partial class WorkflowLogs
         string requested);
 
     /// <summary>
-    /// Logs when more than one stored version shares an artifact and package version, differing only in
-    /// build metadata. Build metadata does not participate in ordering, so such versions are
-    /// indistinguishable to version resolution and one is chosen deterministically.
-    /// </summary>
-    [LoggerMessage(
-        EventId = 70012,
-        Level = LogLevel.Warning,
-        Message = "Component {ComponentType} {Domain}/{Key} has {Count} versions matching {CanonicalVersion} that differ only in build metadata; resolved to {Resolved}")]
-    public static partial void ComponentCacheBuildMetadataAmbiguity(
-        this ILogger logger,
-        string componentType,
-        string domain,
-        string key,
-        int count,
-        string canonicalVersion,
-        string resolved);
-
-    /// <summary>
     /// Logs when a component cache read or write failed. Reads degrade to a backend load and writes
     /// are dropped, so neither is fatal.
     /// </summary>

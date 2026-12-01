@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using BBT.Aether.Guids;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
-using BBT.Workflow.Instances;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -99,7 +98,7 @@ public sealed class CacheSetTestHarness
         => Generations.GetAsync(ComponentType, TestDomain, TestKey);
 
     public string FullKey(string version)
-        => $"{ComponentType}:{TestDomain}:{TestKey}:{ComponentCacheShape.Version}:full:{InstanceDataVersionComparer.CanonicalFullVersion(version)}";
+        => $"{ComponentType}:{TestDomain}:{TestKey}:{ComponentCacheShape.Version}:full:{version}";
 
     public string ResolutionKey(string generation, string spelling)
         => $"{ComponentType}:{TestDomain}:{TestKey}:{ComponentCacheShape.Version}:res:{generation}:{spelling}";

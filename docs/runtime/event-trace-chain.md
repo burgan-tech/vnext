@@ -196,7 +196,7 @@ unless noted):
                     vnext.event.name = InstanceSubCompletedEvent
                     vnext.hook.name  = InstanceSubCompletedEventHook
                     vnext.hook.mode  = DurablePostCommit
-[  805.42ms]        ├─ Cache.Get/sys-flows:core:loan-disbursement:full:1.0.1-pkg.1.0.0
+[  805.42ms]        ├─ Cache.Get/sys-flows:core:loan-disbursement:full:1.0.1
 [  805.94ms]        └─ SubFlow.Completion/core/loan-disbursement
 ```
 

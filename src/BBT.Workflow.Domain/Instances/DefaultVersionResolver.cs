@@ -8,7 +8,7 @@ public enum VersionResolutionSource
     /// <summary>No default pointer: the floating match, exactly as before the feature.</summary>
     Automatic,
 
-    /// <summary>A full or artifact version was requested; the default ceiling does not apply.</summary>
+    /// <summary>An exact version was requested; the default ceiling does not apply.</summary>
     Explicit,
 
     /// <summary>The request was "latest"/empty and the default pointer decided.</summary>
@@ -52,7 +52,7 @@ public readonly record struct DefaultVersionResolution(
 /// <summary>
 /// Pure resolver for the per-flow default version: the pointer decides which version a
 /// "latest" or floating request starts with, while versions above it stay reachable
-/// only through an explicit (full or artifact) version.
+/// only through an explicit (exact) version.
 /// </summary>
 /// <remarks>
 /// Matching itself is delegated to <see cref="InstanceDataVersionComparer"/>; no flow without a
@@ -65,14 +65,14 @@ public static class DefaultVersionResolver
     /// </summary>
     /// <remarks>
     /// The pointer's FORM is NOT validated here: callers must gate it with <c>IsValidPointer</c> first (an
-    /// invalid pointer is a configuration conflict, not something to resolve around). Explicit always wins: a
-    /// full or artifact request resolves before the pointer is matched, so it is served even while the pointer
+    /// invalid pointer is a configuration conflict, not something to resolve around). Explicit always wins: an
+    /// exact request resolves before the pointer is matched, so it is served even while the pointer
     /// matches no published version; only "latest"/empty and floating requests answer
     /// <see cref="VersionResolutionOutcome.PointerInvalid"/> then.
     /// </remarks>
     /// <param name="published">All published versions of the flow.</param>
     /// <param name="pointer">The flow's default-version pointer, or null when none is set.</param>
-    /// <param name="requested">The requested version (null, "latest", partial, artifact or full).</param>
+    /// <param name="requested">The requested version (null, "latest", major, minor or exact).</param>
     public static DefaultVersionResolution Resolve(
         IReadOnlyCollection<string> published,
         string? pointer,
@@ -88,15 +88,12 @@ public static class DefaultVersionResolver
 
         var effectiveDefault = MatchPointer(published, pointer!);
 
-        // Explicit always wins: a full or artifact request is checked before the pointer is judged, so it
+        // Explicit always wins: an exact request is checked before the pointer is judged, so it
         // still resolves while the pointer matches nothing (the way out of a broken pointer).
-        if (InstanceDataVersionComparer.IsFullVersion(requested)
-            || InstanceDataVersionComparer.IsArtifactVersion(requested))
+        if (InstanceDataVersionComparer.IsExactVersion(requested))
         {
             return Create(
-                InstanceDataVersionComparer.IsFullVersion(requested)
-                    ? InstanceDataVersionComparer.FindFullVersionMatch(published, requested)
-                    : InstanceDataVersionComparer.FindBestMatch(published, requested),
+                InstanceDataVersionComparer.FindBestMatch(published, requested),
                 VersionResolutionSource.Explicit,
                 effectiveDefault);
         }
@@ -139,7 +136,7 @@ public static class DefaultVersionResolver
 
     /// <summary>
     /// Whether <paramref name="pointer"/> is an accepted default-version value: an automatic pointer
-    /// (null or "latest") or a major, minor, artifact or full version. Blank is rejected.
+    /// (null or "latest") or a major, minor or exact version. Blank is rejected.
     /// </summary>
     public static bool IsValidPointer(string? pointer)
     {
@@ -155,18 +152,14 @@ public static class DefaultVersionResolver
 
         return InstanceDataVersionComparer.IsMajorOnlyVersion(pointer)
                || InstanceDataVersionComparer.IsPartialVersion(pointer)
-               || InstanceDataVersionComparer.IsArtifactVersion(pointer)
-               || InstanceDataVersionComparer.IsWellFormedFullVersion(pointer);
+               || InstanceDataVersionComparer.IsExactVersion(pointer);
     }
 
     /// <summary>
-    /// A full pointer pins a package build and matches canonically (build metadata ignored), so it is
-    /// written without "+metadata"; every other form keeps the floating match.
+    /// An exact pointer pins that one version; a major or minor pointer floats within its line.
     /// </summary>
     private static string? MatchPointer(IReadOnlyCollection<string> published, string pointer) =>
-        InstanceDataVersionComparer.IsFullVersion(pointer)
-            ? InstanceDataVersionComparer.FindFullVersionMatch(published, pointer)
-            : InstanceDataVersionComparer.FindBestMatch(published, pointer);
+        InstanceDataVersionComparer.FindBestMatch(published, pointer);
 
     private static DefaultVersionResolution Create(
         string? version,

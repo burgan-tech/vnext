@@ -34,6 +34,9 @@ public static class WorkflowErrorCodes
     public const string InvalidWorkflow = "App:900006";
     public const string MigrationFailed = "App:900007";
 
+    /// <summary>A published component's version is not an exact <c>MAJOR.MINOR.PATCH[-PRERELEASE]</c>.</summary>
+    public const string InvalidComponentVersion = "App:900008";
+
     #endregion
     
     #region Instance Errors (100xxx)

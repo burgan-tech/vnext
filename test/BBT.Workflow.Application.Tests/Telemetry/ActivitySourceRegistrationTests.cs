@@ -99,7 +99,9 @@ public sealed class ActivitySourceRegistrationTests
         {
             if (file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
                 file.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
-                file.Contains($"{Path.DirectorySeparatorChar}test", StringComparison.Ordinal))
+                file.Contains($"{Path.DirectorySeparatorChar}test", StringComparison.Ordinal) ||
+                // git-ignored local scratch: it can hold a whole checkout of another branch.
+                file.Contains($"{Path.DirectorySeparatorChar}ai-docs{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             {
                 continue;
             }

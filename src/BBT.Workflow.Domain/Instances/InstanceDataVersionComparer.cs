@@ -4,40 +4,17 @@ namespace BBT.Workflow.Instances;
 
 /// <summary>
 /// Compares InstanceData first by semantic version, then by history sequence for entries with the same version.
-/// Supports both simple versions (1.0.0) and extended format (MAJOR.MINOR.PATCH[-PRERELEASE]-pkg.PKG_VERSION+PKG_NAME).
 /// </summary>
 /// <remarks>
-/// Version Format: MAJOR.MINOR.PATCH[-PRERELEASE]-pkg.PKG_VERSION+PKG_NAME[+BUILD_METADATA]
-/// <list type="bullet">
-///     <item><description>1.0.0 or 1.0.0-alpha.1 → Artifact version (from component JSON file, may include pre-release)</description></item>
-///     <item><description>-pkg.1.17.0 → Package version (affects SemVer ordering)</description></item>
-///     <item><description>+account → Build metadata (package name, doesn't affect ordering)</description></item>
-///     <item><description>+build.123 → Additional build metadata (optional, doesn't affect ordering)</description></item>
-/// </list>
-/// 
-/// Supported Examples:
-/// <list type="bullet">
-///     <item><description>1.0.0-pkg.1.17.0+account - Standard format</description></item>
-///     <item><description>2.1.3-pkg.2.5.1+customer - Different package name</description></item>
-///     <item><description>1.0.0-alpha.1-pkg.1.17.0+account - Pre-release artifact version</description></item>
-///     <item><description>1.0.0-pkg.1.17.0+account+build.123 - Multiple build metadata</description></item>
-/// </list>
-/// 
-/// Comparison order:
-/// <list type="number">
-///     <item><description>Compare artifact version (MAJOR.MINOR.PATCH[-PRERELEASE])</description></item>
-///     <item><description>If equal, compare package version</description></item>
-///     <item><description>Build metadata (+PKG_NAME, +build.xxx) is ignored in comparisons</description></item>
-/// </list>
-/// 
+/// Version format: <c>MAJOR.MINOR.PATCH[-PRERELEASE]</c>. There is no package suffix and no build
+/// metadata: a stored version names exactly one row line, and a request either names it exactly or floats.
+///
 /// Version Resolution (FindBestMatch):
 /// <list type="bullet">
-///     <item><description>"latest" or null/empty → Returns the highest available version</description></item>
-///     <item><description>"1.0.0-pkg.1.17.0+account" (full version) → Exact match only</description></item>
-///     <item><description>"1.0.0" (artifact version) → Finds highest pkg version for that artifact; a bare "1.0.0" row is used only when no pkg row exists</description></item>
-///     <item><description>"00.01.417" (package version) → Falls back to matching against package version part of stored versions</description></item>
-///     <item><description>"1.0" (partial version) → Finds highest version matching the prefix</description></item>
-///     <item><description>"1" (major-only version) → Finds highest version matching the major</description></item>
+///     <item><description>"latest" or null/empty → the highest available version</description></item>
+///     <item><description>"1.0.2" or "1.0.2-alpha.1" (exact version) → that version only</description></item>
+///     <item><description>"1.0" (partial version) → the highest version of that MAJOR.MINOR line</description></item>
+///     <item><description>"1" (major-only version) → the highest version of that major</description></item>
 /// </list>
 /// </remarks>
 public partial class InstanceDataVersionComparer : IComparer<InstanceData>
@@ -74,55 +51,12 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     }
 
     /// <summary>
-    /// Compares two version strings.
-    /// Supports both simple versions (1.0.0) and extended format (1.0.0-pkg.1.17.0+account).
+    /// Compares two version strings (<c>MAJOR.MINOR.PATCH[-PRERELEASE]</c>; shorter forms are padded).
     /// </summary>
     /// <param name="v1">First version string</param>
     /// <param name="v2">Second version string</param>
     /// <returns>Negative if v1 &lt; v2, zero if equal, positive if v1 &gt; v2</returns>
-    internal static int CompareVersionStrings(string? v1, string? v2)
-    {
-        if (string.IsNullOrWhiteSpace(v1) && string.IsNullOrWhiteSpace(v2)) return 0;
-        if (string.IsNullOrWhiteSpace(v1)) return -1;
-        if (string.IsNullOrWhiteSpace(v2)) return 1;
-
-        var parsed1 = ParseVersion(v1);
-        var parsed2 = ParseVersion(v2);
-
-        // First compare artifact versions
-        var artifactComparison = CompareSemanticVersion(parsed1.ArtifactVersion, parsed2.ArtifactVersion);
-        if (artifactComparison != 0)
-        {
-            return artifactComparison;
-        }
-
-        // If artifact versions are equal, compare package versions
-        return CompareSemanticVersion(parsed1.PackageVersion, parsed2.PackageVersion);
-    }
-
-    /// <summary>
-    /// Parses a version string into its components.
-    /// </summary>
-    /// <param name="version">Version string (e.g., "1.0.0" or "1.0.0-pkg.1.17.0+account")</param>
-    /// <returns>Parsed version components</returns>
-    public static ParsedVersion ParseVersion(string version)
-    {
-        // Remove build metadata (+PKG_NAME) as it doesn't affect comparison
-        var versionWithoutMetadata = CanonicalFullVersion(version);
-
-        // Try to match extended format: MAJOR.MINOR.PATCH-pkg.PKG_VERSION
-        var match = ExtendedVersionRegex().Match(versionWithoutMetadata);
-        if (match.Success)
-        {
-            return new ParsedVersion(
-                match.Groups["artifact"].Value,
-                match.Groups["package"].Value
-            );
-        }
-
-        // Simple format: just artifact version
-        return new ParsedVersion(versionWithoutMetadata, null);
-    }
+    internal static int CompareVersionStrings(string? v1, string? v2) => CompareSemanticVersion(v1, v2);
 
     /// <summary>
     /// Compares two semantic version strings with proper pre-release support.
@@ -170,8 +104,7 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
         if (dashIndex < 0)
             return (version, null);
 
-        // Check if what follows the dash starts with a letter (pre-release identifier)
-        // Otherwise, it might be part of an extended version format like "1.0.0-pkg.1.17.0"
+        // Only a dash followed by a letter starts a pre-release identifier.
         var afterDash = version[(dashIndex + 1)..];
         if (afterDash.Length > 0 && char.IsLetter(afterDash[0]))
         {
@@ -225,91 +158,13 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     }
 
     /// <summary>
-    /// Strips leading zeros from each dot-separated segment of a version string.
-    /// For example, "00.01.417" becomes "0.1.417".
-    /// </summary>
-    private static string NormalizeLeadingZeros(string version)
-    {
-        var parts = version.Split('.');
-        for (var i = 0; i < parts.Length; i++)
-        {
-            if (int.TryParse(parts[i], out var number))
-            {
-                parts[i] = number.ToString();
-            }
-        }
-        return string.Join('.', parts);
-    }
-
-    /// <summary>
-    /// Checks if a version string contains package version information.
+    /// Checks if the version is an exact version: <c>MAJOR.MINOR.PATCH</c> or
+    /// <c>MAJOR.MINOR.PATCH-PRERELEASE</c>. An exact version names one stored version and never floats.
     /// </summary>
     /// <param name="version">Version string to check</param>
-    /// <returns>True if the version contains "-pkg." indicating package version</returns>
-    public static bool HasPackageVersion(string? version)
-    {
-        return !string.IsNullOrWhiteSpace(version) && version.Contains("-pkg.");
-    }
-
-    /// <summary>
-    /// Whether <paramref name="version"/> is a well-formed full version:
-    /// <c>MAJOR.MINOR.PATCH[-PRERELEASE]-pkg.X.Y.Z</c> with an optional <c>+metadata</c>. Unlike
-    /// <see cref="IsFullVersion"/> (a "-pkg." substring test) a partial package form such as
-    /// "2.1.0-pkg.1.0" is rejected.
-    /// </summary>
-    public static bool IsWellFormedFullVersion(string? version) =>
-        !string.IsNullOrWhiteSpace(version) && WellFormedFullVersionRegex().IsMatch(version);
-
-    /// <summary>
-    /// Finds the published version whose canonical full form (build metadata ignored) equals that of
-    /// <paramref name="full"/>; case-insensitive. When several collide the ordinally first wins. Null when none matches.
-    /// </summary>
-    public static string? FindFullVersionMatch(IEnumerable<string> published, string? full)
-    {
-        var wanted = CanonicalFullVersion(full?.Trim());
-        // Several published versions can share a canonical form (+core / +customer): order ordinally
-        // so the pick is deterministic, the same tie-break as the cache backend's canonical load.
-        return published
-            .Where(v => string.Equals(CanonicalFullVersion(v), wanted, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(v => v, StringComparer.Ordinal)
-            .FirstOrDefault();
-    }
-
-    /// <summary>
-    /// Checks if the version is a full version (contains package version).
-    /// Alias for <see cref="HasPackageVersion"/>.
-    /// </summary>
-    /// <param name="version">Version string to check</param>
-    /// <returns>True if the version is in full format (e.g., "1.0.0-pkg.1.17.0+account")</returns>
-    public static bool IsFullVersion(string? version) => HasPackageVersion(version);
-
-    /// <summary>
-    /// Checks if the version is an artifact version format (MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-PRERELEASE).
-    /// </summary>
-    /// <param name="version">Version string to check</param>
-    /// <returns>True if the version matches artifact version format</returns>
-    /// <remarks>
-    /// Matches:
-    /// - 1.0.0
-    /// - 1.0.0-alpha.1
-    /// - 2.1.3-beta
-    /// - 1.0.0-rc.1
-    /// Does NOT match:
-    /// - 1.0.0-pkg.1.17.0+account (full version)
-    /// - 1.0 (partial version)
-    /// </remarks>
-    public static bool IsArtifactVersion(string? version)
-    {
-        if (string.IsNullOrWhiteSpace(version))
-            return false;
-
-        // If it has package version, it's not just an artifact version
-        if (HasPackageVersion(version))
-            return false;
-
-        // Match MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-PRERELEASE
-        return ArtifactVersionRegex().IsMatch(version);
-    }
+    /// <returns>True for "1.0.0", "1.0.0-alpha.1"; false for "1.0", "1", "latest" or any other spelling</returns>
+    public static bool IsExactVersion(string? version) =>
+        !string.IsNullOrWhiteSpace(version) && ExactVersionRegex().IsMatch(version);
 
     /// <summary>
     /// Checks if the version is a partial version format (MAJOR.MINOR).
@@ -362,90 +217,48 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     }
 
     /// <summary>
-    /// Checks if a full version matches the given artifact version.
-    /// </summary>
-    /// <param name="fullVersion">Full version string (e.g., "1.0.0-pkg.1.17.0+account")</param>
-    /// <param name="artifactVersion">Artifact version to match (e.g., "1.0.0" or "1.0.0-alpha.1")</param>
-    /// <returns>True if the full version's artifact part matches the given artifact version</returns>
-    public static bool MatchesArtifact(string? fullVersion, string? artifactVersion)
-    {
-        if (string.IsNullOrWhiteSpace(fullVersion) || string.IsNullOrWhiteSpace(artifactVersion))
-            return false;
-
-        var parsed = ParseVersion(fullVersion);
-        return string.Equals(parsed.ArtifactVersion, artifactVersion, StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// Checks if a full version matches the given package version.
-    /// Normalizes both versions by stripping leading zeros from each segment before comparison.
-    /// </summary>
-    /// <param name="fullVersion">Full version string (e.g., "1.0.0-pkg.00.01.417+onboarding")</param>
-    /// <param name="packageVersion">Package version to match (e.g., "00.01.417")</param>
-    /// <returns>True if the full version's package part matches the given package version</returns>
-    /// <example>
-    /// MatchesPackage("1.0.0-pkg.00.01.417+onboarding", "00.01.417") → true
-    /// MatchesPackage("1.0.0-pkg.1.17.0+account", "1.17.0") → true
-    /// MatchesPackage("1.0.0-pkg.00.01.417+onboarding", "0.1.417") → true (normalized match)
-    /// </example>
-    public static bool MatchesPackage(string? fullVersion, string? packageVersion)
-    {
-        if (string.IsNullOrWhiteSpace(fullVersion) || string.IsNullOrWhiteSpace(packageVersion))
-            return false;
-
-        var parsed = ParseVersion(fullVersion);
-        if (parsed.PackageVersion == null)
-            return false;
-
-        return string.Equals(
-            NormalizeLeadingZeros(parsed.PackageVersion),
-            NormalizeLeadingZeros(packageVersion),
-            StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// Checks if a full version matches the given partial version (MAJOR.MINOR format).
+    /// Checks if a version matches the given partial version (MAJOR.MINOR format).
     /// Uses explicit MAJOR.MINOR extraction to avoid false positives with multi-digit versions.
     /// </summary>
-    /// <param name="fullVersion">Full version string (e.g., "1.0.5-pkg.1.17.0+account")</param>
+    /// <param name="version">Version string (e.g., "1.0.5")</param>
     /// <param name="partialVersion">Partial version in MAJOR.MINOR format (e.g., "1.0")</param>
-    /// <returns>True if the full version's MAJOR.MINOR matches the given partial version</returns>
+    /// <returns>True if the version's MAJOR.MINOR matches the given partial version</returns>
     /// <remarks>
     /// For major-only version matching (e.g., "1"), use <see cref="MatchesMajor"/> instead.
     /// </remarks>
     /// <example>
-    /// MatchesPartial("1.0.5-pkg.1.0.0+account", "1.0") → true
-    /// MatchesPartial("1.20.0-pkg.1.0.0+account", "1.2") → false (not a false positive)
-    /// MatchesPartial("1.2.3-pkg.1.0.0+account", "1.2") → true
+    /// MatchesPartial("1.0.5", "1.0") → true
+    /// MatchesPartial("1.20.0", "1.2") → false (not a false positive)
+    /// MatchesPartial("1.2.3", "1.2") → true
     /// </example>
-    public static bool MatchesPartial(string? fullVersion, string? partialVersion)
+    public static bool MatchesPartial(string? version, string? partialVersion)
     {
-        if (string.IsNullOrWhiteSpace(fullVersion) || string.IsNullOrWhiteSpace(partialVersion))
+        if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(partialVersion))
             return false;
 
-        var artifactMajorMinor = GetMajorMinor(fullVersion);
+        var artifactMajorMinor = GetMajorMinor(version);
         return artifactMajorMinor is not null &&
                string.Equals(artifactMajorMinor, partialVersion, StringComparison.Ordinal);
     }
 
     /// <summary>
-    /// Checks if a full version matches the given major version.
+    /// Checks if a version matches the given major version.
     /// Uses explicit major version extraction to avoid false positives with multi-digit versions.
     /// </summary>
-    /// <param name="fullVersion">Full version string (e.g., "1.0.5-pkg.1.17.0+account")</param>
+    /// <param name="version">Version string (e.g., "1.0.5")</param>
     /// <param name="majorVersion">Major version to match (e.g., "1")</param>
-    /// <returns>True if the full version's major component equals the given major version</returns>
+    /// <returns>True if the version's major component equals the given major version</returns>
     /// <example>
-    /// MatchesMajor("1.2.3-pkg.1.0.0+account", "1") → true
-    /// MatchesMajor("12.0.0-pkg.1.0.0+account", "1") → false (not a false positive)
-    /// MatchesMajor("12.0.0-pkg.1.0.0+account", "12") → true
+    /// MatchesMajor("1.2.3", "1") → true
+    /// MatchesMajor("12.0.0", "1") → false (not a false positive)
+    /// MatchesMajor("12.0.0", "12") → true
     /// </example>
-    public static bool MatchesMajor(string? fullVersion, string? majorVersion)
+    public static bool MatchesMajor(string? version, string? majorVersion)
     {
-        if (string.IsNullOrWhiteSpace(fullVersion) || string.IsNullOrWhiteSpace(majorVersion))
+        if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(majorVersion))
             return false;
 
-        var artifactMajor = GetMajor(fullVersion);
+        var artifactMajor = GetMajor(version);
         return artifactMajor is not null &&
                string.Equals(artifactMajor, majorVersion, StringComparison.Ordinal);
     }
@@ -459,15 +272,11 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     /// <remarks>
     /// Matching logic:
     /// <list type="number">
-    ///     <item><description>If requestedVersion is null/empty or "latest" → returns the latest version</description></item>
-    ///     <item><description>If requestedVersion is a full version → that version only: the exact spelling, else the
-    ///     stored version with the same canonical form (build metadata ignored, see <see cref="FindFullVersionMatch"/>)</description></item>
-    ///     <item><description>If requestedVersion is an artifact version → finds highest pkg version for that artifact. A stored bare
-    ///     artifact row (e.g. "1.0.0") never shadows a package-stamped row of the same artifact: it is returned only when no
-    ///     "-pkg." row exists for it. If no artifact match, falls back to package version matching</description></item>
+    ///     <item><description>null/empty or "latest" → the highest version</description></item>
+    ///     <item><description>An exact version (MAJOR.MINOR.PATCH[-PRERELEASE]) → that version only (case-insensitive), never a neighbour</description></item>
     ///     <item><description>Otherwise an exact (case-insensitive) spelling match wins first, then:</description></item>
-    ///     <item><description>If requestedVersion is a partial version (MAJOR.MINOR) → finds highest version matching the prefix</description></item>
-    ///     <item><description>If requestedVersion is a major-only version (e.g., "1") → finds highest version matching the major</description></item>
+    ///     <item><description>A partial version (MAJOR.MINOR) → the highest version of that line</description></item>
+    ///     <item><description>A major-only version (e.g., "1") → the highest version of that major</description></item>
     /// </list>
     /// </remarks>
     public static string? FindBestMatch(IEnumerable<string> versions, string? requestedVersion)
@@ -476,7 +285,7 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
         if (versionList.Count == 0)
             return null;
 
-        // 1. If requestedVersion is null/empty or "latest" → return latest version
+        // 1. null/empty or "latest" → the highest version
         if (IsRequestingLatest(requestedVersion))
         {
             return versionList
@@ -484,75 +293,28 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
                 .FirstOrDefault();
         }
 
-        // 2. If requestedVersion is a full version → that exact version, otherwise not found. The spelling as
-        //    given wins first (so "+customer" still selects "+customer" beside a "+core" sibling); otherwise
-        //    build metadata (+domain) does not take part: "1.0.0-pkg.1.0.123" names the stored
-        //    "1.0.0-pkg.1.0.123+core", exactly as the full-version cache key already treats it.
-        if (IsFullVersion(requestedVersion))
-            return FindExactMatch(versionList, requestedVersion)
-                   ?? FindFullVersionMatch(versionList, requestedVersion);
-
-        // 3. If requestedVersion is an artifact version → find highest pkg version,
-        //    falling back to package-version-only match if no artifact match is found.
-        //    This handles cases where the request contains only the package version part
-        //    (e.g., "00.01.417" matching "1.0.0-pkg.00.01.417+onboarding").
-        //    There is deliberately no exact-match shortcut here (#1164): a stored bare "1.0.0"
-        //    row also satisfies MatchesArtifact, but it orders below every "1.0.0-pkg.*" row
-        //    (a missing package version compares lowest), so it is returned only when no
-        //    package-stamped row exists for the artifact.
-        if (IsArtifactVersion(requestedVersion))
-        {
-            var artifactPrefix = $"{requestedVersion}-pkg.";
-            var matched = versionList
-                .Where(v => v.StartsWith(artifactPrefix, StringComparison.Ordinal) || 
-                           MatchesArtifact(v, requestedVersion))
-                .OrderByDescending(v => v, StringVersionComparer.Instance)
-                .FirstOrDefault();
-
-            if (matched != null)
-                return matched;
-
-            // A spelling the artifact rule cannot parse but that exists verbatim (e.g. "1.0.0-PKG.1.0.0",
-            // which is not a full version for the case-sensitive "-pkg." test) keeps resolving exactly,
-            // so every spelling NormalizeRequest collapses still resolves the same row.
-            var exactArtifactSpelling = FindExactMatch(versionList, requestedVersion);
-            if (exactArtifactSpelling != null)
-                return exactArtifactSpelling;
-
-            // No artifact match found; try matching as a package version
-            var packageMatched = versionList
-                .Where(v => MatchesPackage(v, requestedVersion))
-                .OrderByDescending(v => v, StringVersionComparer.Instance)
-                .FirstOrDefault();
-
-            return packageMatched;
-        }
-
-        // 4. Any other form (partial, major-only, free text) → an exact spelling wins first
+        // 2. Any spelling that exists verbatim wins. For an exact version this is the only rule:
+        //    "1.0.1" names the stored "1.0.1" and nothing else.
         var exactMatch = FindExactMatch(versionList, requestedVersion);
-        if (exactMatch != null)
+        if (exactMatch != null || IsExactVersion(requestedVersion))
             return exactMatch;
 
-        // 5. If requestedVersion is a partial version (MAJOR.MINOR) → find highest version matching prefix
+        // 3. Partial version (MAJOR.MINOR) → the highest version of that line
         if (IsPartialVersion(requestedVersion))
         {
-            var matched = versionList
+            return versionList
                 .Where(v => MatchesPartial(v, requestedVersion))
                 .OrderByDescending(v => v, StringVersionComparer.Instance)
                 .FirstOrDefault();
-
-            return matched;
         }
 
-        // 6. If requestedVersion is a major-only version (e.g., "1") → find highest version matching major
+        // 4. Major-only version (e.g., "1") → the highest version of that major
         if (IsMajorOnlyVersion(requestedVersion))
         {
-            var matched = versionList
+            return versionList
                 .Where(v => MatchesMajor(v, requestedVersion))
                 .OrderByDescending(v => v, StringVersionComparer.Instance)
                 .FirstOrDefault();
-
-            return matched;
         }
 
         return null;
@@ -566,41 +328,6 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
         versions.FirstOrDefault(v => string.Equals(v, requestedVersion, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Extracts the artifact version from a full version string.
-    /// </summary>
-    /// <param name="version">Full version string (e.g., "1.0.0-pkg.1.17.0+account")</param>
-    /// <returns>Artifact version (e.g., "1.0.0")</returns>
-    public static string GetArtifactVersion(string version)
-    {
-        if (string.IsNullOrWhiteSpace(version))
-            return version;
-
-        var parsed = ParseVersion(version);
-        return parsed.ArtifactVersion;
-    }
-
-    /// <summary>
-    /// Strips build metadata (everything from the first '+') from a version string.
-    /// </summary>
-    /// <param name="version">Version string (e.g., "1.5.6-pkg.1.1.56+core")</param>
-    /// <returns>The version without build metadata (e.g., "1.5.6-pkg.1.1.56")</returns>
-    /// <remarks>
-    /// Build metadata (+PKG_NAME, +build.xxx) does not participate in comparison, so two versions that
-    /// differ only in build metadata are the same version. This is the canonical identity to key a
-    /// version by: "1.5.6-pkg.1.1.56" and "1.5.6-pkg.1.1.56+core" both canonicalize to the former.
-    /// </remarks>
-    public static string CanonicalFullVersion(string? version)
-    {
-        if (string.IsNullOrWhiteSpace(version))
-            return version ?? string.Empty;
-
-        var buildMetadataIndex = version.IndexOf('+');
-        return buildMetadataIndex >= 0
-            ? version[..buildMetadataIndex]
-            : version;
-    }
-
-    /// <summary>
     /// Normalizes a requested version into the canonical spelling used to identify a resolution.
     /// </summary>
     /// <param name="version">The version as requested by the caller (may be null, empty or "latest")</param>
@@ -609,7 +336,7 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     /// Two requests that resolve to the same entity must normalize to the same spelling, otherwise a
     /// cache keyed on the request would hold duplicate — and independently staleable — entries.
     /// Lowercasing is safe because every spelling comparison in <see cref="FindBestMatch"/> that can
-    /// see letters (exact match, <see cref="MatchesArtifact"/>) is case-insensitive; the numeric forms
+    /// see letters (the exact match) is case-insensitive; the numeric forms
     /// have no case to lose.
     /// </remarks>
     public static string NormalizeRequest(string? version)
@@ -620,62 +347,39 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     }
 
     /// <summary>
-    /// Extracts the major component of a version's artifact part.
+    /// Extracts the major component of a version.
     /// </summary>
-    /// <param name="version">Version string (e.g., "1.2.3-pkg.1.0.0+account")</param>
-    /// <returns>The major component (e.g., "1"), or null when the artifact part has no major.minor separator</returns>
+    /// <param name="version">Version string (e.g., "1.2.3")</param>
+    /// <returns>The major component (e.g., "1"), or null when the version has no major.minor separator</returns>
     public static string? GetMajor(string? version)
     {
         if (string.IsNullOrWhiteSpace(version))
             return null;
 
-        var artifactVersion = ParseVersion(version).ArtifactVersion;
-
-        // Extract the major version from artifact (first segment before '.')
-        var dotIndex = artifactVersion.IndexOf('.');
-        return dotIndex < 0 ? null : artifactVersion[..dotIndex];
+        // The first segment before '.'
+        var dotIndex = version.IndexOf('.');
+        return dotIndex < 0 ? null : version[..dotIndex];
     }
 
     /// <summary>
-    /// Extracts the MAJOR.MINOR components of a version's artifact part.
+    /// Extracts the MAJOR.MINOR components of a version.
     /// </summary>
-    /// <param name="version">Version string (e.g., "1.2.3-pkg.1.0.0+account")</param>
-    /// <returns>The MAJOR.MINOR components (e.g., "1.2"), or null when the artifact part has fewer than two segments</returns>
+    /// <param name="version">Version string (e.g., "1.2.3")</param>
+    /// <returns>The MAJOR.MINOR components (e.g., "1.2"), or null when the version has fewer than two segments</returns>
     public static string? GetMajorMinor(string? version)
     {
         if (string.IsNullOrWhiteSpace(version))
             return null;
 
-        var parts = ParseVersion(version).ArtifactVersion.Split('.');
+        var parts = ParseSemVerParts(version).Core.Split('.');
         return parts.Length < 2 ? null : $"{parts[0]}.{parts[1]}";
     }
 
     /// <summary>
-    /// Regex pattern for extended version format: MAJOR.MINOR.PATCH[-PRERELEASE]-pkg.PKG_VERSION
-    /// Supports pre-release identifiers like -alpha.1, -beta, -rc.1, etc.
-    /// </summary>
-    /// <remarks>
-    /// Pattern breakdown:
-    /// - (?&lt;artifact&gt;...) - Captures the artifact version including optional pre-release
-    ///   - \d+\.\d+\.\d+ - Base version (e.g., 1.0.0)
-    ///   - (?:-[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)? - Optional pre-release (e.g., -alpha.1, -beta, -rc.1)
-    /// - -pkg\. - Literal separator "-pkg."
-    /// - (?&lt;package&gt;\d+\.\d+\.\d+) - Package version (e.g., 1.17.0)
-    /// </remarks>
-    [GeneratedRegex(@"^(?<artifact>\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)?)-pkg\.(?<package>\d+\.\d+\.\d+)$", RegexOptions.Compiled)]
-    private static partial Regex ExtendedVersionRegex();
-
-    /// <summary>
-    /// Regex pattern for a well-formed full version: MAJOR.MINOR.PATCH[-PRERELEASE]-pkg.X.Y.Z[+METADATA]
-    /// </summary>
-    [GeneratedRegex(@"^\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)?-pkg\.\d+\.\d+\.\d+(?:\+[0-9A-Za-z.\-]+)?$", RegexOptions.Compiled)]
-    private static partial Regex WellFormedFullVersionRegex();
-
-    /// <summary>
-    /// Regex pattern for artifact version format: MAJOR.MINOR.PATCH[-PRERELEASE]
+    /// Regex pattern for an exact version: MAJOR.MINOR.PATCH[-PRERELEASE]
     /// </summary>
     [GeneratedRegex(@"^(\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)?)$", RegexOptions.Compiled)]
-    private static partial Regex ArtifactVersionRegex();
+    private static partial Regex ExactVersionRegex();
 
     /// <summary>
     /// Regex pattern for partial version format: MAJOR.MINOR
@@ -688,13 +392,6 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
     /// </summary>
     [GeneratedRegex(@"^(\d+)$", RegexOptions.Compiled)]
     private static partial Regex MajorOnlyVersionRegex();
-
-    /// <summary>
-    /// Represents a parsed version with artifact and optional package version.
-    /// </summary>
-    /// <param name="ArtifactVersion">The artifact version (e.g., "1.0.0")</param>
-    /// <param name="PackageVersion">The package version (e.g., "1.17.0"), null if not present</param>
-    public readonly record struct ParsedVersion(string ArtifactVersion, string? PackageVersion);
 
     /// <summary>
     /// String-based version comparer that uses CompareVersionStrings for ordering.
