@@ -491,11 +491,15 @@ public static class WorkflowApiBaseServiceCollectionExtensions
     private static bool HasRedisEndpoint(IConfigurationSection redis)
     {
         var mode = redis["Mode"];
-        var list = string.IsNullOrWhiteSpace(mode) || mode.Equals("Standalone", StringComparison.OrdinalIgnoreCase)
+        var list = string.IsNullOrWhiteSpace(mode)
             ? "Standalone:EndPoints"
-            : mode.Equals("Cluster", StringComparison.OrdinalIgnoreCase) ? "Cluster:EndPoints"
-            : mode.Equals("Sentinel", StringComparison.OrdinalIgnoreCase) ? "Sentinel:Sentinels"
-            : null;
+            : mode.ToUpperInvariant() switch
+            {
+                "STANDALONE" => "Standalone:EndPoints",
+                "CLUSTER" => "Cluster:EndPoints",
+                "SENTINEL" => "Sentinel:Sentinels",
+                _ => null,
+            };
 
         // An unknown mode is left to Aether's AddRedis, which names the mode it rejects.
         return list is null
@@ -524,6 +528,7 @@ public static class WorkflowApiBaseServiceCollectionExtensions
     /// while the lock is held — a protected section longer than its TTL loses the lock mid-flight.
     /// </para>
     /// </summary>
+    /// <param name="services">The service collection.</param>
     /// <param name="configuration">Reads <c>ResourceLock:Provider</c>, <c>DistributedLock:Provider</c> and the provider's connection settings.</param>
     /// <param name="lockStoreName">Dapr lock store component name, used by the Dapr provider.</param>
     public static IServiceCollection AddResourceLock(

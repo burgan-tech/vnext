@@ -33,9 +33,16 @@ public static class RedisSecretDefaultsConfigurationExtensions
     /// <param name="configuration">The host's configuration manager.</param>
     public static IConfigurationManager ApplyRedisSecretDefaults(this IConfigurationManager configuration)
     {
-        var overrides = new Dictionary<string, string?>();
-        Fill("Redis:Password", RedisPasswordSecretKey);
-        Fill("Redis:Sentinel:Password", SentinelPasswordSecretKey);
+        (string Target, string SecretKey)[] mappings =
+        [
+            ("Redis:Password", RedisPasswordSecretKey),
+            ("Redis:Sentinel:Password", SentinelPasswordSecretKey),
+        ];
+
+        var overrides = mappings
+            .Where(m => string.IsNullOrEmpty(configuration[m.Target])
+                        && !string.IsNullOrEmpty(configuration[m.SecretKey]))
+            .ToDictionary(m => m.Target, m => configuration[m.SecretKey]);
 
         if (overrides.Count > 0)
         {
@@ -43,19 +50,5 @@ public static class RedisSecretDefaultsConfigurationExtensions
         }
 
         return configuration;
-
-        void Fill(string target, string secretKey)
-        {
-            if (!string.IsNullOrEmpty(configuration[target]))
-            {
-                return;
-            }
-
-            var secret = configuration[secretKey];
-            if (!string.IsNullOrEmpty(secret))
-            {
-                overrides[target] = secret;
-            }
-        }
     }
 }
