@@ -100,27 +100,36 @@ hop, waking long-pollers for states they could not use (`EffectiveState` and
 **The value is unchanged, only the count:** the old burst's last event carried the final
 `CurrentState`, and so does the single coalesced event.
 
-Rest points that publish: became Active, reached a finish state, or deliberately rests Busy — a
-parked auto-gate (`BusyParked`) or a Busy-subtype state. Two exclusions: an **open SubFlow
+Rest points that publish: became Active, or deliberately rests Busy — a parked auto-gate
+(`BusyParked`) or a Busy-subtype state. A finish state (complete, cancel, exit) publishes nothing —
+see the terminal paragraph below. Two exclusions: an **open SubFlow
 correlation** (the parent is Busy for the child's lifetime and the state the client observes is the
 child's, so the parent's own move into the SubFlow state is superseded by the child's notification
 travelling up) and **Faulted** (`InstanceSubFaultedEvent` already carries the faulted state upward;
 this channel reports progression, not failure).
 
-A notification reporting the child's terminal **`Completed`** status (finish state, cancel or exit) is
-still published — the outbox keeps it as a fact for `instance.sub.*` subscribers — but it is **not
-applied**: the relay declines it (`skipped`, reason `terminal_superseded`) and `SubflowStateService`
-drops it on either delivery path before any read or lock. The terminal event raised in the same
-commit owns that transition. `HandleFinishStep` (100) defers it before `TransitionSettlement` adds
-the state change, the dispatcher relays in order, and its settlement records the child's final state
-on the correlation, closes it and re-derives the parent's projection — moving every parent
-fingerprint member the long-poll ETag reads. So the state change only ever arrived after that, to an
-already-closed correlation (`Correlation not found`, no write), or — when the terminal relay failed
-or the backup won the race — projected a finished child onto a parent about to resume, and on a
-nested chain carried it to the grandparent, which the terminal settlement never corrects upward.
-SubProcess children are unaffected: `PublishPendingSubStateChange` never publishes for them
-(`IsSubFlow`). A notification without `NewStatus` (a publisher that predates the field) keeps the
-old handling.
+A notification that would report the child's terminal **`Completed`** status (finish state, cancel
+or exit — `Instance.Complete` and `Instance.Cancel` both write `Completed`) is **not raised**: no
+outbox row, no broker hop, no `NotificationSeq` number (`Instance.PublishSubStateChangedEvent`). The
+terminal event raised in the same commit (`sub:completed` / `sub:canceled`) owns that transition.
+`HandleFinishStep` (100) defers it, and its settlement records the child's final state on the
+correlation, closes it and re-derives the parent's projection — moving every parent fingerprint
+member the long-poll ETag reads. The state change, when it was still published, was never applied:
+it only ever arrived after that, to an already-closed correlation (`Correlation not found`, no
+write), or — when the terminal relay failed or the backup won the race — projected a finished child
+onto a parent about to resume, and on a nested chain carried it to the grandparent, which the
+terminal settlement never corrects upward. Each one cost an outbox insert, an outbox-worker round, a
+broker hop, four Inbox DB commands and a forward that did nothing.
+
+The **receiver-side guards stay** (`SubStateTerminalStatus`): during a rolling deploy an older
+publisher, or an outbox row committed before the change, still delivers such a notification, and
+the relay declines it (`skipped`, reason `terminal_superseded`) while `SubflowStateService` drops it
+on either delivery path before any read or lock. A child whose start transition lands directly in a
+finish state publishes only its creation notification (sequence 1); the start response's
+`SubStateSnapshot` then reports the finished child, and `SubflowStarter` leaves that `Completed`
+status to the terminal event too. SubProcess children are unaffected: `PublishPendingSubStateChange`
+never publishes for them (`IsSubFlow`). A notification without `NewStatus` (a publisher that predates
+the field) keeps the old handling.
 
 Instance **creation** flushes explicitly: it pre-positions the instance into its initial state and
 commits in a unit of work that has no settlement. That is load-bearing when a child's start
