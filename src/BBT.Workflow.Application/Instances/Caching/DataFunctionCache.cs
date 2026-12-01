@@ -43,8 +43,10 @@ public sealed class DataFunctionCache(
     /// <remarks>
     /// <c>v3</c>: <c>x-encryption.type: "encrypt"</c>. Bodies cached before it served every <c>persisted</c>/<c>transport</c>
     /// field in clear; under <c>encrypt</c> a non-exempt caller must get the token instead.
+    /// <c>v4</c>: <c>x-roles</c> / <c>x-masking</c> inside array <c>items</c> (vnext#1261). Bodies cached before it served
+    /// every element's guarded field in clear.
     /// </remarks>
-    private const string GenerationBase = "v3";
+    private const string GenerationBase = "v4";
 
     private string Generation
     {

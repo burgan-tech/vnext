@@ -14,7 +14,8 @@
         "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
         "OTEL_SERVICE_NAME": "vnext-db-migrator",
         "DAPR_SECRET_STORE_NAME": "vnext-secret",
-        "DAPR_LOCK_STORE_NAME": "vnext-lock"
+        "DAPR_LOCK_STORE_NAME": "vnext-lock",
+        "Redis__Standalone__EndPoints__0": "localhost:6379"
       }
     }
   }
