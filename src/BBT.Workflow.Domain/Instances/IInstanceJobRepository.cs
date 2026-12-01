@@ -17,6 +17,17 @@ public interface IInstanceJobRepository : IRepository<InstanceJob, Guid>
     Task<InstanceJob?> FindByJobIdAsReadOnlyAsync(Guid jobId, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Whether the instance has any active job other than <paramref name="exceptJobName"/> — a single
+    /// <c>EXISTS</c> on the partial active-job index. Used to decide whether a terminal cleanup event has
+    /// anything to cancel; the job that is executing right now is excluded because its own handler closes
+    /// its row after the run.
+    /// </summary>
+    /// <param name="instanceId">The owning instance.</param>
+    /// <param name="exceptJobName">The job name to ignore; <c>null</c> counts every active job.</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    Task<bool> AnyActiveExceptAsync(Guid instanceId, string? exceptJobName, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Whether an active job of the given kind already targets this transition on this instance.
     /// This is the LOGICAL identity of a transition job — matched on the structured columns, never
     /// on <see cref="InstanceJob.JobName"/>, which is unique per enqueue (see <see cref="JobName"/>)

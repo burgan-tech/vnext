@@ -31,6 +31,9 @@ public sealed class LongPollAckTimeoutJobHandler(
         using var activity = BackgroundJobActivityHelper.StartDeferredActivity("LongPollAckTimeout.Execute", args);
         // An ack-timeout firing opens its own activation episode — see TransitionTimerJobHandler.
         using var episode = WorkflowTraceLane.UseEpisode(TelemetryConstants.ActivationTriggers.AckTimeout, transitionKey: null);
+        // This job's own row stays active until the finally below closes it; a completion reached from
+        // here must not count it as a job left to cancel (TerminalCleanupDecider).
+        using var runningJob = RunningJobScope.Set(args.JobName);
         using (currentSchema.Change(args.FlowName))
         {
             using (logger.BeginScope(new Dictionary<string, object>

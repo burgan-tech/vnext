@@ -35,6 +35,9 @@ public sealed class TransitionTimerJobHandler(
         // A timer firing opens its OWN activation episode (this trace is deliberately separate from
         // the request that armed it): the client's question here is "fire → Active".
         using var episode = WorkflowTraceLane.UseEpisode(TelemetryConstants.ActivationTriggers.Scheduled, args.TransitionKey);
+        // This job's own row stays active until the finally below closes it; a completion reached from
+        // here must not count it as a job left to cancel (TerminalCleanupDecider).
+        using var runningJob = RunningJobScope.Set(args.JobName);
         using (currentSchema.Change(args.FlowName))
         {
             using (logger.BeginScope(new Dictionary<string, object>

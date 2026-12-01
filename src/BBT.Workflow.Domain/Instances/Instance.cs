@@ -718,8 +718,14 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// (<c>ISubItemEventDataResolver</c>): the parent cannot open this instance's tokens. Null means the row as stored.
     /// </param>
     /// <param name="carriedHeaders">Filtered headers of the settling request, stamped only on the <see cref="InstanceSubCompletedEvent"/>; null when none.</param>
+    /// <param name="publishCleanup">
+    /// Whether to raise <see cref="InstanceCompletedCleanupEvent"/>. True (the default) unless the caller
+    /// has PROVEN the cleanup has nothing to do — no active job left to cancel, no tracked resource lock,
+    /// no job armed after this hop. The sub-item completion event is raised either way.
+    /// See <c>docs/runtime/event-publish-modes.md#terminal-cleanup-events-are-conditional</c>.
+    /// </param>
     public void Complete(string domain, bool sync = false, System.Text.Json.JsonElement? subItemData = null,
-        Dictionary<string, string?>? carriedHeaders = null)
+        Dictionary<string, string?>? carriedHeaders = null, bool publishCleanup = true)
     {
         Status = InstanceStatus.Completed;
         CompletedAt = DateTime.UtcNow;
@@ -729,15 +735,18 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
 
         // Publish cleanup event to cancel all scheduled jobs
         var rootId = this.GetRootInstanceId();
-        AddDistributedEvent(new InstanceCompletedCleanupEvent
+        if (publishCleanup)
         {
-            InstanceId = Id,
-            Domain = domain,
-            Flow = Flow,
-            Version =  FlowVersion,
-            CompletedAt = CompletedAt.Value,
-            RootInstanceId = rootId != Id ? rootId : (Guid?)null
-        });
+            AddDistributedEvent(new InstanceCompletedCleanupEvent
+            {
+                InstanceId = Id,
+                Domain = domain,
+                Flow = Flow,
+                Version = FlowVersion,
+                CompletedAt = CompletedAt.Value,
+                RootInstanceId = rootId != Id ? rootId : (Guid?)null
+            });
+        }
 
         // Publish completion event for SubItems (SubFlow or SubProcess)
         if (IsSubItem)
@@ -775,8 +784,13 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// <param name="termination">Typed context for direct or parent-cascaded termination.</param>
     /// <param name="subItemData">See <see cref="Complete"/>: the data handed to the parent, opened by the caller.</param>
     /// <param name="carriedHeaders">See <see cref="Complete"/>: stamped only on the <see cref="InstanceSubFaultedEvent"/>.</param>
+    /// <param name="publishCleanup">
+    /// Whether to raise <see cref="InstanceFaultedCleanupEvent"/>; see <see cref="Complete"/>. The downward
+    /// child-fault and upward sub-item events are raised either way.
+    /// </param>
     public void Fault(string domain, bool sync = false, TerminationContext? termination = null,
-        System.Text.Json.JsonElement? subItemData = null, Dictionary<string, string?>? carriedHeaders = null)
+        System.Text.Json.JsonElement? subItemData = null, Dictionary<string, string?>? carriedHeaders = null,
+        bool publishCleanup = true)
     {
         var effectiveTermination = termination ?? TerminationContext.Direct(Id);
         var childTermination = effectiveTermination.AsParentCascade();
@@ -789,15 +803,18 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         var rootId = this.GetRootInstanceId();
         // FaultedAt must stay the CompletedAt written above: cancel-cleanup compares the two to skip a cleanup that
         // arrives after a retry or the reserved cancel took the instance out of this fault (vnext#1252).
-        AddDistributedEvent(new InstanceFaultedCleanupEvent
+        if (publishCleanup)
         {
-            InstanceId = Id,
-            Domain = domain,
-            Flow = Flow,
-            Version = FlowVersion,
-            FaultedAt = CompletedAt.Value,
-            RootInstanceId = rootId != Id ? rootId : (Guid?)null
-        });
+            AddDistributedEvent(new InstanceFaultedCleanupEvent
+            {
+                InstanceId = Id,
+                Domain = domain,
+                Flow = Flow,
+                Version = FlowVersion,
+                FaultedAt = CompletedAt.Value,
+                RootInstanceId = rootId != Id ? rootId : (Guid?)null
+            });
+        }
 
         // Downward: notify active SubFlow children to fault themselves
         foreach (var correlation in ActiveCorrelations

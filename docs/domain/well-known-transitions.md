@@ -252,7 +252,9 @@ outbox and the Inbox, possibly after a retry or the cancel took the instance ove
 armed a state's timers. It carries `FaultedAt` (stamped from the `CompletedAt` the fault wrote), and the
 cleanup runs only while the instance still rests in that fault
 (`IInstanceCancellationService.ProcessFaultCleanupAsync`): otherwise it would cancel the new run's jobs
-and release its resource locks. Completed and canceled cleanups sweep as before.
+and release its resource locks. Completed and canceled cleanups sweep as before. A fault or completion
+with nothing to clean up raises no cleanup event at all —
+[Terminal cleanup events are conditional](../runtime/event-publish-modes.md#terminal-cleanup-events-are-conditional).
 
 ## Definition-time validation
 

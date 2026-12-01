@@ -75,6 +75,9 @@ public sealed class TransitionJobHandler(
                 episode: ActivationEpisode.StartingAt(activity, TelemetryConstants.ActivationTriggers.Job, args.TransitionKey)
                     with { Partial = true })
             : null;
+        // This job's own row stays active until the finally below closes it; a completion reached from
+        // here must not count it as a job left to cancel (TerminalCleanupDecider).
+        using var runningJob = RunningJobScope.Set(args.JobName);
         using (currentSchema.Change(args.Workflow))
         {
             using (logger.BeginScope(new Dictionary<string, object>

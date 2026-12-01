@@ -31,7 +31,7 @@ outbox; it no longer knows about hooks, `EventHookMode`, or per-event dispatch.
 |---|---|
 | `InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`, `InstanceSubCanceledEvent` | Outbox + PostCommitRelay (the three share terminal-settlement semantics; each has its own relay class over a common base) |
 | `InstanceSubStateChangedEvent` | Outbox + PostCommitRelay (receiver guard = the per-sub-item lock plus the monotonic `SubFlowStateChangedAt` stamp in `SubflowStateService`) |
-| `InstanceCanceledEvent`, `InstanceCompletedCleanupEvent`, `InstanceFaultedCleanupEvent`, `ChildSubflow*`, `TransitionContinuationRequested` | Pure Outbox |
+| `InstanceCanceledEvent`, `InstanceCompletedCleanupEvent`, `InstanceFaultedCleanupEvent`, `ChildSubflow*`, `TransitionContinuationRequested` | Pure Outbox (the two cleanup events are raised only when the cleanup can have work — [Terminal cleanup events are conditional](#terminal-cleanup-events-are-conditional)) |
 
 **The DI registration is the opt-in — there is no marker interface and no central switch.** Adding
 the relay mode to a new event is one relay class plus one
@@ -263,6 +263,49 @@ The relay and the outbox/Inbox pipeline are deliberately independent along four 
 4. **Resource independence** — the relay does not mark or suppress the outbox row. The event stays
    published as a fact (so future domain event-triggers on `instance.sub.*` topics keep working);
    the duplicate delivery costs one guard probe, nothing more.
+
+## Terminal cleanup events are conditional
+
+`InstanceCompletedCleanupEvent` and `InstanceFaultedCleanupEvent` drive `POST …/instances/{id}/cancel-cleanup`
+(`InstanceCancellationService`), which releases the instance's tracked resource locks and cancels its
+active `InstanceJobs`. For most instances there is neither, and the whole chain — an outbox row, the
+broker, four Inbox commands, the Dapr call and a detailed instance load — ended with nothing to do; in
+nonprod these two events were 73–99 % of all outbox traffic. They are now raised only when the cleanup
+can have work. **Conservative by contract: anything not proven empty keeps the event.**
+
+`ITerminalCleanupDecider` answers before `Instance.Complete` (`HandleFinishStep`) and before
+`Instance.Fault` (the pipeline's own fault path, `TransitionPipeline.MarkInstanceFaultedAsync`). It keeps
+the event when any of these holds, checked cheapest first:
+
+| Reason | Why the event is still needed |
+|---|---|
+| The instance tracks resource locks | On a fault nothing releases them in-request; on a completion `HandleFinishStep` releases them best-effort and the event is the retry. On a fault the reloaded copy's locks count too. |
+| A flow timeout is in force (definition, parent override, or a malformed override) | The start request arms the timeout job only **after** the start transition ran, so a start that finishes or faults in its first hop has no row yet. |
+| The completing state has state notifications | `TransitionSettlement` arms them after `HandleFinishStep`. |
+| Another active `InstanceJobs` row exists | One `EXISTS` on the active-job index, in the hop's own unit of work (job inserts use `autoSave`, so this hop's rows are visible). The job executing right now is excluded: its handler closes its own row, and `RunningJobScope` names it. |
+| The probe failed | E.g. the failed hop's transaction is already aborted — the event is raised as before. |
+
+Scope and compatibility:
+
+- **Contracts, topics, Inbox handlers and `cancel-cleanup` are unchanged.** A message already in flight
+  is handled exactly as before; a skipped event is simply never written.
+- Only the two dominant raise sites decide. Every other `Instance.Fault` caller (sub-item cascades,
+  post-commit settlement, job-timeout recovery, child-fault requests) raises the event unconditionally.
+  `InstanceCanceledEvent` is not affected.
+- The fault decision runs on the **failed hop's** unit of work, before the fault's own `RequiresNew`
+  scope: that hop's uncommitted job rows are visible only there, and the outer unit of work commits after
+  the fault.
+- Parent/child events (`InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`,
+  `ChildSubflowFaultRequestedEvent`) are raised exactly as before.
+- A skipped decision logs `TerminalCleanupEventNotNeeded` (20524, Debug); a failed probe logs
+  `TerminalCleanupProbeFailed` (20525, Warning).
+
+Residual risk: if the handler of the job executing now dies before its `finally`, its own row stays
+active on a terminal instance — before, a late cleanup could have closed it (any OTHER stale row still
+keeps the event). The row then shows up only in the active-job monitor listings. A flow-timeout decision reads the definition the hop ran with; a hot republish of
+the same version that removes `timeout` in the few milliseconds between a start's first hop and its
+timeout arm would leave that one armed timeout to fire into a completed instance, where its handler is
+a no-op.
 
 ## Re-arm on phase-2 resume failure
 
