@@ -53,6 +53,19 @@ Busy at the accept, and why `updateData` takes no lock at all.
   `CurrentState` check instead of waiting out the TTL. A crashed owner's claim simply expires. A reserve
   from Active needs no claim (`ReserveAsync` already serializes it), and the claim deliberately does not
   stamp `ModifiedAt` — it is bookkeeping, the chain's own writes stamp it.
+- **A parked Busy row carries a marker** (`Instances.ParkedAt`, vnext#1259). A Busy row is either owned by a running
+  hop or parked with no owner, and nothing else on the row told them apart (a sync owner leaves no job row). The
+  owner's settlement sets the marker when its hop rests Busy-parked or in a Busy subtype (not while a long-poll
+  acknowledge is pending); every set-based status change clears it in the same UPDATE (each compare-and-set, the
+  unfault), and so does every takeover of a Busy row — `InstanceBusyManager.MarkBusyAsync` clears it before its
+  compare-and-set (cancel/exit/timeout, the updateData handoff, the interaction-wait timer, the SubFlow resume
+  confirm), and the updateData continuation claim clears it in its own UPDATE. A SubProcess fan-in wake takes a Busy
+  row over only through `TryClaimParkedAsync` (Busy, the expected state, the marker present, no unexpired claim), so it
+  never runs beside an owner; a wake that claimed the row before a takeover cleared the marker is an owner that
+  takeover preempts, like any other. See
+  [SubProcess fan-in wake](../architecture/subflow-execution.md#subprocess-fan-in-wake). A row that completes or
+  faults by a tracked save keeps a stale marker: harmless, since the claim requires Busy and the only ways back to Busy
+  (a compare-and-set, the unfault) clear it. Like the claim, the marker is bookkeeping and stamps no `ModifiedAt`.
 - There is **no duplicate transition-record guard** downstream. Duplicate *requests* are stopped
   only by the accept-time active-job guard; duplicate *hops* by the per-hop policy checks.
 

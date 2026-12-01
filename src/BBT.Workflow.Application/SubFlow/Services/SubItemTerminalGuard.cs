@@ -68,7 +68,14 @@ public sealed class SubItemTerminalGuard(
                 correlation?.SubFlowType);
         }
 
-        // Legacy SubProcess rows are settled by definition because they have no resume phase.
+        // A SubProcess is settled when it closes, unless a waiting state is owed its wake (vnext#1259): the marker then
+        // waits for the wake. Nothing is left to write for this end; the caller runs the wake again. (A row closed inline
+        // by a parent's cancel carries no marker either: the wake finds the parent ended and settles it.)
+        if (SubProcessWakeRules.IsOwedEnd(correlation, incomingOutcome))
+        {
+            return new(SubItemTerminalProbe.WakeOwed, correlation.ParentState, correlation.SubFlowType);
+        }
+
         // Blocking SubFlows are provably settled only after their durable marker is present.
         if (!correlation.SubFlowType.Equals(SubFlowType.SubProcess) && correlation.SettledAt is null)
         {

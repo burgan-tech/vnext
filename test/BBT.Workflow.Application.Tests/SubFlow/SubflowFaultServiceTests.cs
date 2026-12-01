@@ -45,6 +45,7 @@ public sealed class SubflowFaultServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowFaultService>> _logger = new();
+    private readonly Mock<ISubProcessParentWakeService> _subProcessWake = new();
 
     public SubflowFaultServiceTests()
     {
@@ -396,6 +397,8 @@ public sealed class SubflowFaultServiceTests
         };
         SetupParentInstance(parent);
 
+        SetupParentFlow();
+
         await CreateService().FaultAsync(input);
 
         var correlation = parent.FindCorrelationBySubInstanceId(input.SubInstanceId)!;
@@ -406,13 +409,108 @@ public sealed class SubflowFaultServiceTests
         correlation.SubFlowStateChangedAt.ShouldBe(faultedAt);
         parent.Status.ShouldBe(InstanceStatus.Active);
         parent.GetLoadedIncidents().ShouldBeEmpty();
+        correlation.SettledAt.ShouldNotBeNull(); // nobody waits on it: settled at close, as before vnext#1259
+        _componentCacheStore.Verify(
+            x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()), Times.Once);
         _componentCacheStore.VerifyNoOtherCalls();
+        _subProcessWake.VerifyNoOtherCalls();
         _outputMappingService.VerifyNoOtherCalls();
         _workflowExecutionService.VerifyNoOtherCalls();
         _instanceRepository.Verify(
             x => x.UpdateAsync(parent, true, It.IsAny<CancellationToken>()),
             Times.Once);
         _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task FaultAsync_SubProcessAWaitingStateNames_LeavesItUnsettledAndWakesTheParent()
+    {
+        // vnext#1259: a faulted child counts as ended for a fan-in gate; the end is owed and the parent is woken.
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        SetupParentInstance(parent);
+        SetupParentFlow("child-flow");
+
+        await CreateService().FaultAsync(CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}")));
+
+        var correlation = parent.FindCorrelationBySubInstanceId(subInstanceId)!;
+        correlation.TerminalOutcome.ShouldBe(SubItemTerminalOutcome.Faulted);
+        correlation.SettledAt.ShouldBeNull();
+        parent.Status.ShouldBe(InstanceStatus.Active); // a SubProcess fault never faults the parent
+        VerifyWokeParent(parent.Id, Times.Once());
+        _workflowExecutionService.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task FaultAsync_WhenTheWakeIsStillOwed_RunsOnlyTheWake()
+    {
+        var input = CreateInput(Guid.NewGuid(), Guid.NewGuid(), CreateJsonElement("{}"));
+        _terminalGuard
+            .Setup(x => x.ProbeAsync(
+                It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<SubItemTerminalOutcome>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.WakeOwed);
+
+        await CreateService().FaultAsync(input);
+
+        VerifyWokeParent(input.InstanceId, Times.Once());
+        _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task FaultAsync_WhenASubProcessCorrelationIsNotWrittenYetOnALiveParent_FailsForRedelivery()
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        SetupParentInstance(parent);
+        var input = CreateInput(parent.Id, Guid.NewGuid(), CreateJsonElement("{}")) with { SubItemType = SubItemType.SubProcess };
+        SetupParentFlow("child-flow");
+
+        await Should.ThrowAsync<SubProcessEndNotYetCorrelatedException>(() => CreateService().FaultAsync(input));
+
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task FaultAsync_WhenASubProcessCorrelationIsMissing_OnAFlowThatDoesNotOptIn_IsAcknowledgedAsBefore()
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        SetupParentInstance(parent);
+        var input = CreateInput(parent.Id, Guid.NewGuid(), CreateJsonElement("{}")) with { SubItemType = SubItemType.SubProcess };
+        SetupParentFlow();
+
+        await CreateService().FaultAsync(input);
+
+        _subProcessWake.VerifyNoOtherCalls();
+        parent.Status.ShouldBe(InstanceStatus.Active);
+    }
+
+    [Fact]
+    public async Task FaultAsync_SubProcessAWaitingStateNames_OnASyncRelay_LeavesTheWakeToTheInbox()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        SetupParentInstance(parent);
+        SetupParentFlow("child-flow");
+
+        await CreateService().FaultAsync(CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}"), sync: true));
+
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.SettledAt.ShouldBeNull();
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task FaultAsync_WhenTheLockWaitEndsOnAnOwedWake_RunsTheWake()
+    {
+        // The backup that collided with a sync relay: the relay closed the end and left the wake to it.
+        var input = CreateInput(Guid.NewGuid(), Guid.NewGuid(), CreateJsonElement("{}"));
+        _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
+        _terminalGuard
+            .SetupSequence(x => x.ProbeAsync(
+                input.InstanceId, input.SubInstanceId, SubItemTerminalOutcome.Faulted, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.Proceed)   // pre-lock
+            .ReturnsAsync(SubItemTerminalProbe.WakeOwed); // after the wait
+
+        await CreateService().FaultAsync(input);
+
+        VerifyWokeParent(input.InstanceId, Times.Once());
+        _instanceRepository.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -837,6 +935,7 @@ public sealed class SubflowFaultServiceTests
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
             _logger.Object,
+            _subProcessWake.Object,
             carriedHeaderPolicy: policy);
     }
 
@@ -965,4 +1064,30 @@ public sealed class SubflowFaultServiceTests
         using var document = JsonDocument.Parse(json);
         return document.RootElement.Clone();
     }
+
+    /// <summary>
+    /// The parent definition a SubProcess end reads to know whether a state waits on it (vnext#1259): with
+    /// <paramref name="wakeKeys"/>, a waiting state names those child flows; without, no state waits.
+    /// </summary>
+    private void SetupParentFlow(params string[] wakeKeys)
+    {
+        var workflow = WorkflowFactory.CreateDefault("parent-flow", "bank", "1.0.0");
+        if (wakeKeys.Length > 0)
+        {
+            var waiting = StateFactory.CreateDefault("waiting-children", StateType.Intermediate);
+            waiting.SetWakeOnSubProcessEnd(wakeKeys);
+            workflow.AddState(waiting);
+        }
+
+        _componentCacheStore
+            .Setup(x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Definitions.Workflow>.Ok(workflow));
+    }
+
+    private void VerifyWokeParent(Guid parentId, Times times) =>
+        _subProcessWake.Verify(
+            x => x.WakeAsync(
+                It.Is<SubProcessWakeRequest>(r => r.ParentInstanceId == parentId && r.Domain == "bank" && r.Flow == "parent-flow"),
+                It.IsAny<CancellationToken>()),
+            times);
 }

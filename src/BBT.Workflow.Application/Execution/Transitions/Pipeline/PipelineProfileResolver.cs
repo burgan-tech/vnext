@@ -24,6 +24,11 @@ public sealed class PipelineProfileResolver : IPipelineProfileResolver
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(transitionContext);
 
+        // A SubProcess wake is a resume, not a transition: it has its own profile (no timer re-arm), whatever the
+        // trigger metadata says.
+        if (transitionContext.Directives.IsSubProcessWake)
+            return PipelineExecutionProfile.ForSubProcessWake();
+
         var baseProfile = ResolveBase(context);
 
         // The self-target variant is a POLICY applied to updateData alone, not to every $self

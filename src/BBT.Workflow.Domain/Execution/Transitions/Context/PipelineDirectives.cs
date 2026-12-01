@@ -89,6 +89,18 @@ public sealed class PipelineDirectives
     public bool IsTimeoutTransition { get; private set; }
 
     /// <summary>
+    /// Gets a value indicating whether this execution is a SubProcess wake (vnext#1259): a resume that evaluates the
+    /// automatic transitions of <see cref="SubProcessWakeState"/> WITHOUT owning the status. A winner is handed off
+    /// through the admission compare-and-sets (reserve from Active, or the claim of a parked Busy) exactly as an
+    /// updateData continuation is; nothing else is written. Not an <see cref="IsInternalResume"/>: it never re-enters
+    /// as an owner.
+    /// </summary>
+    public bool IsSubProcessWake { get; private set; }
+
+    /// <summary>Gets the state a <see cref="IsSubProcessWake"/> execution evaluates.</summary>
+    public string? SubProcessWakeState { get; private set; }
+
+    /// <summary>
     /// Gets the error transition key to be triggered by error boundary.
     /// </summary>
     private string? _errorTransitionKey;
@@ -172,6 +184,13 @@ public sealed class PipelineDirectives
     /// Marks this execution as a workflow timeout transition.
     /// </summary>
     public void MarkAsTimeoutTransition() => IsTimeoutTransition = true;
+
+    /// <summary>Marks this execution as a SubProcess wake of <paramref name="state"/> (see <see cref="IsSubProcessWake"/>).</summary>
+    public void MarkAsSubProcessWake(string state)
+    {
+        IsSubProcessWake = true;
+        SubProcessWakeState = state;
+    }
 
     /// <summary>
     /// Sets the error transition key to be triggered by error boundary.

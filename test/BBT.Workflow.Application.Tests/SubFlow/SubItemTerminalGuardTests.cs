@@ -52,15 +52,30 @@ public sealed class SubItemTerminalGuardTests
     }
 
     [Fact]
-    public async Task ProbeAsync_SubProcess_WhenSameOutcomePersisted_ShouldReportAlreadySettled()
+    public async Task ProbeAsync_SubProcess_WhenSameOutcomeSettled_ShouldReportAlreadySettled()
     {
+        var correlation = CreateCorrelation(SubItemTerminalOutcome.Completed, SubFlowType.SubProcess);
+        correlation.MarkSettled(DateTime.UtcNow);
+        SetupSnapshot(correlation);
+
+        var result = await CreateGuard()
+            .ProbeAsync(_parentId, _subId, SubItemTerminalOutcome.Completed);
+
+        // A SubProcess nobody waits on is settled when it closes — no second phase, so the flag is final.
+        result.ShouldBe(SubItemTerminalProbe.AlreadySettled);
+    }
+
+    [Fact]
+    public async Task ProbeAsync_SubProcess_WhenSameOutcomeUnsettled_ShouldReportWakeOwed()
+    {
+        // vnext#1259: a SubProcess a waiting state names stays unsettled until the parent's wake covered it. A
+        // redelivery has nothing left to write — it only runs the wake again.
         SetupSnapshot(CreateCorrelation(SubItemTerminalOutcome.Completed, SubFlowType.SubProcess));
 
         var result = await CreateGuard()
             .ProbeAsync(_parentId, _subId, SubItemTerminalOutcome.Completed);
 
-        // A SubProcess commits its correlation and returns — no second phase, so the flag is final.
-        result.ShouldBe(SubItemTerminalProbe.AlreadySettled);
+        result.ShouldBe(SubItemTerminalProbe.WakeOwed);
     }
 
     [Fact]

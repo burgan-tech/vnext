@@ -358,6 +358,95 @@ public static partial class WorkflowLogs
         string? stateKey);
 
     /// <summary>
+    /// Logs when a SubProcess wake (vnext#1259) found a winner in the parent's state and took the parent over to run it —
+    /// a reserve from Active or the claim of a parked rest.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10284,
+        Level = LogLevel.Information,
+        Message = "SubProcess wake on instance {InstanceId} handed {NextTransitionKey} off in state {StateKey}")]
+    public static partial void SubProcessWakeHandedOff(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string nextTransitionKey);
+
+    /// <summary>
+    /// Logs when a SubProcess wake (vnext#1259) found a winner but a hop owns the parent; the wake leaves its ends unsettled
+    /// and the owner re-checks them once it comes to rest.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10285,
+        Level = LogLevel.Information,
+        Message = "SubProcess wake on instance {InstanceId} deferred {NextTransitionKey} in state {StateKey}: a hop owns the parent")]
+    public static partial void SubProcessWakeDeferred(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string nextTransitionKey);
+
+    /// <summary>Logs the decision a SubProcess wake (vnext#1259) took for a parent and how many ended children it covered.</summary>
+    [LoggerMessage(
+        EventId = 10286,
+        Level = LogLevel.Debug,
+        Message = "SubProcess wake on instance {InstanceId}: {Outcome} ({Settled} ended child(ren) settled)")]
+    public static partial void SubProcessWakeOutcome(
+        this ILogger logger,
+        Guid instanceId,
+        string outcome,
+        int settled);
+
+    /// <summary>
+    /// Logs when a SubProcess end arrived before its correlation was written (the child ended inside the parent's own
+    /// start of it): the delivery is retried instead of acknowledged, so the correlation still closes (vnext#1259).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10287,
+        Level = LogLevel.Warning,
+        Message = "SubProcess end for child {SubInstanceId} found no correlation on live parent {ParentInstanceId} yet; retrying the delivery")]
+    public static partial void SubProcessEndCorrelationNotYetVisible(
+        this ILogger logger,
+        Guid parentInstanceId,
+        Guid subInstanceId);
+
+    /// <summary>Logs a SubProcess wake (vnext#1259) that failed; its ends stay unsettled for a later delivery or rest re-check.</summary>
+    [LoggerMessage(
+        EventId = 10288,
+        Level = LogLevel.Warning,
+        Message = "SubProcess wake on instance {InstanceId} failed: {Error}")]
+    public static partial void SubProcessWakeFailed(
+        this ILogger logger,
+        Exception? exception,
+        Guid instanceId,
+        string error);
+
+    /// <summary>
+    /// Logs a SubProcess wake (vnext#1259) that still found owed ends after its last pass — winner chains kept ending
+    /// children while they ran. The delivery is failed so it is retried; the ends stay unsettled until a wake covers them.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10289,
+        Level = LogLevel.Warning,
+        Message = "SubProcess wake on instance {InstanceId} still had owed ends after {Passes} passes; the delivery is retried")]
+    public static partial void SubProcessWakePassLimitReached(
+        this ILogger logger,
+        Guid instanceId,
+        int passes);
+
+    /// <summary>
+    /// Logs a SubFlow completion whose parent's workflow definition could not be loaded; the parent is faulted so the
+    /// error travels up instead of stranding it.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10290,
+        Level = LogLevel.Warning,
+        Message = "Failed to get parent workflow {Flow} for SubFlow completion: {ErrorCode}")]
+    public static partial void SubFlowCompletionParentWorkflowUnavailable(
+        this ILogger logger,
+        string flow,
+        string? errorCode);
+
+    /// <summary>
     /// Logs when clearing an updateData continuation claim failed. Harmless for correctness: the
     /// claim expires after its TTL; until then a later continuation from the same state drops.
     /// </summary>

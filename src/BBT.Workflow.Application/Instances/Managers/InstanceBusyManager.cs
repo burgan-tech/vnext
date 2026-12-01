@@ -28,7 +28,17 @@ public sealed class InstanceBusyManager(
         // (some do — AcceptAsync's BypassBusyCheck case; some don't — TakeOverAsync, subflow
         // resume) — no database transaction needed either, since there is nothing else here for
         // one to make atomic alongside.
+        //
+        // Every caller is a takeover or a flip (cancel/exit/timeout, TakeOverAsync for the updateData handoff and the
+        // interaction-wait timer, the SubFlow resume confirm of a row it saw Active): from here the caller owns the row,
+        // which may have rested parked (vnext#1259). On a Busy row the CAS below changes nothing and cannot clear the
+        // parked marker, so it is cleared FIRST — a SubProcess wake that has not claimed the row yet can no longer take it
+        // over beside its new owner. A wake that claimed it before this point is a live owner this takeover preempts,
+        // like any other: these callers are exempt from the Busy check by design. On an Active row the statement matches
+        // nothing (the status CAS clears the marker too); the callers are rare, so the extra statement is cheap.
+        await instanceRepository.ClearParkedAsync(instanceId, cancellationToken);
         var flipped = await instanceRepository.TryMarkBusyAsync(instanceId, cancellationToken);
+
         await uow.CommitAsync(cancellationToken);
 
         if (flipped)
@@ -166,6 +176,36 @@ public sealed class InstanceBusyManager(
         }
 
         await PropagateAndStampAsync(instance, InstanceStatus.Busy, cancellationToken);
+
+        return BusyMarkOutcome.Marked;
+    }
+
+    /// <inheritdoc />
+    public async Task<BusyMarkOutcome> TryMarkBusyInStateWithPropagationAsync(
+        Instance loaded, string expectedState, CancellationToken cancellationToken = default)
+    {
+        await using (var uow = uowManager.Begin(
+                         new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew }))
+        {
+            // Same shape as the unguarded overload below; the state joins the CAS's WHERE, so the decision the wake
+            // made in that state and the flip are one statement apart from nothing.
+            if (!await instanceRepository.TryMarkBusyInStateAsync(
+                    loaded.Id,
+                    expectedState,
+                    loaded.Subflow is null ? InstanceStatus.Busy : null,
+                    cancellationToken))
+            {
+                var snapshot = await instanceRepository.GetExecutionSnapshotAsync(loaded.Id.ToString(), cancellationToken);
+                return snapshot is null || snapshot.IsTerminal
+                    ? BusyMarkOutcome.Skipped
+                    : BusyMarkOutcome.AlreadyBusy;
+            }
+
+            await uow.CommitAsync(cancellationToken);
+        }
+
+        logger.InstanceMarkedBusy(loaded.Id);
+        await PropagateAndStampAsync(loaded, InstanceStatus.Busy, cancellationToken);
 
         return BusyMarkOutcome.Marked;
     }

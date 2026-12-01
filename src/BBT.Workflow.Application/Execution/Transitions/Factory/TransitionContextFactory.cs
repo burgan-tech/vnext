@@ -230,6 +230,9 @@ public sealed class TransitionContextFactory(
         if (input.Execution?.IsTimeoutTransition == true)
             executionContext.Directives.MarkAsTimeoutTransition();
 
+        if (input.Execution is { IsSubProcessWake: true, SubProcessWakeState: { } wakeState })
+            executionContext.Directives.MarkAsSubProcessWake(wakeState);
+
         return executionContext;
     }
 

@@ -39,4 +39,13 @@ public sealed class ExecutionInfo
 
     /// <summary>Gets or sets whether this execution is triggered by a workflow timeout.</summary>
     public bool IsTimeoutTransition { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether this execution is a SubProcess wake (vnext#1259): a non-owning re-evaluation of the
+    /// automatic transitions of the state the parent rests in, after a SubProcess child it waits on ended.
+    /// </summary>
+    public bool IsSubProcessWake { get; set; }
+
+    /// <summary>Gets or sets the state the wake evaluates; the hop stops when the parent no longer rests there.</summary>
+    public string? SubProcessWakeState { get; set; }
 }

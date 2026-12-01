@@ -27,6 +27,20 @@ public sealed class ClearBusyOnResumeStep(
     public async Task<Result<StepOutcome>> ExecuteAsync(TransitionExecutionContext context,
         CancellationToken cancellationToken)
     {
+        // A SubProcess wake (vnext#1259) only needs its target: the state it evaluates. It owns nothing, so it
+        // resolves no status and stamps no marker; when the parent no longer rests in that state, the wake has
+        // nothing left to evaluate — the hop that moved it ran its own automatic transitions.
+        if (context.Directives.IsSubProcessWake)
+        {
+            if (!string.Equals(context.Instance.CurrentState, context.Directives.SubProcessWakeState, StringComparison.Ordinal))
+                return Result<StepOutcome>.Ok(StepOutcome.Stop());
+
+            var wakeTarget = UpdateTargetStateInContext(context);
+            return wakeTarget.IsSuccess
+                ? Result<StepOutcome>.Ok(StepOutcome.Continue())
+                : Result<StepOutcome>.Fail(wakeTarget.Error);
+        }
+
         // Only process this step on an internal resume (SubFlow completion or long-poll acknowledge)
         if (!context.Directives.IsInternalResume)
         {

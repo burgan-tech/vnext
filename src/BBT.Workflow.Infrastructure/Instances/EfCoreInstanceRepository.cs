@@ -445,6 +445,15 @@ public sealed class EfCoreInstanceRepository(
             instanceId, InstanceStatus.Active, InstanceStatus.Busy, cancellationToken, effectiveStatus);
 
     /// <inheritdoc />
+    public async Task<bool> TryMarkBusyInStateAsync(
+        Guid instanceId,
+        string expectedState,
+        InstanceStatus? effectiveStatus,
+        CancellationToken cancellationToken = default)
+        => await TryTransitionStatusAsync(
+            instanceId, InstanceStatus.Active, InstanceStatus.Busy, cancellationToken, effectiveStatus, expectedState);
+
+    /// <inheritdoc />
     public async Task<bool> TryReleaseBusyAsync(
         Guid instanceId,
         CancellationToken cancellationToken = default,
@@ -476,7 +485,10 @@ public sealed class EfCoreInstanceRepository(
                         && (EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName) == null
                             || EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName) < staleBefore))
             .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName), utcNow),
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName), utcNow)
+                    // Taking the parked row over (vnext#1259): from here it has an owner, so a SubProcess wake must not
+                    // find it parked.
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), (DateTime?)null),
                 cancellationToken);
 
         return affected == 1;
@@ -491,6 +503,82 @@ public sealed class EfCoreInstanceRepository(
             .ExecuteUpdateAsync(setters => setters
                     .SetProperty(i => EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName), (DateTime?)null),
                 cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task MarkParkedAsync(Guid instanceId, DateTime utcNow, CancellationToken cancellationToken = default)
+    {
+        // Bookkeeping, like the claim: no ModifiedAt stamp. Only a Busy row can rest parked.
+        await (await GetDbSetAsync())
+            .Where(i => i.Id == instanceId && i.Status == InstanceStatus.Busy)
+            .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), utcNow),
+                cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task ClearParkedAsync(Guid instanceId, CancellationToken cancellationToken = default)
+    {
+        await (await GetDbSetAsync())
+            .Where(i => i.Id == instanceId
+                        && EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName) != null)
+            .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), (DateTime?)null),
+                cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> TryClaimParkedAsync(
+        Guid instanceId,
+        string expectedState,
+        DateTime utcNow,
+        TimeSpan ttl,
+        CancellationToken cancellationToken = default)
+    {
+        // One statement, like the continuation claim: the row lock orders two racing wakes (the second re-evaluates the
+        // WHERE after the first commits and finds the marker gone). The parked marker is the whole point — a Busy row
+        // without it is owned by a running hop — and the claim it stamps keeps an updateData continuation off the row
+        // while the wake's chain runs.
+        var staleBefore = utcNow - ttl;
+        var affected = await (await GetDbSetAsync())
+            .Where(i => i.Id == instanceId
+                        && i.Status == InstanceStatus.Busy
+                        && i.CurrentState == expectedState
+                        && EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName) != null
+                        && (EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName) == null
+                            || EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName) < staleBefore))
+            .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), (DateTime?)null)
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceContinuationClaim.ColumnName), utcNow),
+                cancellationToken);
+
+        return affected == 1;
+    }
+
+    /// <inheritdoc />
+    public async Task<SubProcessWakeSnapshot?> GetSubProcessWakeSnapshotAsync(
+        Guid instanceId,
+        CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var row = await (await GetDbSetAsync())
+            .AsNoTracking()
+            .Where(i => i.Id == instanceId)
+            .Select(i => new
+            {
+                i.Id,
+                i.Status,
+                i.CurrentState,
+                i.FlowVersion,
+                IsParked = EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName) != null,
+                HasOpenSubFlow = context.Set<InstanceCorrelation>().Any(c =>
+                    c.ParentInstanceId == i.Id && !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)
+            })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return row is null
+            ? null
+            : new SubProcessWakeSnapshot(row.Id, row.Status, row.CurrentState, row.FlowVersion, row.IsParked, row.HasOpenSubFlow);
     }
 
     /// <inheritdoc />
@@ -664,6 +752,9 @@ public sealed class EfCoreInstanceRepository(
                     .SetProperty(i => i.CompletedAt, (DateTime?)null)
                     .SetProperty(i => i.Duration, (TimeSpan?)null)
                     .SetProperty(i => i.HasActiveIncident, false)
+                    // A row that faulted while parked keeps its marker through the fault (a tracked save never
+                    // touches the shadow column); the unfault is a status change and clears it (vnext#1259).
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), (DateTime?)null)
                     .SetProperty(i => i.ModifiedAt, DateTime.UtcNow),
                 cancellationToken);
 
@@ -689,23 +780,31 @@ public sealed class EfCoreInstanceRepository(
         InstanceStatus expected,
         InstanceStatus next,
         CancellationToken cancellationToken,
-        InstanceStatus? effectiveStatus = null)
+        InstanceStatus? effectiveStatus = null,
+        string? expectedState = null)
     {
         var set = await GetDbSetAsync();
-        var guarded = set.Where(i => i.Id == instanceId && i.Status == expected);
+        var guarded = expectedState is null
+            ? set.Where(i => i.Id == instanceId && i.Status == expected)
+            : set.Where(i => i.Id == instanceId && i.Status == expected && i.CurrentState == expectedState);
 
         // EffectiveStatus rides along in the SAME statement when the caller knows this row owns the
         // client-visible status (no active SubFlow below it). Writing it separately would leave a
         // window where the status and the projection disagree, which is the whole defect this
         // column exists to close.
+        // Every status change also clears the parked marker (vnext#1259): a row that is reserved, released or
+        // otherwise moved is no longer resting parked, and a stale marker would let a SubProcess wake take over a
+        // row some owner holds.
         var affected = effectiveStatus is null
             ? await guarded.ExecuteUpdateAsync(setters => setters
                     .SetProperty(i => i.Status, next)
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), (DateTime?)null)
                     .SetProperty(i => i.ModifiedAt, DateTime.UtcNow),
                 cancellationToken)
             : await guarded.ExecuteUpdateAsync(setters => setters
                     .SetProperty(i => i.Status, next)
                     .SetProperty(i => i.EffectiveStatus, effectiveStatus)
+                    .SetProperty(i => EF.Property<DateTime?>(i, InstanceParkedMarker.ColumnName), (DateTime?)null)
                     .SetProperty(i => i.ModifiedAt, DateTime.UtcNow),
                 cancellationToken);
 

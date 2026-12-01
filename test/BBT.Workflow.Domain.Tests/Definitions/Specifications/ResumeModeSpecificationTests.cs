@@ -53,6 +53,24 @@ public class ResumeModeSpecificationTests
     }
 
     [Fact]
+    public void IsApplicable_ForASubProcessWake_ShouldReturnTrue()
+    {
+        // vnext#1259: the wake re-runs the automatic-transition step under an empty key, like the SubFlow resume; the
+        // state-machine rules would refuse that key ("Transition '' is not available in current state").
+        var context = new TransitionExecutionContext
+        {
+            InstanceId = Guid.NewGuid(),
+            Domain = "test-domain",
+            WorkflowKey = "test-workflow",
+            TransitionKey = string.Empty,
+            Trigger = TriggerType.Automatic
+        };
+        context.Directives.MarkAsSubProcessWake("gate");
+
+        _specification.IsApplicable(context).ShouldBeTrue();
+    }
+
+    [Fact]
     public void IsSatisfiedBy_ShouldAlwaysReturnSuccess()
     {
         // Arrange

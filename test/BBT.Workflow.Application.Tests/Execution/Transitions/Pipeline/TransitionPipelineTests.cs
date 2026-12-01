@@ -20,6 +20,7 @@ using BBT.Workflow.Files;
 using BBT.Workflow.Application.Files;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Instances.Events;
+using BBT.Workflow.SubFlow;
 using BBT.Workflow.SubFlow.Headers;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -1128,6 +1129,119 @@ public class TransitionPipelineTests
             .ReleaseContinuationClaimAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>());
     }
 
+    // ─── SubProcess wake (vnext#1259) ────────────────────────────────────────
+
+    private (TransitionExecutionContext Wake, TransitionExecutionContext Chained, WorkflowExecutionContext Input, string State)
+        ArrangeSubProcessWakeWithAWinner()
+    {
+        var wake = CreateTransitionExecutionContext("subprocess-wake");
+        var chained = CreateTransitionExecutionContext("all-done");
+        var state = wake.Instance.CurrentState ?? wake.Current!.Key;
+        wake.Directives.MarkAsSubProcessWake(state);
+        SetupChainedContextFactory(wake, chained);
+        SetupAutoStepRequestingNextTransition("all-done");
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Unconditional);
+        _mockAdmissionService
+            .ReserveInStateAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Result.Fail(WorkflowErrors.InstanceBusy(wake.InstanceId, "")));
+        _mockInstanceRepository
+            .TryClaimParkedAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+            .Returns(false);
+        return (wake, chained, CreateWorkflowExecutionContext(wake), state);
+    }
+
+    [Fact]
+    public async Task RunAsync_SubProcessWake_FromActive_ReservesInTheEvaluatedState_AndRunsTheWinnerAsOwner()
+    {
+        var (wake, chained, input, state) = ArrangeSubProcessWakeWithAWinner();
+        _mockAdmissionService.ReserveInStateAsync(wake, state, Arg.Any<CancellationToken>()).Returns(Result.Ok());
+
+        using var scope = SubProcessWakeScope.Begin(wake.InstanceId);
+        var result = await _pipeline.RunAsync(input, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        chained.OwnsStatus.ShouldBeTrue();
+        scope.HandedOff.ShouldBeTrue();
+        // Never the updateData path: no plain reserve, no live-owner probe, no continuation claim, no takeover.
+        await _mockAdmissionService.DidNotReceive().ReserveAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>());
+        await _mockAdmissionService.DidNotReceive().TakeOverAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceiveWithAnyArgs().TryClaimContinuationAsync(default, default!, default, default, default);
+        await _mockInstanceJobRepository.DidNotReceiveWithAnyArgs().GetListActiveAsync(default, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_SubProcessWake_FromAParkedRow_ClaimsIt_AndReleasesTheClaimWhenTheChainEnds()
+    {
+        var (wake, chained, input, state) = ArrangeSubProcessWakeWithAWinner();
+        _mockInstanceRepository
+            .TryClaimParkedAsync(wake.InstanceId, state, Now, InstanceContinuationClaim.DefaultTtl, Arg.Any<CancellationToken>())
+            .Returns(true);
+
+        using var scope = SubProcessWakeScope.Begin(wake.InstanceId);
+        var result = await _pipeline.RunAsync(input, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        chained.OwnsStatus.ShouldBeTrue();
+        scope.HandedOff.ShouldBeTrue();
+        await _mockInstanceRepository.Received(1).ReleaseContinuationClaimAsync(wake.InstanceId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_SubProcessWake_WhenTheWinnersHopCannotBeBuilt_ParksTheClaimedRowAgain()
+    {
+        // The wake claimed the parked row (clearing its marker) and the winner's hop then failed to build. Leaving the row
+        // Busy without the marker would strand it: no owner, and no later wake may take a Busy row without the marker.
+        var (wake, _, input, state) = ArrangeSubProcessWakeWithAWinner();
+        _mockInstanceRepository
+            .TryClaimParkedAsync(wake.InstanceId, state, Now, InstanceContinuationClaim.DefaultTtl, Arg.Any<CancellationToken>())
+            .Returns(true);
+        _mockContextFactory.CreateFromPreloaded(Arg.Any<WorkflowExecutionContext>(), Arg.Any<Definitions.Workflow>(), Arg.Any<Instance>())
+            .Returns(Result<TransitionExecutionContext>.Fail(Error.Failure("Test:1", "the winner's hop could not be built")));
+
+        using var scope = SubProcessWakeScope.Begin(wake.InstanceId);
+        var result = await _pipeline.RunAsync(input, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        await _mockInstanceRepository.Received(1).MarkParkedAsync(wake.InstanceId, Now, Arg.Any<CancellationToken>());
+        await _mockAdmissionService.DidNotReceive().ReleaseReservationAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.Received(1).ReleaseContinuationClaimAsync(wake.InstanceId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_SubProcessWake_WhenTheWinnersHopCannotBeBuilt_ReleasesAReserveFromActive()
+    {
+        var (wake, _, input, state) = ArrangeSubProcessWakeWithAWinner();
+        _mockAdmissionService.ReserveInStateAsync(wake, state, Arg.Any<CancellationToken>()).Returns(Result.Ok());
+        _mockContextFactory.CreateFromPreloaded(Arg.Any<WorkflowExecutionContext>(), Arg.Any<Definitions.Workflow>(), Arg.Any<Instance>())
+            .Returns(Result<TransitionExecutionContext>.Fail(Error.Failure("Test:1", "the winner's hop could not be built")));
+
+        using var scope = SubProcessWakeScope.Begin(wake.InstanceId);
+        var result = await _pipeline.RunAsync(input, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        await _mockAdmissionService.Received(1).ReleaseReservationAsync(wake, Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceiveWithAnyArgs().MarkParkedAsync(default, default, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_SubProcessWake_BesideAnOwner_DropsTheWinner_AndRecordsTheDeferral()
+    {
+        // Neither Active in the state nor parked: a hop owns the parent. The wake must not run beside it.
+        var (wake, chained, input, _) = ArrangeSubProcessWakeWithAWinner();
+
+        using var scope = SubProcessWakeScope.Begin(wake.InstanceId);
+        var result = await _pipeline.RunAsync(input, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        wake.OwnsStatus.ShouldBeFalse();
+        wake.Directives.NextTransition.ShouldBeNull();
+        chained.OwnsStatus.ShouldBeFalse();
+        scope.Deferred.ShouldBeTrue();
+        scope.HandedOff.ShouldBeFalse();
+        await _mockAdmissionService.DidNotReceive().TakeOverAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceiveWithAnyArgs().ReleaseContinuationClaimAsync(default, default);
+    }
+
     [Fact]
     public async Task RunAsync_UpdateData_ReservedFromActive_NeedsNoClaim()
     {
@@ -1149,6 +1263,29 @@ public class TransitionPipelineTests
             Arg.Any<CancellationToken>());
         await _mockInstanceRepository.DidNotReceive()
             .ReleaseContinuationClaimAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_UpdateData_WhenTheContinuationsHopCannotBeBuilt_ReleasesItsReserve()
+    {
+        // vnext#1259 (review): the handoff reserved the instance for the continuation; a continuation whose hop cannot be
+        // built must not leave it Busy with no owner — the same compensation as a dispatch failure.
+        var updateDataContext = CreateTransitionExecutionContext("update-parent-data");
+        var chainedContext = CreateTransitionExecutionContext("auto-transition");
+        var workflowContext = CreateWorkflowExecutionContext(updateDataContext);
+
+        SetupChainedContextFactory(updateDataContext, chainedContext);
+        SetupAutoStepRequestingNextTransition("auto-transition");
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>())
+            .Returns(AdmissionKind.Unconditional);
+        _mockContextFactory.CreateFromPreloaded(Arg.Any<WorkflowExecutionContext>(), Arg.Any<Definitions.Workflow>(), Arg.Any<Instance>())
+            .Returns(Result<TransitionExecutionContext>.Fail(Error.Failure("Test:1", "the continuation's hop could not be built")));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        await _mockAdmissionService.Received(1).ReleaseReservationAsync(updateDataContext, Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceiveWithAnyArgs().MarkParkedAsync(default, default, default);
     }
 
     [Fact]

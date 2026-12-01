@@ -93,6 +93,30 @@ public class RelatedInstanceAccessorSubTests
     }
 
     [Fact]
+    public async Task SubCorrelationsAsync_ListsTheRows_WithoutReadingAnyChild_BeyondTheResolutionCap()
+    {
+        // vnext#1259: a fan-in gate counts its children's correlations. Reading the rows resolves no child, so it does not
+        // count against MaxResolutionsPerContext (10) — twelve children are fine.
+        var correlations = Enumerable.Range(0, 12)
+            .Select(i => Correlation(Guid.NewGuid(), "doc-upload", new DateTime(2026, 1, 1).AddMinutes(i),
+                subFlowType: "P", completed: i % 2 == 0, outcome: SubItemTerminalOutcome.Faulted))
+            .Append(Correlation(Guid.NewGuid(), "kyc-flow", new DateTime(2026, 1, 2)))
+            .ToArray();
+        var (accessor, reader) = CreateAccessor(correlations);
+
+        var rows = await accessor.SubCorrelationsAsync("doc-upload", CancellationToken.None);
+
+        rows.Count.ShouldBe(12);
+        rows.Count(r => r.CorrelationCompleted).ShouldBe(6);
+        rows.ShouldAllBe(r => r.SubFlowKey == "doc-upload" && r.SubFlowType == "P");
+        rows.Where(r => r.CorrelationCompleted).ShouldAllBe(r => r.TerminalOutcome == "Faulted" && r.CompletedAt != null);
+        rows.Select(r => r.InstanceId).ShouldBe(correlations.Take(12).Select(c => c.SubFlowInstanceId));
+        await reader.DidNotReceiveWithAnyArgs().ReadManyAsync(default!, default);
+        await reader.DidNotReceiveWithAnyArgs().ReadAsync(default!, default);
+        (await accessor.SubCorrelationsAsync(cancellationToken: CancellationToken.None)).Count.ShouldBe(13);
+    }
+
+    [Fact]
     public async Task SubAsync_ShouldReturnNull_WhenNoCorrelationMatchesTheKey()
     {
         var (accessor, _) = CreateAccessor(

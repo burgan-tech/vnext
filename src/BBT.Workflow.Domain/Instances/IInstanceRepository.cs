@@ -348,6 +348,19 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
         InstanceStatus? effectiveStatus = null);
 
     /// <summary>
+    /// Compare-and-set Active → Busy guarded by the state as well (vnext#1259): the flip happens only while the row is
+    /// Active in <paramref name="expectedState"/>, so a SubProcess wake whose winner was evaluated in that state never
+    /// reserves a parent that moved on in between. Same <paramref name="effectiveStatus"/> contract as
+    /// <see cref="TryMarkBusyAsync(Guid,CancellationToken,InstanceStatus)"/>.
+    /// </summary>
+    /// <returns>True when exactly this call flipped Active → Busy.</returns>
+    Task<bool> TryMarkBusyInStateAsync(
+        Guid instanceId,
+        string expectedState,
+        InstanceStatus? effectiveStatus,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Compare-and-set Busy → Active; the set-based counterpart of <see cref="TryMarkBusyAsync(Guid,CancellationToken)"/>
     /// with the same event rules.
     /// </summary>
@@ -385,6 +398,37 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     /// the claiming chain ends; best effort — an uncleared claim expires after its TTL.
     /// </summary>
     Task ReleaseContinuationClaimAsync(Guid instanceId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sets the parked marker (<see cref="InstanceParkedMarker"/>, vnext#1259) on a Busy row: the owner's hop came to
+    /// rest Busy with no owner left. One set-based UPDATE; no <c>ModifiedAt</c> stamp (bookkeeping).
+    /// </summary>
+    Task MarkParkedAsync(Guid instanceId, DateTime utcNow, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Clears the parked marker of a row that is taken over while Busy (a takeover changes no status, so the status
+    /// compare-and-sets cannot clear it). One set-based UPDATE; a no-op when the row is not parked.
+    /// </summary>
+    Task ClearParkedAsync(Guid instanceId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Takes a PARKED Busy row over for a SubProcess wake (vnext#1259): one compare-and-set that requires Busy, the
+    /// expected state, the parked marker and no unexpired continuation claim, clears the marker and stamps the claim.
+    /// A Busy row without the marker is owned by a running hop and is never taken.
+    /// </summary>
+    /// <returns>True when this call took the parked row.</returns>
+    Task<bool> TryClaimParkedAsync(
+        Guid instanceId,
+        string expectedState,
+        DateTime utcNow,
+        TimeSpan ttl,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The parent facts a SubProcess wake decides on (<see cref="SubProcessWakeSnapshot"/>), read without tracking in
+    /// one query; null when the instance does not exist.
+    /// </summary>
+    Task<SubProcessWakeSnapshot?> GetSubProcessWakeSnapshotAsync(Guid instanceId, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Writes <see cref="Instance.EffectiveStatus"/> alone, for an ancestor whose own status does

@@ -46,6 +46,7 @@ public sealed class SubflowCompletionServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowCompletionService>> _logger = new();
+    private readonly Mock<ISubProcessParentWakeService> _subProcessWake = new();
 
     public SubflowCompletionServiceTests()
     {
@@ -293,7 +294,8 @@ public sealed class SubflowCompletionServiceTests
             new SubItemTerminalGuard(correlationRepository.Object, guardLogger.Object),
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
-            _logger.Object);
+            _logger.Object,
+            _subProcessWake.Object);
     }
 
     /// <summary>
@@ -418,6 +420,8 @@ public sealed class SubflowCompletionServiceTests
             .Setup(x => x.UpdateAsync(parent, true, It.IsAny<CancellationToken>()))
             .ReturnsAsync(parent);
 
+        SetupParentFlow();
+
         await CreateService().CompletionAsync(
             CreateInput(parent.Id, subInstanceId) with { CompletedAt = completedAt });
 
@@ -430,12 +434,142 @@ public sealed class SubflowCompletionServiceTests
         parent.Status.ShouldBe(InstanceStatus.Active);
         parent.GetEffectiveState.ShouldBe("child-active");
         parent.GetLoadedIncidents().ShouldBeEmpty();
+        correlation.SettledAt.ShouldNotBeNull(); // nobody waits on it: settled at close, as before vnext#1259
+        _componentCacheStore.Verify(
+            x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()), Times.Once);
         _componentCacheStore.VerifyNoOtherCalls();
+        _subProcessWake.VerifyNoOtherCalls();
         _outputMappingService.VerifyNoOtherCalls();
         _workflowExecutionService.VerifyNoOtherCalls();
         _instanceRepository.Verify(
             x => x.UpdateAsync(parent, true, It.IsAny<CancellationToken>()),
             Times.Once);
+    }
+
+    [Fact]
+    public async Task CompletionAsync_SubProcessAWaitingStateNames_LeavesItUnsettledAndWakesTheParent()
+    {
+        // vnext#1259: the parent's flow has a state that waits on "child-flow" ends, so the end is closed but owed: it
+        // stays unsettled until the parent's wake covered it, and the wake runs after the terminal lock.
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        SetupParentFlow("child-flow");
+
+        await CreateService().CompletionAsync(CreateInput(parent.Id, subInstanceId));
+
+        var correlation = parent.FindCorrelationBySubInstanceId(subInstanceId)!;
+        correlation.IsCompleted.ShouldBeTrue();
+        correlation.TerminalOutcome.ShouldBe(SubItemTerminalOutcome.Completed);
+        correlation.SettledAt.ShouldBeNull();
+        VerifyWokeParent(parent.Id, Times.Once());
+        _workflowExecutionService.VerifyNoOtherCalls(); // never the S resume
+    }
+
+    [Fact]
+    public async Task CompletionAsync_SubProcessAWaitingStateNames_OnASyncRelay_LeavesTheWakeToTheInbox()
+    {
+        // The child's sync caller must not wait for the parent's chain: the sync relay closes the end and leaves it
+        // owed; the Inbox backup (never sync) runs the wake.
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        SetupParentFlow("child-flow");
+
+        await CreateService().CompletionAsync(CreateInput(parent.Id, subInstanceId, sync: true));
+
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.SettledAt.ShouldBeNull();
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheWakeIsStillOwed_RunsOnlyTheWake()
+    {
+        // A redelivery of an end that is closed but not yet covered by a wake: nothing to write, no lock — the wake
+        // runs again.
+        var input = CreateInput(Guid.NewGuid(), Guid.NewGuid());
+        _terminalGuard
+            .Setup(x => x.ProbeWithSnapshotAsync(
+                It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<SubItemTerminalOutcome>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SubItemTerminalProbeResult(SubItemTerminalProbe.WakeOwed, "waiting-children", SubFlowType.SubProcess));
+
+        await CreateService().CompletionAsync(input);
+
+        VerifyWokeParent(input.InstanceId, Times.Once());
+        _lockScopeFactory.Verify(
+            x => x.AcquireAsync(It.IsAny<string>(), It.IsAny<LockAcquireWait>(), It.IsAny<CancellationToken>()), Times.Never);
+        _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheCorrelationIsNotWrittenYetOnALiveParent_FailsForRedelivery()
+    {
+        // vnext#1259: the SubProcess task starts the child and writes the correlation afterwards; a fast child's end can
+        // arrive first. For a flow that waits on such ends, acknowledging would leave the correlation open and the gate
+        // shut — the delivery is retried instead.
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        SetupParentFlow("child-flow");
+
+        await Should.ThrowAsync<SubProcessEndNotYetCorrelatedException>(
+            () => CreateService().CompletionAsync(CreateInput(parent.Id, Guid.NewGuid())));
+
+        _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Never);
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheCorrelationIsMissing_OnAFlowThatDoesNotOptIn_IsAcknowledgedAsBefore()
+    {
+        // Without wakeOnSubProcessEnd nothing changes: an end with no correlation is acknowledged (logged), not retried.
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        SetupParentFlow();
+
+        await CreateService().CompletionAsync(CreateInput(parent.Id, Guid.NewGuid()));
+
+        _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheLockWaitEndsOnAnOwedWake_RunsTheWake()
+    {
+        // The backup that collided with a sync relay: the relay closed the end and left the wake to it. The wait stops
+        // once the holder committed, and the late probe answers WakeOwed — the backup must run the wake, not acknowledge.
+        var input = CreateInput(Guid.NewGuid(), Guid.NewGuid());
+        _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
+        _terminalGuard
+            .Setup(x => x.ProbeAsync(
+                input.InstanceId, input.SubInstanceId, SubItemTerminalOutcome.Completed, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.WakeOwed);
+
+        await CreateService().CompletionAsync(input);
+
+        VerifyWokeParent(input.InstanceId, Times.Once());
+        _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheLockWaitEndsOnAnOwedWake_OnASyncRelay_LeavesItToTheInbox()
+    {
+        var input = CreateInput(Guid.NewGuid(), Guid.NewGuid(), sync: true);
+        _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
+        _terminalGuard
+            .Setup(x => x.ProbeAsync(
+                input.InstanceId, input.SubInstanceId, SubItemTerminalOutcome.Completed, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.WakeOwed);
+
+        await CreateService().CompletionAsync(input);
+
+        _subProcessWake.VerifyNoOtherCalls();
+        _instanceRepository.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -1053,6 +1187,7 @@ public sealed class SubflowCompletionServiceTests
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
             _logger.Object,
+            _subProcessWake.Object,
             carriedHeaderPolicy: policy);
 
     private void SetupCompletedCorrelationPath(Instance parent)
@@ -1196,4 +1331,30 @@ public sealed class SubflowCompletionServiceTests
         using var document = JsonDocument.Parse(json);
         return document.RootElement.Clone();
     }
+
+    /// <summary>
+    /// The parent definition a SubProcess end reads to know whether a state waits on it (vnext#1259): with
+    /// <paramref name="wakeKeys"/>, a waiting state names those child flows; without, no state waits.
+    /// </summary>
+    private void SetupParentFlow(params string[] wakeKeys)
+    {
+        var workflow = WorkflowFactory.CreateDefault("parent-flow", "bank", "1.0.0");
+        if (wakeKeys.Length > 0)
+        {
+            var waiting = StateFactory.CreateDefault("waiting-children", StateType.Intermediate);
+            waiting.SetWakeOnSubProcessEnd(wakeKeys);
+            workflow.AddState(waiting);
+        }
+
+        _componentCacheStore
+            .Setup(x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Definitions.Workflow>.Ok(workflow));
+    }
+
+    private void VerifyWokeParent(Guid parentId, Times times) =>
+        _subProcessWake.Verify(
+            x => x.WakeAsync(
+                It.Is<SubProcessWakeRequest>(r => r.ParentInstanceId == parentId && r.Domain == "bank" && r.Flow == "parent-flow"),
+                It.IsAny<CancellationToken>()),
+            times);
 }

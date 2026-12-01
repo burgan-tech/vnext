@@ -30,6 +30,7 @@ public sealed class SubflowCancellationService(
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
     ILogger<SubflowCancellationService> logger,
+    ISubProcessParentWakeService subProcessWake,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null)
     : ISubflowCancellationService
 {
@@ -113,15 +114,16 @@ public sealed class SubflowCancellationService(
             SubItemTerminalOutcome.Canceled,
             cancellationToken);
 
-        if (probe != SubItemTerminalProbe.Proceed)
+        // Settled, conflicting, or closed with its parent's wake still owed (vnext#1259): nothing to close.
+        if (await SubProcessWakeRules.AnsweredWithoutClosingAsync(
+                probe, "prelock", activity, () => WakeParentAsync(input, cancellationToken)))
         {
-            activity?.SetTag("vnext.subflow.result",
-                probe == SubItemTerminalProbe.AlreadySettled
-                    ? "correlation_already_settled_prelock"
-                    : "terminal_outcome_conflict_prelock");
-            SubFlowActivityHelper.SetSuccess(activity);
             return;
         }
+
+        // A SubProcess end is finished under the lock; the parent's wake runs after it (vnext#1259).
+        var closedSubProcess = false;
+        var wakeParent = false;
 
         // Bounded wait rather than fail-fast: absorbs duplicates that collide with the original
         // while its transaction is still open. Re-probes between attempts and stops waiting once
@@ -135,13 +137,9 @@ public sealed class SubflowCancellationService(
             {
                 var lateProbe = await terminalGuard.ProbeAsync(
                     input.InstanceId, input.SubInstanceId, SubItemTerminalOutcome.Canceled, cancellationToken);
-                if (lateProbe != SubItemTerminalProbe.Proceed)
+                if (await SubProcessWakeRules.AnsweredWithoutClosingAsync(
+                        lateProbe, "during_wait", activity, () => WakeParentAsync(input, cancellationToken)))
                 {
-                    activity?.SetTag("vnext.subflow.result",
-                        lateProbe == SubItemTerminalProbe.AlreadySettled
-                            ? "correlation_already_settled_during_wait"
-                            : "terminal_outcome_conflict_during_wait");
-                    SubFlowActivityHelper.SetSuccess(activity);
                     return;
                 }
 
@@ -167,6 +165,16 @@ public sealed class SubflowCancellationService(
             }
 
             var correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
+            if (correlation == null && await SubProcessWakeRules.AwaitsCorrelationAsync(
+                    componentCacheStore, parentInstance, input.Domain, input.Flow, input.Version, cancellationToken))
+            {
+                // A SubProcess child cancelled inside the parent's own start of it, before the correlation was written,
+                // and the parent's flow waits on such ends: retry the delivery (within the Inbox budget) rather than
+                // leave the correlation open forever (vnext#1259).
+                logger.SubProcessEndCorrelationNotYetVisible(input.InstanceId, input.SubInstanceId);
+                throw new SubProcessEndNotYetCorrelatedException(input.InstanceId, input.SubInstanceId);
+            }
+
             if (correlation == null)
             {
                 logger.SubFlowCorrelationNotFound(input.SubInstanceId);
@@ -234,18 +242,25 @@ public sealed class SubflowCancellationService(
                 SubItemTerminalOutcome.Canceled,
                 input.CanceledAt);
 
-            if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
+            // A SubProcess is settled at close unless a waiting state of the live parent names it: then it stays
+            // unsettled and the wake is owed (vnext#1259).
+            closedSubProcess = correlation.SubFlowType.Equals(SubFlowType.SubProcess);
+            wakeParent = closedSubProcess && await SubProcessWakeRules.OwesWakeAsync(
+                componentCacheStore, parentInstance, correlation.SubFlowName, input.Domain, input.Flow, input.Version, cancellationToken);
+            if (closedSubProcess && !wakeParent)
             {
                 correlation.MarkSettled(input.CanceledAt);
             }
 
             await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
             await uow.CommitAsync(cancellationToken);
+        }
 
-            if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
-            {
-                return;
-            }
+        if (closedSubProcess)
+        {
+            if (wakeParent)
+                await WakeParentAsync(input, cancellationToken);
+            return;
         }
 
         await ResumeParentAsync(
@@ -261,6 +276,21 @@ public sealed class SubflowCancellationService(
             input.CanceledAt,
             cancellationToken);
     }
+
+    /// <summary>
+    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock; a sync relay leaves it to
+    /// the Inbox backup.
+    /// </summary>
+    private Task WakeParentAsync(SubItemCanceledInput input, CancellationToken cancellationToken) =>
+        input.Sync
+            ? Task.CompletedTask
+            : subProcessWake.WakeAsync(
+                new SubProcessWakeRequest(
+                    input.Domain,
+                    input.Flow,
+                    input.InstanceId,
+                    carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
+                cancellationToken);
 
     private async Task MarkSettlementBestEffortAsync(
         Guid subInstanceId,

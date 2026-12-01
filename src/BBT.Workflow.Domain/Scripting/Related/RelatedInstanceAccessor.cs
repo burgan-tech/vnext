@@ -83,6 +83,28 @@ public sealed class RelatedInstanceAccessor : IRelatedInstanceAccessor
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<RelatedCorrelationView>> SubCorrelationsAsync(
+        string? subFlowKey = null,
+        CancellationToken cancellationToken = default)
+    {
+        var correlations = await GetCorrelationsAsync(cancellationToken);
+        return correlations
+            .Where(candidate => subFlowKey == null ||
+                                string.Equals(candidate.SubFlowName, subFlowKey, StringComparison.Ordinal))
+            .OrderBy(candidate => candidate.CreatedAt)
+            .Select(correlation => new RelatedCorrelationView
+            {
+                InstanceId = correlation.SubFlowInstanceId,
+                SubFlowKey = correlation.SubFlowName,
+                SubFlowType = correlation.SubFlowType.Code,
+                CorrelationCompleted = correlation.IsCompleted,
+                TerminalOutcome = correlation.TerminalOutcome?.ToString(),
+                CompletedAt = correlation.CompletedAt
+            })
+            .ToList();
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<string>> SubKeysAsync(CancellationToken cancellationToken = default)
     {
         var correlations = await GetCorrelationsAsync(cancellationToken);

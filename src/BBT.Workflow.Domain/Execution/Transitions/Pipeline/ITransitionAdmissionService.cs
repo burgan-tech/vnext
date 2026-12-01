@@ -113,6 +113,13 @@ public interface ITransitionAdmissionService
     Task<Result> ReserveAsync(TransitionExecutionContext context, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// <see cref="ReserveAsync"/> guarded by the state (vnext#1259): reserves Active → Busy only while the instance
+    /// rests in <paramref name="expectedState"/>. The SubProcess wake's reserve for a winner it evaluated there.
+    /// </summary>
+    Task<Result> ReserveInStateAsync(
+        TransitionExecutionContext context, string expectedState, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Admits a <see cref="AdmissionKind.BypassBusyCheck"/> request (cancel/exit/timeout):
     /// under the short status lock, marks the instance Busy without checking — exempt from the
     /// 409 but still serialized through the same distributed lock as every other status flip.

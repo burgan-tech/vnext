@@ -871,6 +871,8 @@ public static class TelemetryConstants
         public const string Trigger = "trigger";
         /// <summary>A job hop whose payload carried no episode (older build) — the span is partial.</summary>
         public const string Job = "job";
+        /// <summary>A SubProcess child's end woke its parent's fan-in gate (vnext#1259).</summary>
+        public const string SubProcessWake = "subprocess-wake";
     }
 
     /// <summary>

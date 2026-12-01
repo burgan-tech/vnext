@@ -93,6 +93,10 @@ public sealed class State : IHasKey
     [JsonInclude] [JsonPropertyName("notifications")]
     private List<StateNotification> notifications = new();
 
+    [JsonInclude] [JsonPropertyName("wakeOnSubProcessEnd")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    private List<string>? wakeOnSubProcessEnd;
+
     [JsonInclude] [JsonPropertyName("subFlow")]
     public SubFlow? SubFlow { get; private set; }
 
@@ -166,6 +170,23 @@ public sealed class State : IHasKey
     /// </summary>
     [JsonIgnore]
     public bool IsInteractionWait => SubType == StateSubType.Busy && interaction?.LongPoll is not null;
+
+    /// <summary>
+    /// The SubProcess child flows (by key, <c>InstanceCorrelation.SubFlowName</c>) this state waits on (vnext#1259).
+    /// When such a child ends — completed, faulted or cancelled — while the parent rests in this state, the runtime
+    /// re-evaluates the state's automatic transitions: the fan-in gate. Empty when the state declares none, which is
+    /// the default: a SubProcess end then only closes its correlation.
+    /// </summary>
+    [JsonIgnore]
+    public IReadOnlyList<string> WakeOnSubProcessEnd => wakeOnSubProcessEnd ?? (IReadOnlyList<string>)[];
+
+    /// <summary>Sets the SubProcess child flows this state waits on (see <see cref="WakeOnSubProcessEnd"/>).</summary>
+    public void SetWakeOnSubProcessEnd(params string[] subFlowKeys) => wakeOnSubProcessEnd = [.. subFlowKeys];
+
+    /// <summary>True when this state waits on SubProcess children of <paramref name="subFlowKey"/> (see <see cref="WakeOnSubProcessEnd"/>).</summary>
+    public bool WakesOnSubProcessEnd(string? subFlowKey) =>
+        subFlowKey is not null && wakeOnSubProcessEnd is { Count: > 0 } keys &&
+        keys.Contains(subFlowKey, StringComparer.Ordinal);
 
     /// <summary>
     /// True when entering this state must terminate the client's active long-poll request

@@ -236,6 +236,75 @@ public sealed class TransitionSettlementVerdictTests : IDisposable
         context.Directives.Activation.ShouldBeNull();
     }
 
+    [Fact]
+    public async Task ParkedRest_LeavesTheParkedMarker()
+    {
+        // vnext#1259: an owner that rests Busy with no owner left marks the row parked, so a SubProcess wake can tell it
+        // from a row a running hop holds.
+        Listen();
+        var context = CreateContext(CreateBusyInstance(), ownsStatus: true);
+        var repository = Substitute.For<IInstanceRepository>();
+
+        await Apply(context, resolvedStatus: null, repository, chainSettled: true);
+
+        await repository.Received(1).MarkParkedAsync(context.InstanceId, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task BusySubtypeRest_LeavesTheParkedMarker()
+    {
+        Listen();
+        var target = State.Create("hold", StateType.Intermediate, StateSubType.Busy, VersionStrategy.IncreaseMinor.Code);
+        var context = CreateContext(CreateBusyInstance(), ownsStatus: true, target: target);
+        var repository = Substitute.For<IInstanceRepository>();
+
+        await Apply(context, InstanceStatus.Active, repository, chainSettled: true);
+
+        await repository.Received(1).MarkParkedAsync(context.InstanceId, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ParkedRestAwaitingALongPollAcknowledge_LeavesNoMarker()
+    {
+        // The acknowledge resume owns the next step; the row is not free for a wake.
+        Listen();
+        var instance = CreateBusyInstance();
+        instance.ArmLongPollAck(Guid.NewGuid());
+        var context = CreateContext(instance, ownsStatus: true);
+        var repository = Substitute.For<IInstanceRepository>();
+
+        await Apply(context, resolvedStatus: null, repository, chainSettled: true);
+
+        await repository.DidNotReceiveWithAnyArgs().MarkParkedAsync(default, default, default);
+    }
+
+    [Theory]
+    [InlineData(false, true)]   // a non-owner never rests the row
+    [InlineData(true, false)]   // mid-chain: the next hop owns it
+    public async Task NonOwnerOrMidChain_LeavesNoMarker(bool ownsStatus, bool chainSettled)
+    {
+        Listen();
+        var context = CreateContext(CreateBusyInstance(), ownsStatus);
+        var repository = Substitute.For<IInstanceRepository>();
+
+        await Apply(context, resolvedStatus: null, repository, chainSettled);
+
+        await repository.DidNotReceiveWithAnyArgs().MarkParkedAsync(default, default, default);
+    }
+
+    [Fact]
+    public async Task ActiveRest_LeavesNoMarker()
+    {
+        Listen();
+        var context = CreateContext(CreateBusyInstance(), ownsStatus: true);
+        var repository = Substitute.For<IInstanceRepository>();
+        repository.TryReleaseBusyAsync(context.Instance, Arg.Any<CancellationToken>()).Returns(true);
+
+        await Apply(context, InstanceStatus.Active, repository, chainSettled: true);
+
+        await repository.DidNotReceiveWithAnyArgs().MarkParkedAsync(default, default, default);
+    }
+
     private static Task Apply(
         TransitionExecutionContext context,
         InstanceStatus? resolvedStatus,

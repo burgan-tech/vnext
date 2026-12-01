@@ -47,7 +47,7 @@ key, tags, headers and route values; framework-owned parent/root headers replace
 | Type | Started by | Parent behavior | Child terminal behavior |
 | --- | --- | --- | --- |
 | SubFlow (`S`) | A state (`state.subFlow`), via `HandleSubFlowStep` → `StartSubflowJob` | Parent remains Busy with an open correlation and hands continuation ownership to the child. | Completion applies output mapping, closes correlation, then resumes the parent from `ClearBusyOnResumeStep` (order 79). Fault/cancellation propagate through their terminal services. |
-| SubProcess (`P`) | `SubProcessTask` (`TaskType.SubProcess = 14`), which creates the correlation itself | Parent continues; the relationship never marks the parent Busy. | Correlation is completed and persisted; normal completion does not resume the parent pipeline. |
+| SubProcess (`P`) | `SubProcessTask` (`TaskType.SubProcess = 14`), which creates the correlation itself | Parent continues; the relationship never marks the parent Busy. | Correlation is completed and persisted; the parent pipeline is not resumed. When the state the parent rests in lists the child flow in `wakeOnSubProcessEnd`, that state's automatic transitions are re-evaluated once ([SubProcess fan-in wake](#subprocess-fan-in-wake)). |
 
 ### Authoring rule
 
@@ -164,7 +164,8 @@ commands still keep their explicit contract value.
 ### Resume mechanics and runtime-internal child calls
 
 - **SubFlow (S)**: completion → output mapping → `ResumePipelineAsync` (`ExecMode.Resume`, `ResumeFrom = ClearBusyOnResumeStep`, `IsSubFlowResume = true`). Parent resumes from step 79.
-- **SubProcess (P)**: completion → correlation complete + persist → no parent resume (fire-and-forget).
+- **SubProcess (P)**: completion, fault or cancel → correlation complete + persist → no parent resume
+  (fire-and-forget) — except the opt-in fan-in wake below.
 - On resume failure, correlation reverted in a new UoW.
 - Start: `CreateInstanceInput` with parent metadata in `ExtraProperties`, `StrictIdempotency: true`.
 - `SubflowStarter`, `ForwardToSubflowJobHandler` and descended subflow retry force `sync=true`.
@@ -180,6 +181,81 @@ commands still keep their explicit contract value.
 **Completion window.** If subflow is in terminal status (`Completed`/`Faulted`/`Passive`) while parent correlation is still open, State function shows **parent** main-flow transitions instead of subflow terminal view.
 
 A SubFlow state can shape its start request and file the child's result with declarative `input` / `output` blocks instead of a `mapping` script (`S` only, `output` on completion and fault): [Blocks outside task bindings](../runtime/declarative-task-mappings.md#blocks-outside-task-bindings).
+
+## SubProcess fan-in wake
+
+A fan-in — "go on when every child I started has ended" — is a waiting state whose automatic transition's `rule`
+counts the parent's ended children. The state opts in by naming the SubProcess child flows it waits on (vnext#1259,
+council `2026-11-30-subprocess-parent-reevaluation`):
+
+```json
+{ "key": "waiting", "stateType": 2, "wakeOnSubProcessEnd": ["doc-upload"],
+  "transitions": [{ "key": "all-done", "target": "collected", "triggerType": 1, "rule": { "location": "./src/AllDone.csx" } }] }
+```
+
+```csharp
+var expected = GetPropertyValue<int>(context.Instance?.Data, "expected", 0);
+var children = await context.Related.SubCorrelationsAsync("doc-upload");   // rows only: no child read, no cap
+return expected > 0 && children.Count >= expected && children.All(c => c.CorrelationCompleted);
+```
+
+Completed, faulted and cancelled children all close their correlation; a gate that wants "every child completed"
+checks `TerminalOutcome`. Counting against an `expected` from the parent's own data keeps the gate shut when a spawn
+failed (no correlation was ever written). Publish refuses a blank or repeated key and a state without an automatic
+transition. Without `wakeOnSubProcessEnd` nothing changes: a `P` end only closes its correlation.
+
+**How it runs** (`ISubProcessParentWakeService`):
+
+1. **Doorbell.** A `P` end whose flow is named by a state of the live parent's flow closes the correlation but leaves
+   `SettledAt` null — a wake is owed. Any other `P` end is settled at close, as before. The duplicate probe answers
+   `WakeOwed` for a closed-but-unsettled `P` end, and a redelivery only runs the wake again — before the terminal lock,
+   and also after a lock wait the holder ended (the Inbox backup of a sync relay that closed the end and left the wake
+   to it).
+2. **Wake**, after the terminal lock and only on an asynchronous delivery (a sync relay leaves it to the Inbox
+   backup, so the child's caller never waits for the parent's chain). Per pass, from one snapshot of the parent:
+   - parent Completed / Faulted / Passive → settle every owed end;
+   - ends the current state does not wait on → settle them (a later hop's step 80 reads them, already closed — hop
+     writes commit at once);
+   - an open `S` correlation, or Busy **without** the parked marker → defer: a hop owns the parent;
+   - Active, or Busy **with** the parked marker → evaluate: a resume from `ClearBusyOnResumeStep` with
+     `IsSubProcessWake`, admitted `Unconditional` (owns nothing, writes no transition record, data or status, profile
+     `SubProcessWake` re-arms no timer). A winner is handed off at the continuation boundary — a reserve from Active
+     guarded by the state (`ReserveInStateAsync`), or the claim of the parked row (`TryClaimParkedAsync`) — and runs
+     as an ordinary automatic hop, validated in full. Neither possible → the winner is dropped and the ends stay owed
+     for the owner's rest re-check — or are settled, when the parent ended in the meantime. A winner whose hop cannot be
+     built undoes the handoff: a reserve is released, a claimed row is parked again.
+   A pass that evaluated settles the ends it covered; after a handoff it looks again for ends that closed while the
+   winner's chain ran. After five passes with ends still owed the wake fails (log 10289), so the delivery is retried
+   rather than acknowledged with no trigger left. The evaluation runs under an empty transition key and passes the
+   state-machine policy through `ResumeModeSpecification`, like the `S` resume; a fan-in rule that throws faults the
+   parent, as on any other evaluation of it.
+3. **Rest re-check.** When a run of the transition runner that owned the parent of a flow declaring
+   `wakeOnSubProcessEnd` ends — on every exit: rest, post-commit settle or fault, or a failed stage that released or
+   faulted the parent — the runner runs the wake once more for any end a wake deferred while that run owned the parent.
+   Wherever the parent came to rest the wake covers the end: it evaluates a waiting state, settles an end the rest
+   state does not wait on, and settles every end of an ended parent. Together with the write order (an owner marks its
+   rest before it re-checks; an end closes before it tries to acquire) whichever acts second sees the other, so the
+   last child's end is never lost.
+
+**The parked marker** (`Instances.ParkedAt`) is what tells a parked Busy row (no owner) from one a running hop holds —
+the job-row probe cannot see a sync owner. Who sets and clears it, and how a takeover meets a wake's claim:
+[status locking](../runtime/status-locking.md).
+
+**A child that ends inside its own start.** `SubProcessTask` starts the child, then writes the correlation. For a
+parent whose flow declares `wakeOnSubProcessEnd`, an end that finds no correlation on a live parent is retried
+(`SubProcessEndNotYetCorrelatedException` → Inbox redelivery, log 10287) instead of acknowledged, so the correlation
+closes and the gate can count it. The completion and cancel events carry no sub-item type, so the rule covers every
+end such a parent receives. The Inbox retry budget bounds it (`AetherInboxOptions.MaxRetryCount`, 5 by default, with
+exponential backoff); a correlation that never comes — the parent's hop crashed between the child's start and the
+write — dead-letters the end. Every other flow acknowledges it, as before. A parent definition that cannot be read
+counts as opted in, both for the doorbell (the wake then decides once it can read it) and for this retry.
+
+**Known windows.** A crash between an owner's rest and its re-check, with every delivery of the deferred end already
+spent, leaves the gate shut until something else moves the parent (`updateData`, cancel) — a reconciler is a follow-up.
+A runner exit by exception (not a returned failure) skips the re-check; the caller's own retry re-runs the hop.
+During a rolling upgrade an older pod settles `P` ends at close and parks without the marker; enable
+`wakeOnSubProcessEnd` once every pod runs this release. An instance parked before the upgrade carries no marker until
+its next rest.
 
 ## Carried Headers from the Child
 
@@ -255,7 +331,8 @@ read. Do not replace these reads with the old parent object: it may still say Bu
   together with polling, ownership and terminal propagation tests.
 - Do not move child work back under the parent transition transaction or status lock.
 - Do not carry an EF-tracked parent across the post-commit boundary.
-- Keep `S` resume behavior separate from `P` fire-and-forget completion behavior.
+- Keep `S` resume behavior separate from `P` fire-and-forget completion behavior. The `P` fan-in wake is NOT a
+  resume: never route it through `IsSubFlowResume` / `OwnerReentry`, which take a Busy parent over without asking.
 - Preserve terminal-event dual delivery and idempotent settlement.
 - Treat the subflow completion window as a normal state: child may be terminal while parent
   correlation is still open.

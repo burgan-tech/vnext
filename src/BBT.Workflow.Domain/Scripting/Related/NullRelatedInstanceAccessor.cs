@@ -34,4 +34,10 @@ public sealed class NullRelatedInstanceAccessor : IRelatedInstanceAccessor
         string? subFlowKey = null,
         CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<RelatedInstanceView>>([]);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<RelatedCorrelationView>> SubCorrelationsAsync(
+        string? subFlowKey = null,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<RelatedCorrelationView>>([]);
 }

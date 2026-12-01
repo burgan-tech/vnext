@@ -459,6 +459,18 @@ public sealed class Workflow : IDomainEntity, IReference, IReferenceSetter, IHas
         => States.FirstOrDefault(s => s.Key == key)
            ?? (key == WellKnownStateKeys.Start && !DeclaresInitialState ? ImplicitStartState : null);
 
+    /// <summary>
+    /// True when a state of this flow waits on SubProcess children of <paramref name="subFlowKey"/>
+    /// (<see cref="State.WakeOnSubProcessEnd"/>, vnext#1259). Such a child's end leaves its correlation unsettled until
+    /// the parent has re-evaluated a waiting state's automatic transitions after it.
+    /// </summary>
+    public bool WakesOnSubProcessEnd(string? subFlowKey)
+        => subFlowKey is not null && States.Any(s => s.WakesOnSubProcessEnd(subFlowKey));
+
+    /// <summary>True when any state of this flow declares <see cref="State.WakeOnSubProcessEnd"/>.</summary>
+    [JsonIgnore]
+    public bool HasSubProcessWakeStates => States.Any(s => s.WakeOnSubProcessEnd.Count > 0);
+
     public Transition? FindSharedTransition(string key)
     {
         return SharedTransitions.FirstOrDefault(t => t.Key == key);

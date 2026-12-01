@@ -654,6 +654,75 @@ public sealed class TransitionRunnerPostCommitTests
         harness.StageScopes.ShouldAllBe(scope => scope.IsDisposed && scope.UowDisposed);
     }
 
+    [Fact]
+    public async Task RunAsync_OwnerOfAFlowThatWaitsOnSubProcessEnds_RechecksOnceAfterItsLastCommit()
+    {
+        // vnext#1259: a wake that found the parent owned by this run deferred to it; the run wakes the parent again
+        // once it came to rest, after its commit and in the parent's own workflow scope.
+        var harness = new RunnerHarness(new StagePlan("pipeline"));
+        harness.DeclareSubProcessWakeState();
+
+        (await harness.Runner.RunAsync(harness.CreateInput("first"))).IsSuccess.ShouldBeTrue();
+
+        harness.BusinessCalls.ShouldBe(["pipeline", "commit", "rest-recheck"]);
+        await harness.SubProcessWake.Received(1).AfterRestAsync(
+            Arg.Is<SubProcessWakeRequest>(r =>
+                r.ParentInstanceId == harness.InstanceId && r.Domain == "test-domain" && r.Flow == "test-workflow"),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_FailedStageOfAFlowThatWaitsOnSubProcessEnds_StillRechecks()
+    {
+        // A hop rejected after its reserve released the parent back to Active (or a failed chain faulted it): a wake
+        // that deferred while it held the parent must not be lost with the failure.
+        var harness = new RunnerHarness(new StagePlan("pipeline", FailCore: true));
+        harness.DeclareSubProcessWakeState();
+
+        (await harness.Runner.RunAsync(harness.CreateInput("first"))).IsSuccess.ShouldBeFalse();
+
+        await harness.SubProcessWake.Received(1).AfterRestAsync(
+            Arg.Is<SubProcessWakeRequest>(r => r.ParentInstanceId == harness.InstanceId),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_RechecksAfterThePostCommitSettle_NotBeforeIt()
+    {
+        var harness = new RunnerHarness(new StagePlan(
+            "pipeline",
+            PostCommitBehavior: PostCommitContinuationBehavior.HandoffToChild,
+            NextTransition: "stale-parent-next"));
+        harness.DeclareSubProcessWakeState();
+        harness.ParentMutationService.SettleAsync(
+                Arg.Any<PostCommitParentSnapshot>(), Arg.Any<ContinuationSet>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                harness.BusinessCalls.Add("settle");
+                return Result<TransitionOutput>.Ok(new TransitionOutput { Id = harness.InstanceId, Status = InstanceStatus.Active });
+            });
+
+        await harness.Runner.RunAsync(harness.CreateInput("first"));
+
+        harness.BusinessCalls[^1].ShouldBe("rest-recheck");
+        harness.BusinessCalls.IndexOf("settle").ShouldBeLessThan(harness.BusinessCalls.IndexOf("rest-recheck"));
+    }
+
+    [Theory]
+    [InlineData(true, false)]  // the flow declares no wakeOnSubProcessEnd: nothing can be owed
+    [InlineData(false, true)]  // a non-owner deferred nothing
+    public async Task RunAsync_WithoutAnOwnerOfAnOptingInFlow_NeverRechecks(bool ownsStatus, bool optsIn)
+    {
+        var harness = new RunnerHarness(new StagePlan("pipeline", OwnsStatus: ownsStatus));
+        if (optsIn)
+            harness.DeclareSubProcessWakeState();
+
+        await harness.Runner.RunAsync(harness.CreateInput("first"));
+
+        await harness.SubProcessWake.DidNotReceive().AfterRestAsync(
+            Arg.Any<SubProcessWakeRequest>(), Arg.Any<CancellationToken>());
+    }
+
     private sealed class RunnerHarness
     {
         private const string Domain = "test-domain";
@@ -684,6 +753,22 @@ public sealed class TransitionRunnerPostCommitTests
 
         public Guid InstanceId { get; } = Guid.NewGuid();
         public TransitionRunner Runner { get; }
+        public ISubProcessParentWakeService SubProcessWake { get; } = Substitute.For<ISubProcessParentWakeService>();
+
+        /// <summary>Gives the flow a state that waits on SubProcess ends (vnext#1259), so its owners re-check at rest.</summary>
+        public void DeclareSubProcessWakeState()
+        {
+            var gate = StateFactory.CreateDefault("gate", StateType.Intermediate);
+            gate.AddTransition(Transition.Create("all-done", null, "done", TriggerType.Automatic, "Patch"));
+            gate.SetWakeOnSubProcessEnd("child-flow");
+            _workflow.AddState(gate);
+            SubProcessWake.AfterRestAsync(Arg.Any<SubProcessWakeRequest>(), Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    BusinessCalls.Add("rest-recheck");
+                    return Task.CompletedTask;
+                });
+        }
         public IPostCommitParentMutationService ParentMutationService { get; }
         public ITransitionAdmissionService AdmissionService { get; }
         public IComponentCacheStore CacheStore { get; private set; } = null!;
@@ -741,6 +826,7 @@ public sealed class TransitionRunnerPostCommitTests
             services.AddSingleton(currentSchema);
             services.AddSingleton(cacheStore);
             services.AddSingleton(Substitute.For<IPostCommitRelayDispatcher>());
+            services.AddSingleton(SubProcessWake);
             services.AddScoped(_ =>
             {
                 var probe = new CurrentUserScopeProbe();
@@ -902,6 +988,8 @@ public sealed class TransitionRunnerPostCommitTests
                 owner.CoreChainDepths.Add(context.Execution?.ChainDepth ?? 0);
                 context.Headers["x-transition"] = context.TransitionKey;
                 owner.BusinessCalls.Add(plan.Label);
+                if (plan.FailCore)
+                    return Result<TransitionCoreOutput>.Fail(Error.Validation("Test:1", "rejected by a precondition"));
 
                 var instance = Instance.Create(owner.InstanceId, WorkflowKey, WorkflowVersion, "instance-key");
                 instance.Busy();
@@ -1046,7 +1134,8 @@ public sealed class TransitionRunnerPostCommitTests
         bool FailCommit = false,
         bool SubflowChainReserved = false,
         PostCommitJobKind PostCommitJob = PostCommitJobKind.Test,
-        bool OwnsStatus = true);
+        bool OwnsStatus = true,
+        bool FailCore = false);
 
     private enum PostCommitJobKind { Test, StartSubflow, ForwardToSubflow }
 

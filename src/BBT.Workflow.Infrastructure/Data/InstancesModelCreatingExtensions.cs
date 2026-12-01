@@ -155,6 +155,12 @@ public static class InstancesModelCreatingExtensions
             b.Property<DateTime?>(InstanceContinuationClaim.ColumnName)
                 .HasColumnType("timestamp with time zone");
 
+            // Shadow column: the parked marker of a Busy instance (vnext#1259) — set at an owner's parked rest, cleared by
+            // every status change and takeover. Written and read only set-based (IInstanceRepository.MarkParkedAsync,
+            // TryClaimParkedAsync, ClearParkedAsync).
+            b.Property<DateTime?>(InstanceParkedMarker.ColumnName)
+                .HasColumnType("timestamp with time zone");
+
             // Runtime hot-path partial indexes. Runtime DB queries only ever filter by
             // Status = 'A' (Active); 'B' (Busy) is consumed in-memory and 'F' (Faulted)
             // retry path performs a PK lookup. Keeping the partial filter narrow lets the

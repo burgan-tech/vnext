@@ -41,6 +41,7 @@ public sealed class SubflowCancellationServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowCancellationService>> _logger = new();
+    private readonly Mock<ISubProcessParentWakeService> _subProcessWake = new();
 
     public SubflowCancellationServiceTests()
     {
@@ -134,6 +135,8 @@ public sealed class SubflowCancellationServiceTests
         var input = CreateCanceledInput(parent.Id, subInstanceId);
         SetupParent(parent);
 
+        SetupParentFlow();
+
         await CreateService().CancellationAsync(input);
 
         var correlation = parent.FindCorrelationBySubInstanceId(subInstanceId)!;
@@ -144,8 +147,43 @@ public sealed class SubflowCancellationServiceTests
         correlation.SubFlowStateChangedAt.ShouldBe(input.CanceledAt);
         _instanceRepository.Verify(x => x.UpdateAsync(parent, true, It.IsAny<CancellationToken>()), Times.Once);
         _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
+        correlation.SettledAt.ShouldNotBeNull(); // nobody waits on it: settled at close, as before vnext#1259
+        _componentCacheStore.Verify(
+            x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()), Times.Once);
         _componentCacheStore.VerifyNoOtherCalls();
+        _subProcessWake.VerifyNoOtherCalls();
         _workflowExecution.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CancellationAsync_SubProcessAWaitingStateNames_LeavesItUnsettledAndWakesTheParent()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        SetupParent(parent);
+        SetupParentFlow("child-flow");
+
+        await CreateService().CancellationAsync(CreateCanceledInput(parent.Id, subInstanceId));
+
+        var correlation = parent.FindCorrelationBySubInstanceId(subInstanceId)!;
+        correlation.TerminalOutcome.ShouldBe(SubItemTerminalOutcome.Canceled);
+        correlation.SettledAt.ShouldBeNull();
+        VerifyWokeParent(parent.Id, Times.Once());
+        _workflowExecution.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CancellationAsync_WhenTheWakeIsStillOwed_RunsOnlyTheWake()
+    {
+        var input = CreateCanceledInput(Guid.NewGuid(), Guid.NewGuid());
+        _terminalGuard
+            .Setup(x => x.ProbeAsync(
+                It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<SubItemTerminalOutcome>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.WakeOwed);
+
+        await CreateService().CancellationAsync(input);
+
+        VerifyWokeParent(input.InstanceId, Times.Once());
+        _instanceRepository.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -268,9 +306,77 @@ public sealed class SubflowCancellationServiceTests
     }
 
     [Fact]
-    public async Task CancellationAsync_WhenCorrelationDoesNotExist_ShouldNoOp()
+    public async Task CancellationAsync_WhenCorrelationIsNotWrittenYetOnALiveParent_ShouldFailForRedelivery()
+    {
+        // vnext#1259: a SubProcess child cancelled inside the parent's own start of it, before the correlation was
+        // written. Acknowledging would leave the correlation open forever; the delivery is retried instead.
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        SetupParent(parent);
+        SetupParentFlow("child-flow");
+
+        await Should.ThrowAsync<SubProcessEndNotYetCorrelatedException>(
+            () => CreateService().CancellationAsync(CreateCanceledInput(parent.Id, Guid.NewGuid())));
+
+        // Nothing is written or committed: the redelivery finds the correlation and closes it then.
+        _instanceRepository.Verify(
+            x => x.UpdateAsync(It.IsAny<Instance>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Never);
+        _workflowExecution.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CancellationAsync_WhenCorrelationIsMissing_OnAFlowThatDoesNotOptIn_ShouldNoOpAsBefore()
+    {
+        // Without wakeOnSubProcessEnd nothing changes: an end with no correlation is acknowledged, not retried.
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        SetupParent(parent);
+        SetupParentFlow();
+
+        await CreateService().CancellationAsync(CreateCanceledInput(parent.Id, Guid.NewGuid()));
+
+        _instanceRepository.Verify(
+            x => x.UpdateAsync(It.IsAny<Instance>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
+        _workflowExecution.VerifyNoOtherCalls();
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CancellationAsync_SubProcessAWaitingStateNames_OnASyncRelay_LeavesTheWakeToTheInbox()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        SetupParent(parent);
+        SetupParentFlow("child-flow");
+
+        await CreateService().CancellationAsync(CreateCanceledInput(parent.Id, subInstanceId) with { Sync = true });
+
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.SettledAt.ShouldBeNull();
+        _subProcessWake.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CancellationAsync_WhenTheLockWaitEndsOnAnOwedWake_RunsTheWake()
+    {
+        // The backup that collided with a sync relay: the relay closed the end and left the wake to it.
+        var input = CreateCanceledInput(Guid.NewGuid(), Guid.NewGuid());
+        _lockScope.SetupGet(x => x.IsAcquired).Returns(false);
+        _terminalGuard
+            .SetupSequence(x => x.ProbeAsync(
+                input.InstanceId, input.SubInstanceId, SubItemTerminalOutcome.Canceled, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.Proceed)   // pre-lock
+            .ReturnsAsync(SubItemTerminalProbe.WakeOwed); // after the wait
+
+        await CreateService().CancellationAsync(input);
+
+        VerifyWokeParent(input.InstanceId, Times.Once());
+        _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CancellationAsync_WhenCorrelationDoesNotExistOnAnEndedParent_ShouldNoOp()
     {
         var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        parent.Complete("bank");
         SetupParent(parent);
 
         await CreateService().CancellationAsync(CreateCanceledInput(parent.Id, Guid.NewGuid()));
@@ -563,6 +669,7 @@ public sealed class SubflowCancellationServiceTests
         _eventBus.Object,
         Options.Create(new WorkflowExecutionOptions()),
         _logger.Object,
+        _subProcessWake.Object,
         policy);
 
     private void SetupBlockingParent(Instance parent)
@@ -683,4 +790,30 @@ public sealed class SubflowCancellationServiceTests
             subFlowType.Code, "bank", "child-flow", "1.0.0"));
         return parent;
     }
+
+    /// <summary>
+    /// The parent definition a SubProcess end reads to know whether a state waits on it (vnext#1259): with
+    /// <paramref name="wakeKeys"/>, a waiting state names those child flows; without, no state waits.
+    /// </summary>
+    private void SetupParentFlow(params string[] wakeKeys)
+    {
+        var workflow = WorkflowFactory.CreateDefault("parent-flow", "bank", "1.0.0");
+        if (wakeKeys.Length > 0)
+        {
+            var waiting = StateFactory.CreateDefault("waiting-children", StateType.Intermediate);
+            waiting.SetWakeOnSubProcessEnd(wakeKeys);
+            workflow.AddState(waiting);
+        }
+
+        _componentCacheStore
+            .Setup(x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Definitions.Workflow>.Ok(workflow));
+    }
+
+    private void VerifyWokeParent(Guid parentId, Times times) =>
+        _subProcessWake.Verify(
+            x => x.WakeAsync(
+                It.Is<SubProcessWakeRequest>(r => r.ParentInstanceId == parentId && r.Domain == "bank" && r.Flow == "parent-flow"),
+                It.IsAny<CancellationToken>()),
+            times);
 }

@@ -77,6 +77,14 @@ public interface IInstanceBusyManager
     Task<BusyMarkOutcome> TryMarkBusyWithPropagationAsync(Instance loaded, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// <see cref="TryMarkBusyWithPropagationAsync(Instance,CancellationToken)"/> guarded by the state as well
+    /// (vnext#1259): the flip happens only while the row is Active in <paramref name="expectedState"/>. Used by a
+    /// SubProcess wake, whose winner was evaluated in that state; a parent that moved on is not reserved.
+    /// </summary>
+    Task<BusyMarkOutcome> TryMarkBusyInStateWithPropagationAsync(
+        Instance loaded, string expectedState, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Releases a reservation whose follow-up work never ran (compensation): settles Busy back
     /// to Active. No-ops when the instance is not Busy or is Completed. Must be called under
     /// the short status lock and only by the accept path that performed the reserve.

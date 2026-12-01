@@ -266,6 +266,9 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - An interaction wait (`State.IsInteractionWait`: Busy subtype + `interaction`) parks Busy with no owner:
   updateData's continuation and the state's firing timer take it over. An armed (not yet due) timer is
   never an owner (`InstanceJob.IsLiveTransitionOwner`). Full guide: `docs/domain/long-poll-termination.md`.
+- `Instances.ParkedAt` (#1259) marks a Busy row with no owner: set at an owner's parked/Busy-subtype rest, cleared by
+  every status CAS and every takeover of a Busy row (`MarkBusyAsync` clears it BEFORE its CAS, the continuation claim). A
+  new path that acquires a Busy row must clear it; `InstanceParkedMarkerTests` (Postgres) pins each path.
 - Full guide: `docs/runtime/status-locking.md`.
 
 ## Multi-domain hosting (`APP_DOMAINS`)
@@ -314,7 +317,11 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - `Instance.HasActiveSubFlow`, `Instance.Subflow`, `Instance.AddCorrelation` and
   `HasActiveCorrelationForSameState` read `S` only — correct, not narrow; do not widen them to `P`.
 - `S`: completion → output mapping → `ResumePipelineAsync` from `ClearBusyOnResumeStep` (79).
-  `P`: correlation complete, no parent resume. On resume failure the correlation is reverted in a new UoW.
+  `P`: correlation complete, no parent resume — unless the parent's state lists the child flow in `wakeOnSubProcessEnd`
+  (#1259): the end then stays unsettled until `ISubProcessParentWakeService` re-evaluated that state's automatic
+  transitions (non-owning resume; winner reserved or a parked row claimed, never beside an owner; the runner re-checks
+  after every run that owned such a parent). Never the S resume for `P`. On resume failure the correlation is
+  reverted in a new UoW. Guide: `docs/architecture/subflow-execution.md`.
 - Runtime child start and descended retry force `sync=true` (the proxy forward uses the parent's mode, § Sync vs Async); all set `SuppressResponseEnrichment` (identity-only answer) —
   never read attributes off a sub-start or forward response. A sync one still carries
   `currentState`/`effectiveState`, copied from the pipeline's instance — never a reload (`docs/runtime/execution-type.md`).

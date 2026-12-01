@@ -34,6 +34,7 @@ public sealed class SubflowFaultService(
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
     ILogger<SubflowFaultService> logger,
+    ISubProcessParentWakeService subProcessWake,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null)
     : ISubflowFaultService
@@ -91,6 +92,9 @@ public sealed class SubflowFaultService(
                 Definitions.Workflow? parentWorkflow = null;
                 InstanceCorrelation? correlation;
                 ActionExecutionResult? actionResult = null;
+                // A SubProcess end is finished under the lock; the parent's wake runs after it (vnext#1259).
+                var closedSubProcess = false;
+                var wakeParent = false;
 
                 // Per-subInstance terminal lock, independent of the main-flow lock and reserved keys:
                 // a long-held chain lease never blocks the signal, parallel SubProcess terminal-closes
@@ -105,13 +109,10 @@ public sealed class SubflowFaultService(
                     SubItemTerminalOutcome.Faulted,
                     cancellationToken);
 
-                if (probe != SubItemTerminalProbe.Proceed)
+                // Settled, conflicting, or closed with its parent's wake still owed (vnext#1259): nothing to close.
+                if (await SubProcessWakeRules.AnsweredWithoutClosingAsync(
+                        probe, "prelock", activity, () => WakeParentAsync(input, cancellationToken)))
                 {
-                    activity?.SetTag("vnext.subflow.result",
-                        probe == SubItemTerminalProbe.AlreadySettled
-                            ? "correlation_already_settled_prelock"
-                            : "terminal_outcome_conflict_prelock");
-                    SubFlowActivityHelper.SetSuccess(activity);
                     return;
                 }
 
@@ -127,13 +128,9 @@ public sealed class SubflowFaultService(
                     {
                         var lateProbe = await terminalGuard.ProbeAsync(
                             input.InstanceId, input.SubInstanceId, SubItemTerminalOutcome.Faulted, cancellationToken);
-                        if (lateProbe != SubItemTerminalProbe.Proceed)
+                        if (await SubProcessWakeRules.AnsweredWithoutClosingAsync(
+                                lateProbe, "during_wait", activity, () => WakeParentAsync(input, cancellationToken)))
                         {
-                            activity?.SetTag("vnext.subflow.result",
-                                lateProbe == SubItemTerminalProbe.AlreadySettled
-                                    ? "correlation_already_settled_during_wait"
-                                    : "terminal_outcome_conflict_during_wait");
-                            SubFlowActivityHelper.SetSuccess(activity);
                             return;
                         }
 
@@ -161,6 +158,18 @@ public sealed class SubflowFaultService(
 
                     // Verify the correlation exists and apply terminal idempotency semantics.
                     correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
+                    if (correlation == null && input.SubItemType == SubItemType.SubProcess
+                        && await SubProcessWakeRules.AwaitsCorrelationAsync(
+                            componentCacheStore, parentInstance, input.Domain, input.Flow, input.Version, cancellationToken))
+                    {
+                        // The SubProcess child faulted inside the parent's own start of it, before the correlation was
+                        // written, and the parent's flow waits on such ends: retry the delivery (within the Inbox budget)
+                        // rather than leave the correlation open forever (vnext#1259).
+                        logger.SubProcessEndCorrelationNotYetVisible(input.InstanceId, input.SubInstanceId);
+                        activity?.SetTag("vnext.subflow.result", "correlation_not_yet_visible");
+                        throw new SubProcessEndNotYetCorrelatedException(input.InstanceId, input.SubInstanceId);
+                    }
+
                     if (correlation == null)
                     {
                         logger.SubFlowCorrelationNotFound(input.SubInstanceId);
@@ -194,112 +203,45 @@ public sealed class SubflowFaultService(
                         await uow.CommitAsync(cancellationToken);
                         return;
                     }
-
-                    // A terminal parent still needs an active SubProcess correlation closed, but
-                    // a blocking SubFlow must not mutate or resume an already-terminal parent.
-                    if (parentInstance.IsCompleted &&
-                        correlation.SubFlowType.Equals(SubFlowType.SubFlow))
+                    else if (parentInstance.IsCompleted && correlation.SubFlowType.Equals(SubFlowType.SubFlow))
                     {
+                        // A terminal parent still needs an active SubProcess correlation closed, but
+                        // a blocking SubFlow must not mutate or resume an already-terminal parent.
                         activity?.SetTag("vnext.subflow.result", "parent_already_terminal");
                         await uow.CommitAsync(cancellationToken);
                         return;
                     }
-
-                    correlation.UpdateSubFlowState(input.FaultedState, input.FaultedAt);
-                    parentInstance.CompleteCorrelation(
-                        input.SubInstanceId,
-                        SubItemTerminalOutcome.Faulted,
-                        input.FaultedAt);
-
-                    if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
+                    else if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
                     {
-                        correlation.MarkSettled(input.FaultedAt);
-                        await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+                        wakeParent = await CloseSubProcessAsync(parentInstance, correlation, input, cancellationToken);
                         await uow.CommitAsync(cancellationToken);
-                        return;
+                        closedSubProcess = true;
                     }
-
-                    // The whole effective trio, not just the state key — see
-                    // Instance.ResyncEffectiveStateFromCurrent. Both calls carry the same
-                    // !HasActiveSubFlow guard, so a surviving SubFlow correlation keeps owning
-                    // state and status together.
-                    parentInstance.ResyncEffectiveStateFromCurrent();
-                    parentInstance.ResyncEffectiveStatus();
-
-                    var parentWorkflowResult = await componentCacheStore.GetFlowAsync(
-                        input.Domain,
-                        input.Flow,
-                        input.Version,
-                        cancellationToken);
-
-                    if (!parentWorkflowResult.IsSuccess)
+                    else
                     {
-                        RecordIncident(parentInstance, input, ErrorAction.Abort, null);
-                        parentInstance.Fault(input.Domain, input.Sync,
-                            subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
-                            carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders));
-                        correlation.MarkSettled(input.FaultedAt);
-                        await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+
+                        correlation.UpdateSubFlowState(input.FaultedState, input.FaultedAt);
+                        parentInstance.CompleteCorrelation(
+                            input.SubInstanceId,
+                            SubItemTerminalOutcome.Faulted,
+                            input.FaultedAt);
+
+                        (var proceed, actionResult, parentWorkflow) = await ApplySubFlowFaultUnderLockAsync(
+                            parentInstance, correlation, input, cancellationToken);
                         await uow.CommitAsync(cancellationToken);
-                        return;
+                        if (!proceed)
+                            return;
                     }
+                }
 
-                    parentWorkflow = parentWorkflowResult.Value!;
+                if (closedSubProcess)
+                {
+                    // A sync relay leaves the wake to the Inbox backup; the end stays unsettled until a wake covers it.
+                    if (wakeParent)
+                        await WakeParentAsync(input, cancellationToken);
 
-                    var executionError = BuildExecutionError(input);
-                    var currentState = parentWorkflow.GetState(parentInstance.GetCurrentState).Value;
-                    var resolution = errorBoundaryResolver.Resolve(
-                        executionError.NormalizedError,
-                        taskBoundary: null,
-                        stateBoundary: currentState?.ErrorBoundary,
-                        globalBoundary: parentWorkflow.ErrorBoundary);
-
-                    actionResult = await errorActionExecutor.ExecuteAsync(
-                        resolution,
-                        executionError,
-                        retryExecutor: null,
-                        cancellationToken);
-
-                    // Record the incident on the parent BEFORE running output mapping so the
-                    // subflow fault (including stack trace) is visible to the output-mapping
-                    // script via ScriptContext.Incident, enabling error-driven routing.
-                    var incident = RecordIncident(
-                        parentInstance,
-                        input,
-                        actionResult.ExecutedAction,
-                        actionResult.ResolvedAtLevel);
-
-                    if (actionResult.ShouldContinue)
-                    {
-                        incident.Resolve();
-                    }
-                    else if (string.IsNullOrWhiteSpace(actionResult.TransitionKey))
-                    {
-                        parentInstance.Fault(input.Domain, input.Sync,
-                            subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
-                            carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders));
-                    }
-
-                    // On the FAULT path a failed output mapping is logged and settlement proceeds (existing
-                    // behaviour). A mapping that read caller roles while the provider was down is treated the same
-                    // way here rather than blocking the fault's settlement on the identity provider.
-                    var mappingResult = await ApplyOutputMappingOnFaultAsync(
-                        parentInstance, parentWorkflow, correlation.ParentState, input, cancellationToken);
-
-                    // Output-mapping failures are permanent at this boundary. Recoverable
-                    // assembly-load contention is handled locally by CSharpEvaluator. Failure is
-                    // non-blocking here because the instance is already marked Faulted/transitioned
-                    // above; re-faulting would be wrong. Log and proceed so the fault is committed
-                    // and propagated upward via InstanceSubFaultedEvent.
-                    if (!mappingResult.IsSuccess)
-                    {
-                        logger.SubFlowOutputMappingFailed(
-                            new Exception(mappingResult.Error.Message),
-                            parentInstance.Id);
-                    }
-
-                    await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
-                    await uow.CommitAsync(cancellationToken);
+                    SubFlowActivityHelper.SetSuccess(activity);
+                    return;
                 }
 
                 if (!string.IsNullOrWhiteSpace(actionResult?.TransitionKey))
@@ -338,6 +280,139 @@ public sealed class SubflowFaultService(
             }
         }
     }
+
+    /// <summary>
+    /// The blocking SubFlow's part of a fault, under the terminal lock: resolves and executes the parent's error boundary
+    /// and applies the output mapping. A parent definition that cannot be loaded faults the parent (no follow-up). The
+    /// caller commits either way.
+    /// </summary>
+    /// <returns>Whether to run the boundary's follow-up, the executed action, and the parent definition.</returns>
+    private async Task<(bool Proceed, ActionExecutionResult? ActionResult, Definitions.Workflow? Workflow)> ApplySubFlowFaultUnderLockAsync(
+        Instance parentInstance,
+        InstanceCorrelation correlation,
+        SubFlowFaultedInput input,
+        CancellationToken cancellationToken)
+    {
+            // The whole effective trio, not just the state key — see
+            // Instance.ResyncEffectiveStateFromCurrent. Both calls carry the same
+            // !HasActiveSubFlow guard, so a surviving SubFlow correlation keeps owning
+            // state and status together.
+            parentInstance.ResyncEffectiveStateFromCurrent();
+            parentInstance.ResyncEffectiveStatus();
+
+            var parentWorkflowResult = await componentCacheStore.GetFlowAsync(
+                input.Domain,
+                input.Flow,
+                input.Version,
+                cancellationToken);
+
+            if (!parentWorkflowResult.IsSuccess)
+            {
+                RecordIncident(parentInstance, input, ErrorAction.Abort, null);
+                parentInstance.Fault(input.Domain, input.Sync,
+                    subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
+                    carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders));
+                correlation.MarkSettled(input.FaultedAt);
+                await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+                return (false, null, null);
+            }
+
+            var parentWorkflow = parentWorkflowResult.Value!;
+
+            var executionError = BuildExecutionError(input);
+            var currentState = parentWorkflow.GetState(parentInstance.GetCurrentState).Value;
+            var resolution = errorBoundaryResolver.Resolve(
+                executionError.NormalizedError,
+                taskBoundary: null,
+                stateBoundary: currentState?.ErrorBoundary,
+                globalBoundary: parentWorkflow.ErrorBoundary);
+
+            var actionResult = await errorActionExecutor.ExecuteAsync(
+                resolution,
+                executionError,
+                retryExecutor: null,
+                cancellationToken);
+
+            // Record the incident on the parent BEFORE running output mapping so the
+            // subflow fault (including stack trace) is visible to the output-mapping
+            // script via ScriptContext.Incident, enabling error-driven routing.
+            var incident = RecordIncident(
+                parentInstance,
+                input,
+                actionResult.ExecutedAction,
+                actionResult.ResolvedAtLevel);
+
+            if (actionResult.ShouldContinue)
+            {
+                incident.Resolve();
+            }
+            else if (string.IsNullOrWhiteSpace(actionResult.TransitionKey))
+            {
+                parentInstance.Fault(input.Domain, input.Sync,
+                    subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
+                    carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders));
+            }
+
+            // On the FAULT path a failed output mapping is logged and settlement proceeds (existing
+            // behaviour). A mapping that read caller roles while the provider was down is treated the same
+            // way here rather than blocking the fault's settlement on the identity provider.
+            var mappingResult = await ApplyOutputMappingOnFaultAsync(
+                parentInstance, parentWorkflow, correlation.ParentState, input, cancellationToken);
+
+            // Output-mapping failures are permanent at this boundary. Recoverable
+            // assembly-load contention is handled locally by CSharpEvaluator. Failure is
+            // non-blocking here because the instance is already marked Faulted/transitioned
+            // above; re-faulting would be wrong. Log and proceed so the fault is committed
+            // and propagated upward via InstanceSubFaultedEvent.
+            if (!mappingResult.IsSuccess)
+            {
+                logger.SubFlowOutputMappingFailed(
+                    new Exception(mappingResult.Error.Message),
+                    parentInstance.Id);
+            }
+
+            await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+
+        return (true, actionResult, parentWorkflow);
+    }
+
+    /// <summary>
+    /// Closes a faulted SubProcess's correlation under the terminal lock. It is settled at once unless a waiting state of
+    /// the live parent names it (vnext#1259); then it stays unsettled and the wake is owed.
+    /// </summary>
+    /// <returns>True when the parent's wake is owed.</returns>
+    private async Task<bool> CloseSubProcessAsync(
+        Instance parentInstance,
+        InstanceCorrelation correlation,
+        SubFlowFaultedInput input,
+        CancellationToken cancellationToken)
+    {
+        correlation.UpdateSubFlowState(input.FaultedState, input.FaultedAt);
+        parentInstance.CompleteCorrelation(input.SubInstanceId, SubItemTerminalOutcome.Faulted, input.FaultedAt);
+
+        var owesWake = await SubProcessWakeRules.OwesWakeAsync(
+            componentCacheStore, parentInstance, correlation.SubFlowName, input.Domain, input.Flow, input.Version, cancellationToken);
+        if (!owesWake)
+            correlation.MarkSettled(input.FaultedAt);
+
+        await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+        return owesWake;
+    }
+
+    /// <summary>
+    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock; a sync relay leaves it to
+    /// the Inbox backup.
+    /// </summary>
+    private Task WakeParentAsync(SubFlowFaultedInput input, CancellationToken cancellationToken) =>
+        input.Sync
+            ? Task.CompletedTask
+            : subProcessWake.WakeAsync(
+                new SubProcessWakeRequest(
+                    input.Domain,
+                    input.Flow,
+                    input.InstanceId,
+                    carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
+                cancellationToken);
 
     private async Task MarkSettlementBestEffortAsync(
         Guid subInstanceId,

@@ -25,7 +25,14 @@ public enum SubItemTerminalProbe
     /// A <em>different</em> terminal outcome already settled the correlation. It is closed, so the
     /// caller must not reopen it; the incoming outcome is dropped.
     /// </summary>
-    Conflict = 2
+    Conflict = 2,
+
+    /// <summary>
+    /// A SubProcess end with this outcome is already persisted, but the wake a waiting state is owed for it has not
+    /// covered it yet (closed, <c>SettledAt</c> null — vnext#1259). Nothing is left to write; the caller runs the
+    /// parent's wake again, without the lock.
+    /// </summary>
+    WakeOwed = 3
 }
 
 public sealed record SubItemTerminalProbeResult(

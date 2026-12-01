@@ -20,6 +20,21 @@ public sealed class EfCoreInstanceCorrelationRepository(
         IInstanceCorrelationRepository
 {
     /// <inheritdoc />
+    public async Task<List<InstanceCorrelation>> GetUnsettledEndedSubProcessesAsync(
+        Guid parentInstanceId,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .AsNoTracking()
+            .Where(c => c.ParentInstanceId == parentInstanceId
+                        && c.SubFlowType == SubFlowType.SubProcess
+                        && c.IsCompleted
+                        && c.SettledAt == null)
+            .OrderBy(c => c.CompletedAt)
+            .ToListAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
     public async Task<List<InstanceCorrelation>> GetByParentAsync(
         Guid parentInstanceId,
         CancellationToken cancellationToken = default)

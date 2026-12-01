@@ -68,6 +68,17 @@ public class TransitionAdmissionServiceTests
     }
 
     [Fact]
+    public void Classify_SubProcessWake_ReturnsUnconditional_NeverOwnerReentry()
+    {
+        // vnext#1259: a SubProcess wake only evaluates. Classifying it as a resume would take a Busy parent over without
+        // asking (OwnerReentry); as Unconditional it owns nothing and hands a winner off through the CAS boundary.
+        var context = CreateContext();
+        context.Directives.MarkAsSubProcessWake("gate");
+
+        CreateService().Classify(context).ShouldBe(AdmissionKind.Unconditional);
+    }
+
+    [Fact]
     public void Classify_SubFlowResume_ReturnsOwnerReentry()
     {
         var context = CreateContext();

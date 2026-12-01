@@ -129,6 +129,42 @@ public class ClearBusyOnResumeStepTests
         result.Value!.StopPipeline.ShouldBeTrue();
     }
 
+    [Fact]
+    public async Task ExecuteAsync_OnSubProcessWake_SetsTheTargetOnly_AndResolvesNoStatus()
+    {
+        // vnext#1259: the wake evaluates the state the parent rests in. It owns nothing, so no status is resolved and no
+        // settlement marker is stamped here.
+        var workflow = CreateWorkflow();
+        var instance = Instance.Create(Guid.NewGuid(), WorkflowKey, "1.0.0");
+        instance.ChangeState(workflow.GetState("state2").Value!);
+        var context = CreateContext(instance.Id, workflow, instance);
+        context.Directives.MarkAsSubProcessWake("state2");
+
+        var result = await _step.ExecuteAsync(context, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.StopPipeline.ShouldBeFalse();
+        context.Target!.Key.ShouldBe("state2");
+        context.Directives.ResolvedStatus.ShouldBeNull();
+        await _correlations.DidNotReceiveWithAnyArgs().TryMarkSettledAsync(default, default, default, default);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_OnSubProcessWake_WhenTheParentMovedOn_Stops()
+    {
+        // The hop that moved the parent evaluated its own automatic transitions; nothing is left for the wake.
+        var workflow = CreateWorkflow();
+        var instance = Instance.Create(Guid.NewGuid(), WorkflowKey, "1.0.0");
+        instance.ChangeState(workflow.GetState("state1").Value!);
+        var context = CreateContext(instance.Id, workflow, instance);
+        context.Directives.MarkAsSubProcessWake("state2");
+
+        var result = await _step.ExecuteAsync(context, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value!.StopPipeline.ShouldBeTrue();
+    }
+
     private static TransitionExecutionContext CreateContext(
         Guid instanceId, Definitions.Workflow workflow, Instance instance)
         => new()

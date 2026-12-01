@@ -96,6 +96,15 @@ internal static class TransitionSettlement
         var verdict = ResolveVerdict(context, guardPassed, flipped, hasOpenSubFlow, chainSettled);
         if (verdict is not null)
             context.Directives.RecordActivation(verdict);
+
+        // The owner comes to rest Busy with no owner left (vnext#1259): leave the parked marker, so a SubProcess wake
+        // can tell this row from one a running hop holds. Not while a long-poll acknowledge is pending — that resume
+        // owns the next step — and never mid-chain or for a non-owner (no verdict then).
+        if (verdict?.Outcome is TelemetryConstants.ActivationOutcomes.BusyParked or TelemetryConstants.ActivationOutcomes.BusySubtype
+            && !context.Instance.IsAwaitingLongPollAck)
+        {
+            await instanceRepository.MarkParkedAsync(context.InstanceId, DateTime.UtcNow, cancellationToken);
+        }
         activity?.SetTag(TelemetryConstants.TagNames.ActivationEmitted, verdict is not null);
 
         // The episode's ONE sub:state-changed, published here so it commits with the state it

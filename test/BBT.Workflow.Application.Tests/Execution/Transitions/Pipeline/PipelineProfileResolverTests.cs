@@ -204,6 +204,24 @@ public sealed class PipelineProfileResolverTests
     /// <see cref="WellKnownTransitionKeys.UpdateData"/> for the updateData cases — that is the only
     /// key the self variant is composed for.
     /// </summary>
+    [Theory]
+    [InlineData(TriggerType.Automatic)]
+    [InlineData(TriggerType.Manual)]
+    public void Resolve_SubProcessWake_ReturnsTheWakeProfile_WhicheverTheTrigger(TriggerType trigger)
+    {
+        // vnext#1259: a wake re-runs the automatic-transition step only; it never re-arms the state's timers.
+        var context = CreateContext(trigger, isErrorBoundary: false);
+        var transitionContext = CreateTransitionContext(trigger, "gate");
+        transitionContext.Directives.MarkAsSubProcessWake(CurrentStateKey);
+
+        var profile = _resolver.Resolve(context, transitionContext);
+
+        profile.ShouldBeSameAs(PipelineExecutionProfile.ForSubProcessWake());
+        profile.ExcludedStepOrders.ShouldContain(LifecycleOrder.Schedule);
+        profile.ExcludedStepOrders.ShouldNotContain(LifecycleOrder.Auto);
+        profile.ExcludedStepOrders.ShouldNotContain(LifecycleOrder.ClearBusyOnResumeStep);
+    }
+
     private static TransitionExecutionContext CreateTransitionContext(
         TriggerType triggerType,
         string target,

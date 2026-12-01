@@ -10,6 +10,7 @@ using BBT.Workflow.Execution.PostCommit.Relay;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Execution.Pipeline;
 using BBT.Workflow.Logging;
+using BBT.Workflow.SubFlow;
 using BBT.Workflow.Telemetry;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -38,6 +39,17 @@ public sealed class TransitionRunner(
         WorkflowExecutionContext context,
         CancellationToken cancellationToken = default)
     {
+        var restRecheck = new SubProcessRestRecheck();
+        var result = await RunStagesAsync(context, restRecheck, cancellationToken);
+        await RecheckSubProcessEndsAsync(restRecheck, cancellationToken);
+        return result;
+    }
+
+    private async Task<Result<TransitionOutput>> RunStagesAsync(
+        WorkflowExecutionContext context,
+        SubProcessRestRecheck restRecheck,
+        CancellationToken cancellationToken)
+    {
         var stageContext = context;
 
         // ChainDepth is zero-based, so the configured depth of 50 permits stages 0 through 50.
@@ -47,6 +59,7 @@ public sealed class TransitionRunner(
             // ExecuteWithScopeAsync does not return until the stage UoW and workflow DI scope
             // have both disposed. TransitionPipeline's own lock already ended when core returned.
             var stageResult = await ExecuteWithScopeAsync(stageContext, cancellationToken);
+            restRecheck.Observe(stageContext, stageResult);
             if (!stageResult.IsSuccess)
                 return Result<TransitionOutput>.Fail(stageResult.Error);
 
@@ -375,6 +388,74 @@ public sealed class TransitionRunner(
             activity?.SetStatus(ActivityStatusCode.Error, result.Error.Message);
 
         return result;
+    }
+
+    /// <summary>
+    /// The owner's rest re-check (vnext#1259): a run that owned the parent of a flow that declares
+    /// <c>wakeOnSubProcessEnd</c> wakes it once more after its last commit, for any end a wake deferred while this run
+    /// owned it — on every exit (rest, post-commit settle or fault, a failed stage that released or faulted the parent),
+    /// wherever the parent came to rest. Runs in the parent flow's own workflow scope; never fails the request — the run
+    /// already committed.
+    /// </summary>
+    private async Task RecheckSubProcessEndsAsync(SubProcessRestRecheck restRecheck, CancellationToken cancellationToken)
+    {
+        // A wake's own winner chain runs through this runner too; that wake loops itself, so no scope is opened for it.
+        if (restRecheck.Request is not { } request || SubProcessWakeScope.IsWaking(request.ParentInstanceId))
+            return;
+
+        try
+        {
+            await scopeFactory.ExecuteWithWorkflowAsync(
+                request.Domain,
+                request.Flow,
+                restRecheck.FlowVersion,
+                async (sp, ct) =>
+                {
+                    await sp.GetRequiredService<ISubProcessParentWakeService>().AfterRestAsync(request, ct);
+                    return Result.Ok();
+                },
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.SubProcessWakeFailed(ex, request.ParentInstanceId, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// What the rest re-check needs from a run, captured as identity only (no tracked instance crosses the commit): set
+    /// once a stage that owned the parent of an opting-in flow committed, or a stage of such a flow failed — a failed
+    /// stage may have held the parent before it released or faulted it, and its context is gone.
+    /// </summary>
+    private sealed class SubProcessRestRecheck
+    {
+        public SubProcessWakeRequest? Request { get; private set; }
+
+        public string? FlowVersion { get; private set; }
+
+        public void Observe(WorkflowExecutionContext stage, Result<TransitionCoreOutput> result)
+        {
+            if (Request is not null)
+                return;
+
+            if (result.IsSuccess)
+            {
+                var rested = result.Value!.ExecutionContext;
+                if (SubProcessWakeRules.NeedsRestRecheck(rested))
+                    Remember(rested.Domain, rested.WorkflowKey, rested.InstanceId, rested.Workflow.Version);
+            }
+            else if (stage.ResolvedWorkflow is { HasSubProcessWakeStates: true } flow
+                     && Guid.TryParse(stage.InstanceId, out var instanceId))
+            {
+                Remember(stage.Domain, stage.WorkflowKey, instanceId, flow.Version);
+            }
+        }
+
+        private void Remember(string domain, string flow, Guid instanceId, string? version)
+        {
+            Request = new SubProcessWakeRequest(domain, flow, instanceId);
+            FlowVersion = version;
+        }
     }
 
     /// <summary>

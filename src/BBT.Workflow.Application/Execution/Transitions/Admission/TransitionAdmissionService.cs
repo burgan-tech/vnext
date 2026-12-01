@@ -34,6 +34,12 @@ public sealed class TransitionAdmissionService(
         if (context.Directives.IsTimeoutTransition)
             return AdmissionKind.BypassBusyCheck;
 
+        // A SubProcess wake (vnext#1259) never owns the status: like updateData it only evaluates, and a winner is
+        // handed off through the reserve / parked-claim compare-and-sets at the continuation boundary. It must not
+        // fall into the OwnerReentry branch below — that one takes a Busy parent over without asking (R3).
+        if (context.Directives.IsSubProcessWake)
+            return AdmissionKind.Unconditional;
+
         // A subflow error-boundary transition resumes the parent under the Busy ownership that
         // the blocking subflow established for its lifetime. Treating it as Normal would reject
         // the expected Busy parent after the correlation is completed (and therefore no longer
@@ -286,6 +292,31 @@ public sealed class TransitionAdmissionService(
                 return Result.Fail(ExecutionErrors.InstanceAlreadyCompleted(
                     context.InstanceId, context.Instance.Status.Description));
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<Result> ReserveInStateAsync(
+        TransitionExecutionContext context,
+        string expectedState,
+        CancellationToken cancellationToken = default)
+    {
+        using var activity = StartAdmissionActivity("Admission.ReserveInState", context);
+        var outcome = await busyManager.TryMarkBusyInStateWithPropagationAsync(
+            context.Instance, expectedState, cancellationToken);
+
+        if (outcome == BusyMarkOutcome.Marked)
+        {
+            activity?.SetTag(TelemetryConstants.TagNames.AdmissionOutcome, "marked");
+            logger.InstanceBusyReserved(context.InstanceId, context.TransitionKey);
+            return Result.Ok();
+        }
+
+        // Busy (an owner, or a parked rest the caller may still claim), moved on, or terminal: not reserved.
+        activity?.SetTag(TelemetryConstants.TagNames.AdmissionOutcome,
+            outcome == BusyMarkOutcome.AlreadyBusy ? "already_busy" : "skipped");
+        return outcome == BusyMarkOutcome.AlreadyBusy
+            ? Result.Fail(WorkflowErrors.InstanceBusy(context.InstanceId, context.TransitionKey))
+            : Result.Fail(ExecutionErrors.InstanceAlreadyCompleted(context.InstanceId, context.Instance.Status.Description));
     }
 
     /// <inheritdoc />

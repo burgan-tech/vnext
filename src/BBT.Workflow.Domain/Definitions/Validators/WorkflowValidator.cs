@@ -42,6 +42,7 @@ public class WorkflowValidator
         ValidateStateAliases(workflow, result);
         ValidateStateNotifications(workflow, result);
         ValidateStateSubFlowType(workflow, result);
+        ValidateSubProcessWakeStates(workflow, result);
         ValidateSubFlowOverrides(workflow, result);
         ValidateWizardStateTransitions(workflow, result);
         ValidateDefaultAutoTransitions(workflow, result);
@@ -593,6 +594,48 @@ public class WorkflowValidator
                 + $"start a SubFlow ('{SubFlowType.SubFlow.Code}'). Start a "
                 + $"{SubFlowType.SubProcess.Description} with a SubProcess task instead.",
                 [$"{nameof(Workflow)}.{nameof(Workflow.States)}[{state.Key}].{nameof(State.SubFlow)}.{nameof(SubFlow.Type)}"]));
+        }
+    }
+
+    /// <summary>
+    /// Validates <c>wakeOnSubProcessEnd</c> (vnext#1259): the keys are non-blank SubProcess flow keys, each named once,
+    /// and the state has an automatic transition — a SubProcess end re-evaluates only automatic transitions, so a state
+    /// without one would wait for nothing.
+    /// </summary>
+    private static void ValidateSubProcessWakeStates(Workflow workflow, WorkflowValidationResult result)
+    {
+        foreach (var state in workflow.States)
+        {
+            var keys = state.WakeOnSubProcessEnd;
+            if (keys.Count == 0)
+                continue;
+
+            var member = $"{nameof(Workflow)}.{nameof(Workflow.States)}[{state.Key}].{nameof(State.WakeOnSubProcessEnd)}";
+            if (keys.Any(string.IsNullOrWhiteSpace))
+            {
+                result.AddError(new ValidationResult(
+                    $"State '{state.Key}' lists a blank key in wakeOnSubProcessEnd; list the SubProcess flow keys it waits on.",
+                    [member]));
+            }
+
+            var duplicate = keys.Where(k => !string.IsNullOrWhiteSpace(k))
+                .GroupBy(k => k, StringComparer.Ordinal)
+                .FirstOrDefault(g => g.Count() > 1);
+            if (duplicate is not null)
+            {
+                result.AddError(new ValidationResult(
+                    $"State '{state.Key}' lists '{duplicate.Key}' more than once in wakeOnSubProcessEnd.",
+                    [member]));
+            }
+
+            if (!state.Transitions.Any(t => t.TriggerType == TriggerType.Automatic))
+            {
+                result.AddError(new ValidationResult(
+                    $"State '{state.Key}' declares wakeOnSubProcessEnd but has no automatic transition. A SubProcess end "
+                    + "re-evaluates the automatic transitions of the state the parent rests in; add one whose rule decides "
+                    + "when the wait is over.",
+                    [member]));
+            }
         }
     }
 

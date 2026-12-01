@@ -72,6 +72,27 @@ public sealed class PipelineExecutionProfile
         LifecycleOrder.AgentRun,
         LifecycleOrder.Schedule);
 
+    // A SubProcess wake (vnext#1259) resumes from ClearBusyOnResumeStep (79) only to re-run the automatic-transition
+    // step against the parent's current state. The state was entered — and its timers armed — by the hop that brought
+    // the parent there; Schedule (90) re-arming them on every child's end would restart each timeout, so it is out.
+    // The steps before 79 never run on a resume; they are listed so the profile reads right on its own.
+    private static readonly ImmutableHashSet<int> SubProcessWakeExcluded = ImmutableHashSet.Create(
+        LifecycleOrder.Preflight,
+        LifecycleOrder.ForwardToActiveSubflow,
+        LifecycleOrder.SetBusy,
+        LifecycleOrder.CancelScheduledJobs,
+        LifecycleOrder.OnExit,
+        LifecycleOrder.OnEntry,
+        LifecycleOrder.AgentRun,
+        LifecycleOrder.Schedule);
+
+    private static readonly PipelineExecutionProfile SubProcessWakeInstance = new()
+    {
+        Name = "SubProcessWake",
+        ExcludedStepOrders = SubProcessWakeExcluded,
+        AllowAutoChain = true,
+    };
+
     private static readonly PipelineExecutionProfile ManualInstance = new()
     {
         Name = "Manual",
@@ -146,6 +167,12 @@ public sealed class PipelineExecutionProfile
     /// forwarding and resource locking. The Auto step and subflow handling remain active.
     /// </summary>
     public static PipelineExecutionProfile ForErrorBoundary() => ErrorBoundaryInstance;
+
+    /// <summary>
+    /// Creates the profile for a SubProcess wake (vnext#1259): a non-owning resume that re-evaluates the automatic
+    /// transitions of the parent's current state without re-arming its timers (Schedule excluded).
+    /// </summary>
+    public static PipelineExecutionProfile ForSubProcessWake() => SubProcessWakeInstance;
 
     /// <summary>
     /// Composes <paramref name="baseProfile"/> with the state-lifecycle exclusions. The base

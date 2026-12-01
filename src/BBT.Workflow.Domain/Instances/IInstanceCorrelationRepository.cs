@@ -19,6 +19,15 @@ public interface IInstanceCorrelationRepository : IRepository<InstanceCorrelatio
     /// A task representing the asynchronous operation.
     /// The result contains all correlations where the instance is a parent (active and completed).
     /// </returns>
+    /// <summary>
+    /// The parent's SubProcess (<c>P</c>) correlations that are closed but not yet settled — the ends a SubProcess wake
+    /// still owes the parent (vnext#1259). A <c>P</c> nobody waits on is settled when it closes, so it never appears
+    /// here. No tracking; ordered by closing time.
+    /// </summary>
+    Task<List<InstanceCorrelation>> GetUnsettledEndedSubProcessesAsync(
+        Guid parentInstanceId,
+        CancellationToken cancellationToken = default);
+
     Task<List<InstanceCorrelation>> GetByParentAsync(
         Guid parentInstanceId,
         CancellationToken cancellationToken = default);

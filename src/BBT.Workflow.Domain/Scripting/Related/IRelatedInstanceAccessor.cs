@@ -49,4 +49,15 @@ public interface IRelatedInstanceAccessor
     Task<IReadOnlyList<RelatedInstanceView>> SubsAsync(
         string? subFlowKey = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The correlation rows themselves, ordered by creation time, optionally filtered by sub workflow key — no
+    /// related instance is read, so it does not count against <see cref="RelatedAccessOptions.MaxResolutionsPerContext"/>
+    /// and suits a fan-in gate over many children (vnext#1259). Loads the correlation list once.
+    /// </summary>
+    /// <param name="subFlowKey">Sub workflow key filter, or null for every correlation.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task<IReadOnlyList<RelatedCorrelationView>> SubCorrelationsAsync(
+        string? subFlowKey = null,
+        CancellationToken cancellationToken = default);
 }

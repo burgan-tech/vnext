@@ -52,12 +52,18 @@ var kyc = await context.Related.SubAsync("kyc-flow");
 return kyc?.IsCompleted == true;
 ```
 
-Aggregate over repeated subprocesses:
+Aggregate over repeated subprocesses — the fan-in gate (vnext#1259). `SubCorrelationsAsync` returns the correlation
+rows only (`InstanceId`, `SubFlowKey`, `SubFlowType`, `CorrelationCompleted`, `TerminalOutcome`, `CompletedAt`): no
+related instance is read, so it does not count against `MaxResolutionsPerContext` and suits any number of children.
+`SubsAsync` reads every child and throws past the cap (10 by default), which a rule reads as "not satisfied":
 
 ```csharp
-var uploads = await context.Related.SubsAsync("doc-upload");
-return uploads.Count(u => u.CorrelationCompleted == true) >= 3;
+var uploads = await context.Related.SubCorrelationsAsync("doc-upload");
+return uploads.Count(u => u.CorrelationCompleted) >= 3;
 ```
+
+For the gate to be re-evaluated when a SubProcess child ends, its state names the child flow in `wakeOnSubProcessEnd`
+— see [SubProcess fan-in wake](../architecture/subflow-execution.md#subprocess-fan-in-wake).
 
 Check whether a subflow key was ever started, without paying for a data read:
 

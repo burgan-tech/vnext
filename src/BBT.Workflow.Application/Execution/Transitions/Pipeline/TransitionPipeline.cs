@@ -12,6 +12,7 @@ using BBT.Workflow.Execution.Validation;
 using BBT.Workflow.Files;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
+using BBT.Workflow.SubFlow;
 using BBT.Workflow.SubFlow.Headers;
 using BBT.Workflow.Telemetry;
 using Microsoft.Extensions.Logging;
@@ -478,7 +479,15 @@ public class TransitionPipeline
             // The claim is released when this chain ends (it may park again in the same gate and a
             // later signal must be able to move it); a crashed owner's claim expires after its TTL.
             var reservedForHandoff = false;
-            if (context.Directives.NextTransition is { } handoff
+            var wakeClaimedParkedRow = false;
+            if (context.Directives.NextTransition is not null
+                && !context.OwnsStatus
+                && context.Directives.IsSubProcessWake)
+            {
+                (reservedForHandoff, wakeClaimedParkedRow) = await HandOffSubProcessWakeWinnerAsync(context, cancellationToken);
+                continuationClaimHeld |= wakeClaimedParkedRow;
+            }
+            else if (context.Directives.NextTransition is { } handoff
                 && !context.OwnsStatus
                 && context.IsUpdateDataTransition())
             {
@@ -554,7 +563,7 @@ public class TransitionPipeline
                 // Same compensation as the barrier path: a handoff reserve without a live
                 // continuation would leave the instance Busy with no owner.
                 if (reservedForHandoff)
-                    await _admissionService.ReleaseReservationAsync(context, cancellationToken);
+                    await UndoHandoffAsync(context, wakeClaimedParkedRow, cancellationToken);
 
                 return await FailChainAsync(context, continuationResult.Error, cancellationToken);
             }
@@ -582,7 +591,13 @@ public class TransitionPipeline
             // Rebuild and validate the next chained transition context (single source of truth).
             var nextContextResult = await CreateAndValidateContextAsync(continuationResult.Value, context, cancellationToken);
             if (!nextContextResult.IsSuccess)
+            {
+                // The winner never got a live hop: undo the handoff, as on a dispatch failure.
+                if (reservedForHandoff)
+                    await UndoHandoffAsync(context, wakeClaimedParkedRow, cancellationToken);
+
                 return await FailChainAsync(context, nextContextResult.Error, cancellationToken);
+            }
 
             context = nextContextResult.Value!;
         }
@@ -592,6 +607,22 @@ public class TransitionPipeline
             if (continuationClaimHeld)
                 await ReleaseContinuationClaimAsync(initialContext.InstanceId);
         }
+    }
+
+    /// <summary>
+    /// Undoes a handoff whose winner never got a live hop. A reserve is released back to Active. A parked row a SubProcess
+    /// wake claimed is parked again instead (vnext#1259): releasing it would rest the gate Active, and leaving it would
+    /// strand a Busy row with no owner and no marker, which no later wake may take.
+    /// </summary>
+    private async Task UndoHandoffAsync(
+        TransitionExecutionContext context,
+        bool wakeClaimedParkedRow,
+        CancellationToken cancellationToken)
+    {
+        if (wakeClaimedParkedRow)
+            await _instanceRepository.MarkParkedAsync(context.InstanceId, _clock.UtcNow, cancellationToken);
+        else
+            await _admissionService.ReleaseReservationAsync(context, cancellationToken);
     }
 
     /// <summary>
@@ -719,6 +750,40 @@ public class TransitionPipeline
             return false;
 
         return !await HasLiveTransitionOwnerAsync(context, cancellationToken);
+    }
+
+    /// <summary>
+    /// The SubProcess wake's handoff (vnext#1259): the updateData continuation's boundary with a stricter acquisition. The
+    /// wake never takes a Busy row an owner may hold: from Active it reserves guarded by the state it evaluated; from Busy
+    /// it claims only a row whose rest left the parked marker (cleared by every acquisition). Anything else means a hop
+    /// owns the parent — the winner is dropped, and that owner re-checks the unsettled ends once it comes to rest.
+    /// </summary>
+    /// <returns>
+    /// Whether the winner was handed off, and whether that took the continuation claim (released when the chain ends).
+    /// </returns>
+    private async Task<(bool HandedOff, bool ClaimHeld)> HandOffSubProcessWakeWinnerAsync(
+        TransitionExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        var winner = context.Directives.NextTransition!.TransitionKey;
+        var stateKey = context.Directives.SubProcessWakeState ?? context.Instance.CurrentState!;
+
+        var reserved = (await _admissionService.ReserveInStateAsync(context, stateKey, cancellationToken)).IsSuccess;
+        var claimed = !reserved && await _instanceRepository.TryClaimParkedAsync(
+            context.InstanceId, stateKey, _clock.UtcNow, InstanceContinuationClaim.DefaultTtl, cancellationToken);
+
+        if (reserved || claimed)
+        {
+            context.OwnsStatus = true;
+            SubProcessWakeScope.Current?.RecordHandedOff();
+            _logger.SubProcessWakeHandedOff(context.InstanceId, stateKey, winner);
+            return (true, claimed);
+        }
+
+        context.Directives.ConsumeNextTransition();
+        SubProcessWakeScope.Current?.RecordDeferred();
+        _logger.SubProcessWakeDeferred(context.InstanceId, stateKey, winner);
+        return (false, false);
     }
 
     /// <summary>

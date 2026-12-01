@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.Results;
@@ -77,6 +78,30 @@ public sealed class InstanceBusyManagerTests
         // Assert
         _uowManager.Verify(m => m.Begin(It.IsAny<UnitOfWorkOptions>()), Times.Once);
         _instanceRepository.Verify(r => r.UpdateAsync(It.IsAny<Instance>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)] // a takeover of a Busy row: the CAS changes nothing and cannot clear the marker
+    [InlineData(true)]  // a flip of an Active row: the clear matches nothing, the CAS clears it too
+    public async Task MarkBusyAsync_ClearsTheParkedMarker_BeforeItsCas(bool flips)
+    {
+        // vnext#1259: every caller takes the row over (cancel/exit/timeout, the updateData handoff, the interaction-wait
+        // timer, the SubFlow resume confirm). Clearing the marker FIRST leaves no moment in which the caller owns the row
+        // and a SubProcess wake can still claim it as parked.
+        var instanceId = Guid.NewGuid();
+        var calls = new List<string>();
+        _instanceRepository
+            .Setup(r => r.ClearParkedAsync(instanceId, It.IsAny<CancellationToken>()))
+            .Callback(() => calls.Add("clear"))
+            .Returns(Task.CompletedTask);
+        _instanceRepository
+            .Setup(r => r.TryMarkBusyAsync(instanceId, It.IsAny<CancellationToken>(), It.IsAny<InstanceStatus?>()))
+            .Callback(() => calls.Add("cas"))
+            .ReturnsAsync(flips);
+
+        (await CreateSut().MarkBusyAsync(instanceId)).ShouldBe(flips);
+
+        calls.ShouldBe(["clear", "cas"]);
     }
 
     [Fact]

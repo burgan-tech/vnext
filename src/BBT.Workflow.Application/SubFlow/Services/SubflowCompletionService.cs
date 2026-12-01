@@ -34,6 +34,7 @@ public sealed class SubflowCompletionService(
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
     ILogger<SubflowCompletionService> logger,
+    ISubProcessParentWakeService subProcessWake,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null)
     : ISubflowCompletionService
@@ -119,13 +120,10 @@ public sealed class SubflowCompletionService(
                     cancellationToken);
                 var probe = probeResult.Decision;
 
-                if (probe != SubItemTerminalProbe.Proceed)
+                // Settled, conflicting, or closed with its parent's wake still owed (vnext#1259): nothing to close.
+                if (await SubProcessWakeRules.AnsweredWithoutClosingAsync(
+                        probe, "prelock", activity, () => WakeParentAsync(completedInput, cancellationToken)))
                 {
-                    activity?.SetTag("vnext.subflow.result",
-                        probe == SubItemTerminalProbe.AlreadySettled
-                            ? "correlation_already_settled_prelock"
-                            : "terminal_outcome_conflict_prelock");
-                    SubFlowActivityHelper.SetSuccess(activity);
                     return;
                 }
 
@@ -165,6 +163,11 @@ public sealed class SubflowCompletionService(
                 // ISubflowOutputMappingService.WarmCallerRolesAsync); a provider failure is transient.
                 await WarmCallerRolesBeforeLockAsync(preparedMapping, completedInput, cancellationToken);
 
+                // A SubProcess end is finished under the lock; the parent's wake, when a state waits on it, runs after the
+                // lock is released (vnext#1259).
+                var closedSubProcess = false;
+                var wakeParent = false;
+
                 var terminalLockWait = TerminalLockWait.WhileCorrelationOpen(
                     terminalGuard, completedInput.InstanceId, completedInput.SubInstanceId,
                     SubItemTerminalOutcome.Completed);
@@ -181,13 +184,9 @@ public sealed class SubflowCompletionService(
                             completedInput.SubInstanceId,
                             SubItemTerminalOutcome.Completed,
                             cancellationToken);
-                        if (lateProbe != SubItemTerminalProbe.Proceed)
+                        if (await SubProcessWakeRules.AnsweredWithoutClosingAsync(
+                                lateProbe, "during_wait", activity, () => WakeParentAsync(completedInput, cancellationToken)))
                         {
-                            activity?.SetTag("vnext.subflow.result",
-                                lateProbe == SubItemTerminalProbe.AlreadySettled
-                                    ? "correlation_already_settled_during_wait"
-                                    : "terminal_outcome_conflict_during_wait");
-                            SubFlowActivityHelper.SetSuccess(activity);
                             return;
                         }
 
@@ -219,6 +218,19 @@ public sealed class SubflowCompletionService(
                     var correlation = parentInstance.FindCorrelationBySubInstanceId(completedInput.SubInstanceId);
                     if (correlation == null)
                     {
+                        // A SubProcess child can end inside the parent's own start of it: the task starts the child and
+                        // writes the correlation afterwards. For a flow that waits on such ends, while the parent is live
+                        // the correlation is coming — fail the delivery so it is redelivered (within the Inbox budget),
+                        // instead of acknowledging an end that would never close it. Any other flow acknowledges it.
+                        if (await SubProcessWakeRules.AwaitsCorrelationAsync(
+                                componentCacheStore, parentInstance, completedInput.Domain, completedInput.Flow,
+                                completedInput.Version, cancellationToken))
+                        {
+                            logger.SubProcessEndCorrelationNotYetVisible(completedInput.InstanceId, completedInput.SubInstanceId);
+                            activity?.SetTag("vnext.subflow.result", "correlation_not_yet_visible");
+                            throw new SubProcessEndNotYetCorrelatedException(completedInput.InstanceId, completedInput.SubInstanceId);
+                        }
+
                         logger.SubFlowCorrelationNotFound(completedInput.SubInstanceId);
                         activity?.SetTag("vnext.subflow.result", "correlation_not_found");
                         await correlationUow.CommitAsync(cancellationToken);
@@ -250,117 +262,65 @@ public sealed class SubflowCompletionService(
                         await correlationUow.CommitAsync(cancellationToken);
                         return;
                     }
-
-                    // A terminal parent still needs an active SubProcess correlation closed, but
-                    // a blocking SubFlow must not mutate or resume an already-terminal parent.
-                    if (parentInstance.IsCompleted &&
-                        correlation.SubFlowType.Equals(SubFlowType.SubFlow))
+                    else
                     {
-                        activity?.SetTag("vnext.subflow.result", "parent_already_terminal");
-                        await correlationUow.CommitAsync(cancellationToken);
-                        return;
-                    }
+                        // A terminal parent still needs an active SubProcess correlation closed, but
+                        // a blocking SubFlow must not mutate or resume an already-terminal parent.
+                        if (parentInstance.IsCompleted &&
+                            correlation.SubFlowType.Equals(SubFlowType.SubFlow))
+                        {
+                            activity?.SetTag("vnext.subflow.result", "parent_already_terminal");
+                            await correlationUow.CommitAsync(cancellationToken);
+                            return;
+                        }
 
-                    // Complete correlation and persist changes
-                    await CompleteAndPersistCorrelationAsync(
-                        parentInstance,
-                        completedInput.SubInstanceId,
-                        completedInput.InstanceId,
-                        completedInput.CompletedState,
-                        completedInput.CompletedAt,
-                        cancellationToken);
+                        // A SubProcess a waiting state names is closed but left unsettled — its wake is owed (vnext#1259);
+                        // a live parent only: an ended one has nothing to wake.
+                        var isSubProcess = correlation.SubFlowType.Equals(SubFlowType.SubProcess);
+                        var owesWake = isSubProcess && await SubProcessWakeRules.OwesWakeAsync(
+                            componentCacheStore, parentInstance, correlation.SubFlowName,
+                            completedInput.Domain, completedInput.Flow, completedInput.Version, cancellationToken);
 
-                    // If this is a SubProcess (non-blocking), commit and return
-                    if (correlation.SubFlowType.Equals(SubFlowType.SubProcess))
-                    {
-                        activity?.SetTag("vnext.subflow.type", "subprocess");
-                        SubFlowActivityHelper.SetSuccess(activity);
-                        await correlationUow.CommitAsync(cancellationToken);
-                        return;
-                    }
-
-                    activity?.SetTag("vnext.subflow.type", "subflow");
-
-                    // Load parent workflow definition for output mapping
-                    var parentWorkflowResult = parentWorkflow is not null
-                        ? Result<Definitions.Workflow>.Ok(parentWorkflow)
-                        : await componentCacheStore.GetFlowAsync(
-                            completedInput.Domain,
-                            completedInput.Flow,
-                            completedInput.Version,
+                        // Complete correlation and persist changes
+                        await CompleteAndPersistCorrelationAsync(
+                            parentInstance,
+                            completedInput.SubInstanceId,
+                            completedInput.InstanceId,
+                            completedInput.CompletedState,
+                            completedInput.CompletedAt,
+                            settleSubProcess: !owesWake,
                             cancellationToken);
 
-                    if (!parentWorkflowResult.IsSuccess)
-                    {
-                        logger.LogWarning("Failed to get parent workflow {Flow} for SubFlow completion: {ErrorCode}",
-                            completedInput.Flow, parentWorkflowResult.Error.Code);
-
-                        // Parent definition unavailable — resuming can never succeed, and a silent return
-                        // would strand the parent (and every ancestor) forever. Fault the parent so the
-                        // error propagates upward via InstanceSubFaultedEvent instead of leaving it stuck.
-                        var loadIncident = InstanceIncidentFactory.Create(
-                            state: parentInstance.GetCurrentState,
-                            transition: string.Empty,
-                            taskKey: null,
-                            message: $"Parent workflow '{completedInput.Flow}' could not be loaded for SubFlow completion",
-                            errorCode: parentWorkflowResult.Error.Code ?? WorkflowErrorCodes.NotFoundWorkflow,
-                            errorLayer: "SubFlow",
-                            stackTrace: parentWorkflowResult.Error.Detail);
-                        parentInstance.AddIncident(loadIncident);
-                        parentInstance.Fault(completedInput.Domain, completedInput.Sync,
-                            subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
-                            carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders));
-                        await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
-                        await correlationUow.CommitAsync(cancellationToken);
-                        return;
+                        // A SubProcess (non-blocking) is finished here: commit, and wake the parent after the lock.
+                        if (isSubProcess)
+                        {
+                            activity?.SetTag("vnext.subflow.type", "subprocess");
+                            await correlationUow.CommitAsync(cancellationToken);
+                            closedSubProcess = true;
+                            wakeParent = owesWake;
+                        }
                     }
 
-                    parentWorkflow = parentWorkflowResult.Value!;
-
-                    var mappingPreparation = preparedMapping.HasValue
-                        ? preparedMapping.Value
-                        : await outputMappingService.PrepareAsync(
-                            parentInstance.Id,
-                            parentWorkflow,
-                            correlation.ParentState,
-                            cancellationToken);
-
-                    var mappingResult = mappingPreparation.IsSuccess
-                        ? await outputMappingService.ApplyPreparedAsync(
-                        parentInstance,
-                        parentWorkflow,
-                        mappingPreparation.Value!,
-                        completedInput.InstanceData,
-                        SubflowSettlement.Completed,
-                        completedInput.CarriedHeaders,
-                        cancellationToken)
-                        : Result.Fail(mappingPreparation.Error);
-
-                    if (!mappingResult.IsSuccess)
+                    if (!closedSubProcess)
                     {
-                        // Output-mapping failures are permanent at this boundary. Recoverable
-                        // assembly-load contention is handled locally by CSharpEvaluator; an
-                        // unclassified loader failure must not consume the Inbox retry budget and
-                        // dead-letter while leaving the parent open. Faulting here makes the failure
-                        // visible and propagates it to the grandparent via InstanceSubFaultedEvent.
-                        var incident = InstanceIncidentFactory.Create(
-                            state: parentInstance.GetCurrentState,
-                            transition: string.Empty,
-                            taskKey: null,
-                            message: mappingResult.Error.Message ?? "SubFlow output mapping failed",
-                            errorCode: mappingResult.Error.Code ?? WorkflowErrorCodes.SubflowOutputMappingFailed,
-                            errorLayer: "SubFlow",
-                            stackTrace: mappingResult.Error.Detail);
-                        parentInstance.AddIncident(incident);
-                        parentInstance.Fault(completedInput.Domain, completedInput.Sync,
-                            subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
-                            carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders));
-                        await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+                        activity?.SetTag("vnext.subflow.type", "subflow");
+                        (var resume, parentWorkflow) = await SettleSubFlowUnderLockAsync(
+                            parentInstance, correlation, completedInput, parentWorkflow, preparedMapping, cancellationToken);
                         await correlationUow.CommitAsync(cancellationToken);
-                        return;
+                        if (!resume)
+                            return;
                     }
+                }
 
-                    await correlationUow.CommitAsync(cancellationToken);
+                if (closedSubProcess)
+                {
+                    // A sync relay leaves the wake to the Inbox backup, so the child's caller never waits for the parent's
+                    // chain; the Inbox delivery is never sync, and the end stays unsettled until a wake covers it.
+                    if (wakeParent)
+                        await WakeParentAsync(completedInput, cancellationToken);
+
+                    SubFlowActivityHelper.SetSuccess(activity);
+                    return;
                 }
 
                 logger.SubFlowPipelineResumed(parentInstance.Id);
@@ -399,6 +359,115 @@ public sealed class SubflowCompletionService(
             }
         }
     }
+
+    /// <summary>
+    /// The blocking SubFlow's part of a completion, under the terminal lock: loads the parent definition and applies the
+    /// output mapping. A definition that cannot be loaded or a mapping that fails faults the parent (no resume). The
+    /// caller commits either way.
+    /// </summary>
+    /// <returns>Whether to resume the parent, and the parent definition (when it could be loaded).</returns>
+    private async Task<(bool Resume, Definitions.Workflow? Workflow)> SettleSubFlowUnderLockAsync(
+        Instance parentInstance,
+        InstanceCorrelation correlation,
+        FlowCompletedInput completedInput,
+        Definitions.Workflow? parentWorkflow,
+        Result<SubflowOutputMappingPlan>? preparedMapping,
+        CancellationToken cancellationToken)
+    {
+        // Load parent workflow definition for output mapping
+        var parentWorkflowResult = parentWorkflow is not null
+            ? Result<Definitions.Workflow>.Ok(parentWorkflow)
+            : await componentCacheStore.GetFlowAsync(
+                completedInput.Domain,
+                completedInput.Flow,
+                completedInput.Version,
+                cancellationToken);
+
+        if (!parentWorkflowResult.IsSuccess)
+        {
+            logger.SubFlowCompletionParentWorkflowUnavailable(completedInput.Flow, parentWorkflowResult.Error.Code);
+
+            // Parent definition unavailable — resuming can never succeed, and a silent return
+            // would strand the parent (and every ancestor) forever. Fault the parent so the
+            // error propagates upward via InstanceSubFaultedEvent instead of leaving it stuck.
+            var loadIncident = InstanceIncidentFactory.Create(
+                state: parentInstance.GetCurrentState,
+                transition: string.Empty,
+                taskKey: null,
+                message: $"Parent workflow '{completedInput.Flow}' could not be loaded for SubFlow completion",
+                errorCode: parentWorkflowResult.Error.Code ?? WorkflowErrorCodes.NotFoundWorkflow,
+                errorLayer: "SubFlow",
+                stackTrace: parentWorkflowResult.Error.Detail);
+            parentInstance.AddIncident(loadIncident);
+            parentInstance.Fault(completedInput.Domain, completedInput.Sync,
+                subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
+                carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders));
+            await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+            return (false, parentWorkflow);
+        }
+
+        parentWorkflow = parentWorkflowResult.Value!;
+
+        var mappingPreparation = preparedMapping.HasValue
+            ? preparedMapping.Value
+            : await outputMappingService.PrepareAsync(
+                parentInstance.Id,
+                parentWorkflow,
+                correlation.ParentState,
+                cancellationToken);
+
+        var mappingResult = mappingPreparation.IsSuccess
+            ? await outputMappingService.ApplyPreparedAsync(
+            parentInstance,
+            parentWorkflow,
+            mappingPreparation.Value!,
+            completedInput.InstanceData,
+            SubflowSettlement.Completed,
+            completedInput.CarriedHeaders,
+            cancellationToken)
+            : Result.Fail(mappingPreparation.Error);
+
+        if (!mappingResult.IsSuccess)
+        {
+            // Output-mapping failures are permanent at this boundary. Recoverable
+            // assembly-load contention is handled locally by CSharpEvaluator; an
+            // unclassified loader failure must not consume the Inbox retry budget and
+            // dead-letter while leaving the parent open. Faulting here makes the failure
+            // visible and propagates it to the grandparent via InstanceSubFaultedEvent.
+            var incident = InstanceIncidentFactory.Create(
+                state: parentInstance.GetCurrentState,
+                transition: string.Empty,
+                taskKey: null,
+                message: mappingResult.Error.Message ?? "SubFlow output mapping failed",
+                errorCode: mappingResult.Error.Code ?? WorkflowErrorCodes.SubflowOutputMappingFailed,
+                errorLayer: "SubFlow",
+                stackTrace: mappingResult.Error.Detail);
+            parentInstance.AddIncident(incident);
+            parentInstance.Fault(completedInput.Domain, completedInput.Sync,
+                subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
+                carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders));
+            await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
+            return (false, parentWorkflow);
+        }
+
+        return (true, parentWorkflow);
+    }
+
+    /// <summary>
+    /// Runs the parent's wake for an owed SubProcess end (vnext#1259), outside the terminal lock. A sync relay leaves it to
+    /// the Inbox backup (never sync), so the child's caller never waits for the parent's chain; the end stays unsettled
+    /// until a wake covers it.
+    /// </summary>
+    private Task WakeParentAsync(FlowCompletedInput input, CancellationToken cancellationToken) =>
+        input.Sync
+            ? Task.CompletedTask
+            : subProcessWake.WakeAsync(
+                new SubProcessWakeRequest(
+                    input.Domain,
+                    input.Flow,
+                    input.InstanceId,
+                    carriedHeaderPolicy.ResolveResumeHeaders(input.CarriedHeaders)),
+                cancellationToken);
 
     private Task WarmCallerRolesBeforeLockAsync(
         Result<SubflowOutputMappingPlan>? preparedMapping,
@@ -553,6 +622,7 @@ public sealed class SubflowCompletionService(
         Guid parentInstanceId,
         string completedState,
         DateTime completedAt,
+        bool settleSubProcess,
         CancellationToken cancellationToken)
     {
         var existingCorrelation = parentInstance.FindCorrelationBySubInstanceId(subInstanceId);
@@ -584,9 +654,10 @@ public sealed class SubflowCompletionService(
             // correlation is still open.
             parentInstance.ResyncEffectiveStatus();
         }
-        else
+        else if (settleSubProcess)
         {
-            // SubProcess has no resume phase; its terminal write is already fully settled.
+            // SubProcess has no resume phase; its terminal write is already fully settled — unless a state waits on it,
+            // in which case it stays unsettled until the parent's wake covered it (vnext#1259).
             correlation.MarkSettled(completedAt);
         }
 
