@@ -62,6 +62,20 @@ public static class CacheActivityHelper
     private const string TagCacheItemCount = "cache.item_count";
     private const string TagComponentType = "cache.component_type";
 
+    /// <summary>Value of <c>cache.store</c> for the Dapr state store.</summary>
+    public const string StoreDapr = "dapr";
+
+    /// <summary>Value of <c>cache.store</c> for the native Redis connection.</summary>
+    public const string StoreRedis = "redis";
+
+    /// <summary>
+    /// The store behind the platform's own <c>IDistributedCacheService</c>, written to <c>cache.store</c>
+    /// on every span that does not name its own store. Set once at registration from
+    /// <c>DistributedCache:Provider</c>; a domain-facing cache that always goes through Dapr (the
+    /// function response cache) passes <see cref="StoreDapr"/> explicitly.
+    /// </summary>
+    public static string SystemStore { get; set; } = StoreRedis;
+
     /// <summary>
     /// Starts a new activity as a child of the current activity for a cache operation.
     /// Returns null if no listener is registered — zero allocation in that case.
@@ -76,7 +90,8 @@ public static class CacheActivityHelper
     public static Activity? StartActivity(
         string operationName,
         string? cacheKey = null,
-        string? componentType = null)
+        string? componentType = null,
+        string? store = null)
     {
         var spanName = string.IsNullOrEmpty(cacheKey) ? operationName : $"{operationName}/{cacheKey}";
 
@@ -86,7 +101,7 @@ public static class CacheActivityHelper
 
         if (activity is not null)
         {
-            activity.SetTag(TagCacheStore, "dapr");
+            activity.SetTag(TagCacheStore, store ?? SystemStore);
             activity.SetTag(TelemetryConstants.TagNames.Layer, TelemetryConstants.Layers.Orchestration);
             activity.SetTag(TelemetryConstants.TagNames.SpanCategory, TelemetryConstants.SpanCategories.Business);
             if (!string.IsNullOrEmpty(cacheKey))

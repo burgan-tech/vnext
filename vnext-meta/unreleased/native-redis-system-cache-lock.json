@@ -1,0 +1,43 @@
+{
+  "releaseNote": {
+    "summary": "The runtime's own cache and locks now default to native Redis (Redis:* endpoint required); DistributedCache/DistributedLock:Provider=dapr is the deprecated opt-out. Domain caches stay on Dapr.",
+    "breaking": true,
+    "docs": []
+  },
+  "features": {
+    "engine": {
+      "nativeRedisSystemCacheAndLock": {
+        "since": "next",
+        "status": "stable",
+        "description": "The platform's own cache (component cache, generation stamps, state/data/schema/human-task function caches, discovery, idempotency, file staging) and its own locks (status lock, transition lock scope, sub-item lock, discovery refresh, schema migration) use a direct StackExchange.Redis connection configured by the Redis section (Mode + Standalone/Cluster/Sentinel endpoints). DistributedCache:Provider and DistributedLock:Provider default to redis; dapr is the deprecated opt-out. ResourceLock:Provider accepts redis and, when unset, follows DistributedLock:Provider; the native resource lock supports a real Extend. A redis provider without a Redis endpoint, or an unknown provider value, fails startup. Domain-facing caches are unaffected: the State Store task, the CacheAside task and a function's cache block keep using the Dapr state store they name.",
+        "documentation": "docs/runtime/native-redis-providers.md"
+      }
+    }
+  },
+  "migrations": [
+    {
+      "id": "native-redis-system-cache-lock-default",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "DistributedCache:Provider, DistributedLock:Provider, Redis:*",
+      "since": "next",
+      "severity": "error",
+      "title": "The runtime's own cache and locks default to native Redis and need a Redis endpoint",
+      "description": "With DistributedCache:Provider and DistributedLock:Provider unset, the orchestration host and the db-migrator now connect to Redis directly instead of through the Dapr state and lock components, and fail startup with 'No Redis endpoint is configured' when the Redis section names no endpoint. The native keys do not share the Dapr keys (vnext||...), so the first start after the upgrade begins with a cold cache that refills from the database. Every host of a domain must use the same provider: invalidation written through one store is invisible to a reader on the other.",
+      "action": "Before upgrading, give the orchestration host and the db-migrator the Redis endpoint the Dapr components use: Redis__Mode plus Redis__Standalone__EndPoints__0 (or Cluster:EndPoints / Sentinel:Masters + Sentinel:Sentinels) and Redis__Password. To keep the previous behaviour for now, set DistributedCache__Provider=dapr and DistributedLock__Provider=dapr (deprecated). Keep the vnext-state Dapr component: domain State Store / CacheAside tasks and function cache blocks still use it."
+    }
+  ],
+  "deprecations": [
+    {
+      "id": "dapr-system-cache-lock-provider",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "DistributedCache:Provider = dapr, DistributedLock:Provider = dapr",
+      "deprecatedSince": "next",
+      "removedAt": null,
+      "replacement": "Leave both providers unset (native Redis) and configure the Redis section",
+      "severity": "warning",
+      "message": "Running the platform's own cache and locks through the Dapr state and lock components is deprecated and will be removed in a later release. Domain-facing caches (State Store task, CacheAside task, function cache blocks) are not affected and stay on Dapr."
+    }
+  ]
+}

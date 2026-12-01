@@ -63,9 +63,10 @@ public sealed class StateFunctionCache(
     /// acknowledgement is actually outstanding (<c>Instance.IsAwaitingLongPollAck</c>), not whenever
     /// the state's definition declares a long poll. The fields are unchanged — what changed is the
     /// presence condition, which is still a change to what the body carries for a given instance, so
-    /// it takes a version. It needs no new fingerprint member: both paths that clear the token (an
-    /// acknowledge and the fallback job) resume the pipeline and therefore move <c>Status</c>, which
-    /// the fingerprint already covers.
+    /// it takes a version. Moving <c>Status</c> was once thought to cover the token clear (both an
+    /// acknowledge and the fallback job resume the pipeline), but the resume commits the status flip
+    /// before the token clear, so a poll rebuilding between the two cached the armed block under the
+    /// final ETag; <see cref="InstanceStateFingerprint.IsAwaitingLongPollAck"/> is now ETag material.
     /// v12 started carrying <c>annotations</c> on the <c>kind: "scheduled"</c> entries (from the
     /// transition definition, resolved via the job's source state) and on the <c>timeout</c> block
     /// (from the effective timeout, parent override included). Both are properties of the flow
@@ -154,7 +155,10 @@ public sealed class StateFunctionCache(
             FormatTimestamp(fingerprint.LastCorrelationCompletedAt),
             FormatTimestamp(fingerprint.LastSubFlowStateChangedAt),
             // The body carries an incident block; the flag can flip without a state/status change.
-            fingerprint.HasActiveIncident.ToString()
+            fingerprint.HasActiveIncident.ToString(),
+            // The interaction block is present exactly while an ack token is armed. A resume clears
+            // the token in a later commit than its status flip, so status alone cannot cover it.
+            fingerprint.IsAwaitingLongPollAck.ToString()
         ]);
 
         return Convert.ToHexStringLower(

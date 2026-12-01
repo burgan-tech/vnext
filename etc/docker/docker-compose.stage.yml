@@ -172,6 +172,7 @@ services:
       DAPR_HTTP_PORT: "44210"
       DAPR_GRPC_PORT: "44211"
       DAPR_LOCK_STORE_NAME: "vnext-lock"
+      Redis__Standalone__EndPoints__0: "vnext-redis:6379"
       ASPNETCORE_ENVIRONMENT: "Staging"
     network_mode: "service:vnext-db-migrator-dapr"
     depends_on:

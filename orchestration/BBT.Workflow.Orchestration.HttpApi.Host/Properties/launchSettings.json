@@ -23,7 +23,8 @@
         "DAPR_STATE_STORE_NAME": "vnext-state",
         "DAPR_PUBSUB_STORE_NAME": "vnext-pubsub",
         "DAPR_PUBSUB_BROADCAST_STORE_NAME": "vnext-pubsub-broadcast",
-        "DAPR_LOCK_STORE_NAME": "vnext-lock"
+        "DAPR_LOCK_STORE_NAME": "vnext-lock",
+        "Redis__Standalone__EndPoints__0": "localhost:6379"
       }
     },
     "https": {
@@ -47,7 +48,8 @@
         "DAPR_STATE_STORE_NAME": "vnext-state",
         "DAPR_PUBSUB_STORE_NAME": "vnext-pubsub",
         "DAPR_PUBSUB_BROADCAST_STORE_NAME": "vnext-pubsub-broadcast",
-        "DAPR_LOCK_STORE_NAME": "vnext-lock"
+        "DAPR_LOCK_STORE_NAME": "vnext-lock",
+        "Redis__Standalone__EndPoints__0": "localhost:6379"
       }
     }
   }
