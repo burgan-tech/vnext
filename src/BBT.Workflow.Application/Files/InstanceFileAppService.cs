@@ -155,7 +155,9 @@ public sealed class InstanceFileAppService(
     private async Task<Result<(FileHandle Handle, string Path, FileStorageField Field)?>> LocateAsync(
         Definitions.Workflow workflow, Instance instance, string file, CancellationToken cancellationToken)
     {
-        var latest = instance.LatestData;
+        // Inside the instance's own running hop the handle may only be in the hop's pending data (a mapping that
+        // relocated an upload in this hop): the reference check reads what the hop sees, not the pre-hop row.
+        var latest = HopDataView.PendingLatestOf(instance.Id) ?? instance.LatestData;
         if (latest is null || !FileHandle.IsFileId(file))
             return Result<(FileHandle, string, FileStorageField)?>.Ok(null);
 

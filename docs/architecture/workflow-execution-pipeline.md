@@ -249,6 +249,11 @@ journal staged, and the fault path's flush writes them.
 Visibility: a task's data output and journal row are visible to other requests (pollers, `GetInstance`,
 `functions/tasks`, related-instance reads) only when the hop commits. The intermediate data states of a hop
 are not separate versions any more; each task's own output stays on its journal row (`InstanceTasks.Response`).
+Inside the hop, a reader that reaches the instance by id instead of through the hop's aggregate — a script's
+`GetFileAsync` on its own instance (`InstanceFileAppService`) — sees the hop's pending data through `HopDataView`
+(ambient for the hop and its task branches). `GetInstance` / `GetInstanceData` tasks aimed at the hop's own
+instance read the database and therefore see the data as it was before the hop; read it from the script
+context instead.
 
 A `history: none` stage (vnext#1006) keeps its buffer across its inline hops (`continuesInline: true`) and
 writes its data once — at Finish, SubFlow handoff, rest or fault; it keeps no record and no journal.

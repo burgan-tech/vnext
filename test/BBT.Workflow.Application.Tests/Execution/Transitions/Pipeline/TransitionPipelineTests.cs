@@ -1688,6 +1688,35 @@ public class TransitionPipelineTests
     }
 
     /// <summary>
+    /// While a hop's steps run, a reader that reaches the instance by id (a script's GetFileAsync) sees the hop's
+    /// pending data through <see cref="HopDataView"/>; after the run it reads the database again.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_ExposesTheHopsPendingDataToReadersOfItsOwnInstance_OnlyWhileTheHopRuns()
+    {
+        var context = CreateTransitionExecutionContext();
+        context.Instance.EnableDataBuffering();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        InstanceData? seenInsideTheHop = null;
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnEntry)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                var instance = call.ArgAt<TransitionExecutionContext>(0).Instance;
+                var delta = new JsonData("""{"passport":"moved"}""");
+                instance.DataBuffer!.Accept(instance.Id, delta, InstanceData.ComputeDataHash(delta), "1.0.1", delta, VersionStrategy.IncreasePatch);
+                seenInsideTheHop = HopDataView.PendingLatestOf(instance.Id);
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        seenInsideTheHop.ShouldNotBeNull();
+        HopDataView.PendingLatestOf(context.Instance.Id).ShouldBeNull();
+    }
+
+    /// <summary>
     /// Every hop buffers its data (the hop flush writes it), so "buffered" no longer means <c>history: none</c>.
     /// A full-history flow — buffered as the context factory now builds it — that rests at a non-Finish state
     /// settles normally: no <c>Instance:100046</c>, no fault, one rest flush.
