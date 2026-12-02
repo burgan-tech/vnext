@@ -736,7 +736,8 @@ public class TransitionPipeline
         Error error,
         CancellationToken cancellationToken)
     {
-        if (!context.Instance.IsDataBuffered || IsNonFaultingError(error))
+        // The flow's history mode, never "is the data buffered": every hop buffers its data now.
+        if (!context.Workflow.SuppressesHistory || IsNonFaultingError(error))
             return Result<TransitionExecutionContext>.Fail(error);
 
         Activity.Current.MarkFaultedOnLocalChain(error.Code, error.Message);
@@ -757,7 +758,8 @@ public class TransitionPipeline
         TransitionExecutionContext context,
         CancellationToken cancellationToken)
     {
-        if (!context.Instance.IsDataBuffered || context.Instance.IsCompleted)
+        // The flow's history mode, never "is the data buffered": every hop buffers its data now.
+        if (!context.Workflow.SuppressesHistory || context.Instance.IsCompleted)
             return false;
 
         // Resting with an open SubFlow, or under a non-owner: the rest's flush writes the buffered data.

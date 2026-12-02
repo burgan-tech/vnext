@@ -479,7 +479,10 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// </summary>
     public InstanceDataBuffer? DataBuffer => _dataBuffer;
 
-    /// <summary>True when data appends of this aggregate are buffered in memory for the hop's flush.</summary>
+    /// <summary>
+    /// True when data appends of this aggregate are buffered in memory for the hop's flush — every hop except
+    /// <c>updateData</c>. NOT the history mode: a <c>history: none</c> check reads <c>Workflow.SuppressesHistory</c>.
+    /// </summary>
     public bool IsDataBuffered => _dataBuffer is not null;
 
     /// <summary>The task journal rows the running hop staged for its flush; null outside a hop.</summary>

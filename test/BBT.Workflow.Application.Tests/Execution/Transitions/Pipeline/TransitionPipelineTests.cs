@@ -1687,6 +1687,65 @@ public class TransitionPipelineTests
         return context;
     }
 
+    /// <summary>
+    /// Every hop buffers its data (the hop flush writes it), so "buffered" no longer means <c>history: none</c>.
+    /// A full-history flow — buffered as the context factory now builds it — that rests at a non-Finish state
+    /// settles normally: no <c>Instance:100046</c>, no fault, one rest flush.
+    /// </summary>
+    [Fact]
+    public async Task FullHistory_BufferedHopRestingAtNonFinishState_SettlesWithoutFaulting()
+    {
+        var context = CreateTransitionExecutionContext();
+        context.Instance.EnableDataBuffering();
+        context.Instance.EnableTaskJournal();
+        context.Workflow.SuppressesHistory.ShouldBeFalse();
+        context.Instance.Busy();
+        context.Directives.SetResolvedStatus(InstanceStatus.Active);
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockInstanceRepository.TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>()).Returns(true);
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldNotBe(InstanceStatus.Faulted);
+        context.Instance.GetPendingIncidents().ShouldBeEmpty();
+        await _hopCommitter.Received(1).CommitAtRestAsync(
+            context.Instance, context.Workflow, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceive().UpdateAsync(
+            Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// A full-history chain that cannot build its next hop returns the failure as before; only a
+    /// <c>history: none</c> stage is faulted there. Buffering must not turn it into a fault.
+    /// </summary>
+    [Fact]
+    public async Task FullHistory_BufferedChainThatCannotContinue_ReturnsTheFailureWithoutFaulting()
+    {
+        var context = CreateTransitionExecutionContext();
+        context.Instance.EnableDataBuffering();
+        SetupContextFactory(context);
+        _mockContextFactory.CreateFromPreloaded(Arg.Any<WorkflowExecutionContext>(),
+                Arg.Any<Definitions.Workflow>(), Arg.Any<Instance>())
+            .Returns(Result<TransitionExecutionContext>.Fail(Error.Failure("next.hop", "cannot build")));
+        SetupStepsToSucceed();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Auto)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.ArgAt<TransitionExecutionContext>(0).Directives.RequestNextTransition(
+                    new NextTransitionRequest("auto-transition", "auto"));
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe("next.hop");
+        context.Instance.Status.ShouldNotBe(InstanceStatus.Faulted);
+    }
+
     [Fact]
     public async Task HistoryNone_StageRestingAtNonFinishState_IsFaulted_AndTheFailedHopFlushWritesTheBuffer()
     {
