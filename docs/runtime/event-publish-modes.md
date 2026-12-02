@@ -300,6 +300,14 @@ other hop needs either a lookup of the timeout row in any status — `InstanceJo
 between the start request's arm and the terminal hop's probe (the arm holds no instance lock and runs
 concurrently with the start job, a timer or any other hop that can reach a terminal state). Without one of those, the rule stays.
 
+It was measured before deciding not to pay for either (nonprod Elastic APM, 24 h to 2026-12-02, every
+`vnext-*-app` service): about 3 750 `Instance.Timeout.Schedule` spans against about 191 000
+`cancel-cleanup` calls, so instances with an armed flow timeout are roughly 2 % of the cleanup traffic,
+and 140 of them ended through their own timeout job (already covered above). Most of the rest still
+hold an armed timeout job when they finish, so their cleanup event has work to do. Reopen with a
+count of `TerminalCleanupReason.FlowTimeout` decisions from production once the conditional event is
+deployed; production volume was not measured, and a runtime older than the span would under-count.
+
 Scope and compatibility:
 
 - **Contracts, topics, Inbox handlers and `cancel-cleanup` are unchanged.** A message already in flight
