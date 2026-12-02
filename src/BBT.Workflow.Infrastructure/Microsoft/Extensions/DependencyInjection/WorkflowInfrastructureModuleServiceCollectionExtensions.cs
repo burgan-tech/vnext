@@ -130,7 +130,6 @@ public static class WorkflowInfrastructureModuleServiceCollectionExtensions
         services.AddScoped<BBT.Workflow.Instances.Agents.IAgentRunJournal, BBT.Workflow.Agents.EfCoreAgentRunJournal>();
         services.AddScoped<BBT.Workflow.Instances.Agents.IAgentRunReadRepository, BBT.Workflow.Agents.EfCoreAgentRunReadRepository>();
         services.AddScoped<BBT.Workflow.Instances.Agents.IAgentSessionStore, BBT.Workflow.Agents.EfCoreAgentSessionStore>();
-        services.AddScoped<BBT.Workflow.Execution.Persistence.IBookkeepingWriter, BookkeepingWriter>();
         services.AddScoped<BBT.Workflow.Execution.Persistence.IHopCommitter, HopCommitter>();
 
         // You can register your repositories here.
