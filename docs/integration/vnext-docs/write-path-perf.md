@@ -16,9 +16,10 @@ status: pending
 - **`functions/tasks` no longer lists a task while it is running.** The task journal row is written
   once, at completion, with its final `status` (`completed` | `faulted`), business status, payloads
   and timings. Rows with `waiting` / `busy` exist only for tasks journaled by older runtimes. Source of
-  truth: `docs/runtime/instance-task-and-action-history.md` § One write per task.
+  truth: `docs/runtime/instance-task-and-action-history.md` § One row per task, written by the hop's flush.
 - New operator configuration (documented for domain/platform teams, not for flow authors):
-  HTTP task client pool dials on both hosts, `WorkflowExecution:Bookkeeping:AsynchronousCommit`,
+  HTTP task client pool dials on both hosts, `WorkflowExecution:Bookkeeping:AsynchronousCommit` (no longer read since the
+  single-commit hop writes the journal in the hop's flush — do not document it),
   and the new default of `WorkflowExecution:SubItemTerminalLockRetry` (10 × 20 ms). Source of truth:
   `docs/runtime/task-invocation-routing.md`, `docs/runtime/event-publish-modes.md`, the three
   `vnext-meta/unreleased/*.json` fragments named in the PR.

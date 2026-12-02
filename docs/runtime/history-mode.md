@@ -66,23 +66,25 @@ record in memory (scripts still read `CurrentTransition`; marked fresh so no tas
 and only saves the instance's own fields; `FinalizeTransitionStep` skips the record update (incidents
 are still resolved); `TaskExecutionEngine` uses no persistence strategy.
 
-**`InstancesData` is buffered.** `TransitionContextFactory` attaches an `InstanceDataBuffer` to the
-aggregate; `InstanceDataWriteService.AppendAsync` then merges into the buffer's pending row with the
-usual `PlanAppend` rules and schema validation, without touching the database. The pending row is the
-aggregate's `LatestData` but never enters the EF `DataList` navigation, and every snapshot (script
-context, parallel branches) shares the same buffer, so parallel task outputs merge under the
-per-instance write gate. The start path writes no initial row; the start transition maps the payload
-again in the pipeline.
+**`InstancesData` is buffered for the whole stage.** Every transition hop buffers its data appends in
+an `InstanceDataBuffer` and its flush (`IHopCommitter`) writes them as one row
+([Hop flush](../architecture/workflow-execution-pipeline.md#hop-flush)). A `none` stage differs in one
+point: its inline hops keep the buffer (`CommitAsync(continuesInline: true)` writes no data for a
+`none` flow), so the stage writes its data **once**. The pending row is the aggregate's `LatestData` but
+never enters the EF `DataList` navigation, and every snapshot (script context, parallel branches) shares
+the same buffer. The start path writes no initial row; the start transition maps the payload again in
+the pipeline. `updateData` of a `none` instance is buffered too.
 
-`FlushAsync` writes the **accumulated delta** onto the persisted head as one row (encryption, hashing
+The flush writes the **accumulated delta** onto the persisted head as one row (encryption, hashing
 and validation as for a direct append; the version folds every accepted strategy onto that head).
-Flush points:
+Write points — each is the hop flush that ends the stage, in the same transaction as the instance row:
 
-| Point | Where | Notes |
+| Point | Flush | Notes |
 |-------|-------|-------|
-| Finish | `HandleFinishStep` | Completion is saved inside the flush transaction — Completed never commits without its data |
-| SubFlow handoff | `HandleSubFlowStep` | Written with the correlation, before `StartSubflowJob`: the child's input mapping, the output mapping and the resume read the parent from the database |
-| In-pipeline fault | `TransitionPipeline.MarkInstanceFaultedAsync` | Best effort, in its own unit of work; a failed write is logged (`InstanceDataBufferFlushFailed`) and the fault proceeds |
+| Finish | rest (`CommitAtRestAsync`) | Completed never commits without its data |
+| SubFlow handoff | handoff (`CommitAsync`) | Written with the correlation, before `StartSubflowJob`: the child's input mapping, the output mapping and the resume read the parent from the database |
+| Rest with an open SubFlow / under a non-owner | rest (`CommitAtRestAsync`) | |
+| In-pipeline fault | the failed hop's flush (`CommitAsync`) | Best effort; a failed write is logged (`FailedHopFlushFailed`) and the fault proceeds |
 
 Row count: one per instance without SubFlow; with N SubFlow states visited, at most `1 + 2·N` (the
 handoff write plus the SubFlow output-mapping append, which runs on a reloaded parent and stays a
@@ -115,25 +117,21 @@ and attribute filters (inner join on `InstancesData`) do not find it.
   journal retry relies on.
 - `$PreviousUser` / `$PreviousBehalfOfUser` grants never resolve (no transition history).
 - `x-encryption` fields are sealed at flush; during the run scripts see newly written values in
-  plaintext, and `DecryptAsync` returns null for them.
+  plaintext, and `DecryptAsync` returns null for them (true of every hop's buffered data).
 
 ## Observability
 
 Logs: `SubFlowChildHistoryNotSuppressed` (20475), `InstanceRetryRejectedHistoryNone` (20476),
 `InstanceDataBuffered` (20477, Debug), `InstanceDataBufferFlushed` (20478),
-`InstanceDataBufferDrift` (20479, the persisted head moved under the buffer),
-`InstanceDataBufferFlushFailed` (20480), `HistoryNoneStageFaulted` (20481). The flush is an ordinary
-`Instance.AppendData` span.
+`InstanceDataBufferDrift` (20479, the persisted head moved under the buffer), `HistoryNoneStageFaulted`
+(20481); 20480 is retired. The write is an ordinary `Instance.AppendData` span under `Hop.Flush`.
 
 ## Change safety
 
 - Keep the buffer outside the EF navigation: a tracked `UpdateAsync` would insert it early, a detached
   `Attach` would mark it Unchanged.
-- A flush on a DbContext other than the stage's (the fault path's own unit of work) must go through a
-  snapshot of the aggregate: the write accepts the persisted row into the aggregate it is given, and on
-  the stage's tracked aggregate the stage commit inserts it again (`23505 PK_InstancesData` — measured
-  on the first integration run, 2026-10-07).
-- Never pass a callback to `FlushAsync` that appends data — the per-instance gate is not re-entrant.
+- The flush takes the written row into the aggregate only after its transaction committed
+  (`AcceptBufferWriteAsync`): a flush that rolls back keeps the buffer, and the next flush writes it.
 - The flush relies on the merge being associative (`InstanceDataWriteServiceBufferTests`).
 
 ## References
@@ -141,7 +139,8 @@ Logs: `SubFlowChildHistoryNotSuppressed` (20475), `InstanceRetryRejectedHistoryN
 - `src/BBT.Workflow.Domain/Definitions/HistoryMode.cs`, `Workflow.SuppressesHistory`
 - `src/BBT.Workflow.Domain/Definitions/Validators/WorkflowValidator.cs` (`ValidateHistoryNone`)
 - `src/BBT.Workflow.Domain/Instances/InstanceDataBuffer.cs`
-- `src/BBT.Workflow.Infrastructure/Data/InstanceDataWriteService.cs` (`AppendBufferedAsync`, `FlushAsync`)
+- `src/BBT.Workflow.Infrastructure/Data/InstanceDataWriteService.cs` (`AppendBufferedAsync`, `WriteBufferAsync`)
+- `src/BBT.Workflow.Infrastructure/Data/HopCommitter.cs`
 - `src/BBT.Workflow.Application/Execution/Transitions/Pipeline/TransitionPipeline.cs` (`SettleHistoryNoneStageAsync`)
 - [Instance Data Merge Concept](../domain/instance-data-merge-concept.md),
   [Instance Task and Action History](instance-task-and-action-history.md)

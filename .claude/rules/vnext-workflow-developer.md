@@ -47,8 +47,11 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 | 112 | ResolveAvailableStep | Resolve deferred Active status |
 
 **One flush per hop.** Steps mutate the tracked instance/record and never `UpdateAsync(…, true)` on the
-success path; `IHopCommitter` writes the hop in one `SaveChanges` (rest point: the guarded Busy release
-runs inside it). Mid-hop commits that remain on purpose and the outbox gap:
+success path; task outputs merge into `Instance.DataBuffer` and journal rows stage on `Instance.TaskJournal`
+(shared by snapshots — a branch never touches the DbContext). `IHopCommitter` writes the hop in one
+transaction: ONE data version (head checked under the row lock, kept not overwritten), the journal, the
+instance and the record (rest point: the guarded Busy release runs first). A task step's failure save goes
+through it too. `updateData` data keeps the short funnel. Remaining mid-hop commits and the outbox gap:
 `docs/architecture/workflow-execution-pipeline.md` § Hop flush.
 
 **Epilogue order is Auto → Schedule.** When Auto picked a winner (`Directives.NextTransition` set),
@@ -373,8 +376,10 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - Immutable, SemVer-versioned: task results → Patch, schema additions → Minor, breaking → Major.
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
-- `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; data is buffered
-  (`InstanceDataBuffer`, outside the EF navigation) and flushed at Finish, SubFlow handoff or fault; a
+- One version per hop: a hop's appends merge in `InstanceDataBuffer` (outside the EF navigation) and its
+  flush writes one row (version = head + every strategy). Visible to other requests only after the commit.
+- `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; the buffer spans the
+  stage's inline hops and is written once at Finish, SubFlow handoff, rest or fault; a
   non-Finish rest faults (`Instance:100046`); a `none` parent needs `none` S children (`Instance:100044`);
   `/retry` → 409. Full guide: `docs/runtime/history-mode.md`.
 - `Instances.ModifiedAt`: never rely on Aether's audit interceptor (null-only), nor on `OwnsStatus`. Stamp on a write the
