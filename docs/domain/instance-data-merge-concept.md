@@ -25,8 +25,10 @@ latest data, history, and ETag-aware conditional reads.
 every task output and an agent's summary merge into the hop's buffer (`Instance.DataBuffer`), where
 later tasks, scripts and rules of the same hop read the merged content. The hop's flush writes steps
 4–6 once: one row whose version is ONE bump of the head by the strongest strategy the hop's appends
-carried (three patch tasks → head + one patch; no version gaps), merged onto the head read under the instance row lock inside the
-flush transaction — a concurrent write that moved the head is kept, never overwritten. Other requests
+carried (no version gaps), merged onto the head read under the instance row lock inside the flush
+transaction — a concurrent write that moved the head is kept, never overwritten. Example: a hop at `1.0.1`
+whose three tasks write patch-strategy outputs used to store `1.0.2`, `1.0.3`, `1.0.4`; it now stores one
+row, `1.0.2`. A minor body mapping plus patch tasks bumps minor once (`1.0.1` → `1.1.0`). Other requests
 see the hop's data only after it commits. A single task's own output stays on its task journal row
 (`InstanceTasks.Response`). `updateData`, SubFlow output mapping, publish and instance creation are not
 hops: each of their appends is its own version, written at once. See
