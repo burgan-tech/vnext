@@ -1,0 +1,20 @@
+{
+  "releaseNote": {
+    "summary": "Longer component cache defaults: generation token and resolution entries 6 h (was 1 h), full-version bodies 2 h (was 30 min), cutting recurring definition reads from the database.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "component-cache-longer-default-ttls",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "ComponentCache:GenerationTtlSeconds, ComponentCache:ResolutionTtlSeconds, ComponentCache:FullVersionTtlSeconds",
+      "since": "next",
+      "severity": "info",
+      "title": "Longer default component cache TTLs",
+      "description": "The defaults change from 3600 / 3600 / 1800 seconds to 21600 / 21600 / 7200. A component's generation token expires on a fixed schedule whether or not anything was published, and each expiry costs one version-list read per component; each full-version body expiry costs one body read. Publishing still invalidates resolutions immediately through the token bump. Two rare windows grow with the new values: a publish whose token write and its remove fallback both fail can serve the previous resolution for up to 6 hours, and a forced re-publish of an unchanged version number can leave the old body on other pods for up to 2 hours.",
+      "action": "None required. An environment that needs the previous windows sets ComponentCache__GenerationTtlSeconds=3600, ComponentCache__ResolutionTtlSeconds=3600 and ComponentCache__FullVersionTtlSeconds=1800. Publish a new version number instead of force re-publishing an existing one."
+    }
+  ]
+}
