@@ -47,20 +47,17 @@ public sealed class TerminalCleanupDecider(
         if (terminalState?.HasStateNotifications == true)
             return TerminalCleanupReason.StateNotification;
 
-        bool anyOtherActiveJob;
         try
         {
-            anyOtherActiveJob = await instanceJobRepository.AnyActiveExceptAsync(
-                instance.Id, RunningJobScope.Current, cancellationToken);
+            if (await instanceJobRepository.AnyActiveExceptAsync(
+                    instance.Id, RunningJobScope.Current, cancellationToken))
+                return TerminalCleanupReason.ActiveJobs;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             logger.TerminalCleanupProbeFailed(ex, instance.Id);
             return TerminalCleanupReason.ProbeFailed;
         }
-
-        if (anyOtherActiveJob)
-            return TerminalCleanupReason.ActiveJobs;
 
         logger.TerminalCleanupEventNotNeeded(instance.Id, terminalState is null ? "faulted" : "completed");
         return TerminalCleanupReason.NotNeeded;
