@@ -35,8 +35,9 @@ namespace BBT.Workflow.Application.Tests.Execution.Transitions.Pipeline.Steps;
 /// <c>HasActiveIncident</c> column already says one exists. Recording after the save left the flag
 /// false at that instant, so one failure produced two rows — the boundary's verdict plus a bare
 /// pipeline row — and the faulted instance's <c>incident.active</c> carried no boundary verdict.
-/// The assertion is deliberately made from inside the <c>UpdateAsync</c> mock: it is the only place
-/// that can observe the aggregate at save time rather than after the step returned.
+/// The save is the hop's flush (<see cref="IHopCommitter.CommitAsync"/>), so the incident commits with the
+/// journal rows and data of the tasks that ran. The assertion is deliberately made from inside the committer
+/// mock: it is the only place that can observe the aggregate at save time rather than after the step returned.
 /// </remarks>
 public sealed class TaskStepIncidentPersistenceTests
 {
@@ -49,18 +50,17 @@ public sealed class TaskStepIncidentPersistenceTests
     private readonly IHopCommitter _hopCommitter = Substitute.For<IHopCommitter>();
     private readonly RunOnExecuteTasksStep _step;
 
-    /// <summary>Incidents pending on the aggregate at the moment the step called UpdateAsync.</summary>
+    /// <summary>Incidents pending on the aggregate at the moment the step flushed the hop.</summary>
     private readonly List<IReadOnlyCollection<InstanceIncident>> _pendingAtSave = [];
 
     public TaskStepIncidentPersistenceTests()
     {
-        _instanceRepository
-            .UpdateAsync(Arg.Any<Instance>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+        _hopCommitter
+            .CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
             .Returns(call =>
             {
-                var saved = call.ArgAt<Instance>(0);
-                _pendingAtSave.Add(saved.GetPendingIncidents().ToList());
-                return Task.FromResult(saved);
+                _pendingAtSave.Add(call.ArgAt<Instance>(0).GetPendingIncidents().ToList());
+                return Task.CompletedTask;
             });
 
         _step = new RunOnExecuteTasksStep(
@@ -150,9 +150,9 @@ public sealed class TaskStepIncidentPersistenceTests
         var error = CreateExecutionError();
         ArrangeTaskOutcome(TasksExecutionResult.Failure(context.Transition!.OnExecutionTasks.First(), error));
 
-        _instanceRepository
-            .UpdateAsync(Arg.Any<Instance>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns<Task<Instance>>(_ => throw new InvalidOperationException("save exploded"));
+        _hopCommitter
+            .CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new InvalidOperationException("save exploded"));
 
         var result = await _step.ExecuteAsync(context, CancellationToken.None);
 
@@ -195,40 +195,7 @@ public sealed class TaskStepIncidentPersistenceTests
 
         result.IsSuccess.ShouldBeTrue();
         _pendingAtSave.ShouldBeEmpty();
-        await _hopCommitter.DidNotReceive().CommitAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>());
-    }
-
-    /// <summary>
-    /// The task journal commits its rows on its own and references the transition record by foreign key, so
-    /// the record must be in the database before the first task runs.
-    /// </summary>
-    [Fact]
-    public async Task The_transition_record_is_made_persistent_before_the_first_task_runs()
-    {
-        var context = CreateContext(out var instance);
-        var record = InstanceTransition.Create(
-            Guid.NewGuid(), instance.Id, context.TransitionKey, "state1", TriggerType.Manual,
-            new JsonData("{}"), new JsonData("{}"));
-        context.Items[WellKnownItems.InstanceTransition] = record;
-        context.Items[WellKnownItems.TransitionRecordId] = record.Id;
-        ArrangeTaskOutcome(TasksExecutionResult.Success());
-
-        (await _step.ExecuteAsync(context, CancellationToken.None)).IsSuccess.ShouldBeTrue();
-
-        Received.InOrder(() =>
-        {
-            _hopCommitter.EnsureRecordPersistedAsync(record, instance, Arg.Any<CancellationToken>());
-            _taskCoordinator.ExecuteWithDetailsAsync(
-                Arg.Any<IEnumerable<OnExecuteTask>>(),
-                record.Id,
-                Arg.Any<TaskTrigger>(),
-                Arg.Any<TaskExecutionOrigin>(),
-                Arg.Any<ScriptContext>(),
-                Arg.Any<IEnumerable<string>>(),
-                Arg.Any<bool>(),
-                Arg.Any<Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>?>(),
-                Arg.Any<CancellationToken>());
-        });
+        await _hopCommitter.DidNotReceive().CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
     }
 
     private void ArrangeTaskOutcome(TasksExecutionResult outcome)

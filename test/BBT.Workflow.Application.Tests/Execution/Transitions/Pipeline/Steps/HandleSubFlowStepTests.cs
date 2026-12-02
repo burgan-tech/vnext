@@ -24,11 +24,9 @@ public class HandleSubFlowStepTests
         string subFlowType,
         PostCommitContinuationBehavior expectedBehavior)
     {
-        var repository = Substitute.For<IInstanceRepository>();
         var guidGenerator = Substitute.For<IGuidGenerator>();
         guidGenerator.Create().Returns(Guid.NewGuid(), Guid.NewGuid());
         var step = new HandleSubFlowStep(
-            repository,
             guidGenerator,
             Substitute.For<ILogger<HandleSubFlowStep>>());
         var context = CreateContext(subFlowType);
@@ -47,9 +45,7 @@ public class HandleSubFlowStepTests
         // machinery untouched: no StartSubflowJob (even when no active correlation exists —
         // the completed-correlation window), and the pipeline CONTINUES so the parent's own
         // auto transitions (order 90) can advance with the fresh data.
-        var repository = Substitute.For<IInstanceRepository>();
         var step = new HandleSubFlowStep(
-            repository,
             Substitute.For<IGuidGenerator>(),
             Substitute.For<ILogger<HandleSubFlowStep>>());
         var context = CreateContext("S", transitionKey: "update-parent-data");

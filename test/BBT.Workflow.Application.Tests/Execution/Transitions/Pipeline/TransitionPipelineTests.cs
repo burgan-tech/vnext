@@ -1679,25 +1679,6 @@ public class TransitionPipelineTests
 
     #region History None Tests (vnext#1006)
 
-    private TransitionPipeline CreatePipelineWithWriter(IInstanceDataWriteService writer) => new(
-        new TransitionExecutor(_mockSteps, Substitute.For<ILogger<TransitionExecutor>>()),
-        new ContinuationDispatcher(new IContinuationStrategy[] { new InlineContinuationStrategy() }),
-        _mockBusyMarker,
-        _mockContextFactory,
-        _mockInstanceRepository,
-        _mockInstanceJobRepository,
-        _mockUowManager,
-        _mockValidationService,
-        new PipelineProfileResolver(),
-        _mockStateNotificationScheduler,
-        _mockAdmissionService,
-        _mockStatusLock,
-        _fileAdmission,
-        _hopCommitter,
-        _clock,
-        _mockLogger,
-        instanceDataWriteService: writer);
-
     private TransitionExecutionContext CreateHistoryNoneContext()
     {
         var context = CreateTransitionExecutionContext();
@@ -1707,15 +1688,13 @@ public class TransitionPipelineTests
     }
 
     [Fact]
-    public async Task HistoryNone_StageRestingAtNonFinishState_IsFaulted_AndTheBufferIsWritten()
+    public async Task HistoryNone_StageRestingAtNonFinishState_IsFaulted_AndTheFailedHopFlushWritesTheBuffer()
     {
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        var pipeline = CreatePipelineWithWriter(writer);
         var context = CreateHistoryNoneContext();
         SetupContextFactory(context);
         SetupStepsToSucceed();
 
-        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
         await _mockInstanceRepository.Received(1).UpdateAsync(
@@ -1723,20 +1702,17 @@ public class TransitionPipelineTests
                                   && x.GetLoadedIncidents().Any(i => i.ErrorCode == WorkflowErrorCodes.HistoryNoneNotTerminal)),
             true,
             Arg.Any<CancellationToken>());
-        // Through a snapshot, never the tracked aggregate: the fault-path write runs on another
-        // DbContext, and the stage's own commit would otherwise insert the row again (23505).
-        await writer.Received(1).FlushAsync(
-            Arg.Is<Instance>(i => i.Id == context.Instance.Id && !ReferenceEquals(i, context.Instance)),
-            context.Workflow, null, Arg.Any<CancellationToken>());
+        // The failed hop's flush is the stage's single data write: a full flush, not an inline one.
+        await _hopCommitter.Received(1).CommitAsync(
+            context.Instance, context.Workflow, false, Arg.Any<CancellationToken>());
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default!, default);
         await _mockStateNotificationScheduler.DidNotReceiveWithAnyArgs()
             .ScheduleAsync(default!, default);
     }
 
     [Fact]
-    public async Task HistoryNone_StageThatCompleted_IsNotFaulted()
+    public async Task HistoryNone_StageThatCompleted_IsNotFaulted_AndRestsWithItsData()
     {
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        var pipeline = CreatePipelineWithWriter(writer);
         var context = CreateHistoryNoneContext();
         SetupContextFactory(context);
         SetupStepsToSucceed();
@@ -1748,35 +1724,32 @@ public class TransitionPipelineTests
                 return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
             });
 
-        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
         context.Instance.Status.ShouldBe(InstanceStatus.Completed);
         await _mockInstanceRepository.DidNotReceive().UpdateAsync(
             Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitAtRestAsync(
+            context.Instance, context.Workflow, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task HistoryNone_StepFailure_WritesTheBufferBeforeFaulting_EvenWhenTheWriteFails()
+    public async Task HistoryNone_StepFailure_IsFaulted_EvenWhenTheFailedHopFlushFails()
     {
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        writer.FlushAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow?>(), Arg.Any<Func<CancellationToken, Task>?>(), Arg.Any<CancellationToken>())
-            .Returns<Task<InstanceData?>>(_ => throw new InvalidOperationException("flush failed"));
-        var pipeline = CreatePipelineWithWriter(writer);
+        _hopCommitter.CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new InvalidOperationException("flush failed"));
         var context = CreateHistoryNoneContext();
         SetupContextFactory(context);
         SetupStepsToSucceed();
         _mockSteps[0].ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom"))));
 
-        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        // Through a snapshot, never the tracked aggregate: the fault-path write runs on another
-        // DbContext, and the stage's own commit would otherwise insert the row again (23505).
-        await writer.Received(1).FlushAsync(
-            Arg.Is<Instance>(i => i.Id == context.Instance.Id && !ReferenceEquals(i, context.Instance)),
-            context.Workflow, null, Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitAsync(
+            context.Instance, context.Workflow, false, Arg.Any<CancellationToken>());
         await _mockInstanceRepository.Received(1).UpdateAsync(
             Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), true, Arg.Any<CancellationToken>());
     }
@@ -2562,7 +2535,7 @@ public class TransitionPipelineTests
         var insideFlush = false;
         bool? releasedInsideFlush = null;
         _hopCommitter
-            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
             .Returns(async call =>
             {
                 insideFlush = true;
@@ -2579,14 +2552,12 @@ public class TransitionPipelineTests
         var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        await _hopCommitter.Received(1).CommitAtRestAsync(
-            context.Instance, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
-        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default);
+        await _hopCommitter.Received(1).CommitAtRestAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default!, default, default);
         releasedInsideFlush.ShouldBe(true);
         Received.InOrder(() =>
         {
-            _hopCommitter.CommitAtRestAsync(
-                context.Instance, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+            _hopCommitter.CommitAtRestAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
             _mockStateNotificationScheduler.ScheduleAsync(context, Arg.Any<CancellationToken>());
         });
     }
@@ -2613,8 +2584,7 @@ public class TransitionPipelineTests
         await _mockInstanceRepository.Received(1).TryReleaseBusyAsync(context.Instance, Arg.Any<CancellationToken>());
         context.Instance.Status.ShouldBe(InstanceStatus.Busy);
         context.Directives.Activation.ShouldBeNull();
-        await _hopCommitter.Received(1).CommitAtRestAsync(
-            context.Instance, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitAtRestAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
     }
 
     /// <summary>
@@ -2647,16 +2617,16 @@ public class TransitionPipelineTests
         var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        await _hopCommitter.Received(1).CommitAsync(context1.Instance, Arg.Any<CancellationToken>());
-        await _hopCommitter.Received(1).CommitAtRestAsync(
-            context1.Instance, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        // The inline hop's flush says it continues inline: a history: none stage keeps its buffer there.
+        await _hopCommitter.Received(1).CommitAsync(
+            context1.Instance, context1.Workflow, true, Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitAtRestAsync(context1.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
         Received.InOrder(() =>
         {
-            _hopCommitter.CommitAsync(context1.Instance, Arg.Any<CancellationToken>());
+            _hopCommitter.CommitAsync(context1.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
             _mockContextFactory.CreateFromPreloaded(
                 Arg.Any<WorkflowExecutionContext>(), Arg.Any<Definitions.Workflow>(), context1.Instance);
-            _hopCommitter.CommitAtRestAsync(
-                context1.Instance, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+            _hopCommitter.CommitAtRestAsync(context1.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
         });
     }
 
@@ -2679,10 +2649,10 @@ public class TransitionPipelineTests
 
         result.IsSuccess.ShouldBeTrue();
         context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
-        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default!, default);
         Received.InOrder(() =>
         {
-            _hopCommitter.CommitAsync(context.Instance, Arg.Any<CancellationToken>());
+            _hopCommitter.CommitAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
             _mockInstanceRepository.FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>());
         });
     }
@@ -2703,7 +2673,7 @@ public class TransitionPipelineTests
         _mockInstanceRepository.TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>())
             .Returns(true);
         _hopCommitter
-            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
             .Returns(async call =>
             {
                 await call.Arg<Func<CancellationToken, Task>>()(CancellationToken.None);
@@ -2738,8 +2708,8 @@ public class TransitionPipelineTests
         var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
 
         result.IsSuccess.ShouldBeFalse();
-        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default);
-        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default!, default, default);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default!, default);
     }
 
     #endregion

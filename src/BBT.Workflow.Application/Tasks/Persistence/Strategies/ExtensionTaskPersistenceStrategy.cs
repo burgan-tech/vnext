@@ -46,14 +46,12 @@ public sealed class ExtensionTaskPersistenceStrategy : ITaskPersistenceStrategy
     }
 
     /// <summary>
-    /// Handles the completion phase for Extension tasks.
-    /// No database operation is performed as Extension tasks should not be persisted.
+    /// Extension and function tasks keep no journal: nothing is staged.
     /// </summary>
     /// <param name="instanceTask">The InstanceTask (not persisted for Extension tasks).</param>
-    /// <param name="cancellationToken">Cancellation token for async operation control.</param>
-    public Task HandleCompletionAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default)
+    /// <param name="journal">Ignored — nothing is persisted.</param>
+    public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
     {
         // Extension tasks are not persisted to database
-        return Task.CompletedTask;
     }
 }

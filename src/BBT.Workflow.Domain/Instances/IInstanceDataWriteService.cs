@@ -4,16 +4,21 @@ namespace BBT.Workflow.Instances;
 
 /// <summary>
 /// The ONLY way an <see cref="InstanceData"/> version is written (architecture decision: no
-/// aggregate-side data mutation). The one deferred case is a <c>history: none</c> instance
-/// (<see cref="Instance.IsDataBuffered"/>, vnext#1006): its appends merge into the in-memory
-/// <see cref="InstanceDataBuffer"/> and <see cref="FlushAsync"/> writes them once. Otherwise every append is persisted IMMEDIATELY —
-/// task outputs included, parallel or sequential — and the row's whole identity is computed
-/// UNDER the per-instance database row lock from the authoritative head:
-/// <see cref="InstanceData.VersionNo"/> = head + 1, <see cref="InstanceData.Version"/> =
-/// head version + strategy, and the no-change dedup hash from the merged content.
+/// aggregate-side data mutation). Two paths:
+/// <list type="bullet">
+/// <item><description><b>Transition hop</b> (<see cref="Instance.IsDataBuffered"/>): an append merges into the hop's
+/// in-memory <see cref="InstanceDataBuffer"/>; the hop's flush writes the accumulated delta as ONE version
+/// (<see cref="WriteBufferAsync"/> inside the flush transaction, <see cref="AcceptBufferWriteAsync"/> after its
+/// commit).</description></item>
+/// <item><description><b>Short funnel</b> (updateData, SubFlow output mapping, publish, instance creation): the append
+/// is persisted IMMEDIATELY.</description></item>
+/// </list>
+/// Either way the row's whole identity is computed UNDER the per-instance database row lock from the authoritative
+/// head: <see cref="InstanceData.VersionNo"/> = head + 1, <see cref="InstanceData.Version"/> = head version + strategy,
+/// and the no-change dedup hash from the merged content.
 /// </summary>
 /// <remarks>
-/// Per call, inside the ambient transaction when one is open (otherwise inside a local one):
+/// Per write, inside the ambient transaction when one is open (otherwise inside a local one):
 /// the parent Instances row is locked (<c>FOR UPDATE</c>), the head row (version identity +
 /// content hash + content) is read under the lock, the delta is merged onto the head content,
 /// identical content is deduplicated (no row), the new row is inserted directly and the given
@@ -30,6 +35,11 @@ public interface IInstanceDataWriteService
     /// (<see cref="VersionStrategy.None"/> keeps the head's version string; a missing strategy
     /// means None) and persists the row immediately. The <paramref name="instance"/> aggregate
     /// (live or snapshot) has its in-memory latest refreshed with the persisted row.
+    /// <para>
+    /// A buffered aggregate (a transition hop) is not written: the delta merges onto the buffer's in-memory head with
+    /// the same rules and validation, becomes the pending latest that later tasks and rules read, and returns the
+    /// pending (not persisted) row; the hop's flush writes it (<see cref="WriteBufferAsync"/>).
+    /// </para>
     /// </summary>
     /// <param name="instance">The aggregate whose data line is appended; also refreshed in memory.</param>
     /// <param name="delta">The data delta produced by the caller (payload mapping, task output…).</param>
@@ -60,26 +70,6 @@ public interface IInstanceDataWriteService
         bool touchInstance = false);
 
     /// <summary>
-    /// <see cref="AppendAsync"/> plus a write that must commit with it: <paramref name="inSameTransaction"/>
-    /// runs inside the row-lock transaction after the row is written (or deduplicated), so the data
-    /// row and the caller's write commit together — one commit instead of two. The task engine uses it
-    /// for the task's journal row. The callback must issue its statements on the shared context's
-    /// connection without <c>SaveChanges</c> (raw or set-based SQL), must not call back into this
-    /// service (the per-instance gate is not re-entrant) and must do no slow I/O: the instance row is
-    /// held <c>FOR UPDATE</c> while it runs. For a buffered (<c>history: none</c>) instance nothing is
-    /// written yet, and the callback runs on its own after the buffered append.
-    /// </summary>
-    /// <returns>The persisted row, or <c>null</c> when the merge produced no content change.</returns>
-    Task<InstanceData?> AppendWithAsync(
-        Instance instance,
-        JsonData delta,
-        VersionStrategy? versionStrategy,
-        Func<CancellationToken, Task> inSameTransaction,
-        CancellationToken cancellationToken = default,
-        Definitions.Workflow? workflow = null,
-        bool touchInstance = false);
-
-    /// <summary>
     /// Appends a row with an EXPLICIT, caller-authored version (the definition publish path):
     /// no merge — the payload is stored as authored. Under the same row lock, an existing row
     /// with the same version short-circuits (returns it, no write); otherwise the head
@@ -105,19 +95,33 @@ public interface IInstanceDataWriteService
         Definitions.Workflow? workflow = null);
 
     /// <summary>
-    /// Writes the buffered data of a <c>history: none</c> instance (vnext#1006) as ONE row: the
-    /// accumulated delta is merged onto the persisted head under the row lock (encryption, hashing and
-    /// validation as for <see cref="AppendAsync"/>), and the buffer is rebased onto the written row.
-    /// <paramref name="inSameTransaction"/> runs inside the same transaction after the write — the
-    /// caller's own save (completion, correlation) commits atomically with the data. It must not call
-    /// <see cref="AppendAsync"/>: the per-instance gate is not re-entrant. Without a buffer or pending
-    /// change only the callback runs.
+    /// Writes the buffered data of a transition hop as ONE row, inside the hop flush's open transaction: the
+    /// accumulated delta is merged onto the head read under the instance row lock (encryption, hashing and validation
+    /// as for <see cref="AppendAsync"/>; the version is the persisted head folded with every strategy the buffer
+    /// accepted). A head that moved since the hop loaded its base — a concurrent <c>updateData</c> or sub-item write —
+    /// is detected and kept: the hop's delta lands on top of it. Neither the aggregate nor the buffer changes here;
+    /// call <see cref="AcceptBufferWriteAsync"/> once the transaction committed.
     /// </summary>
-    /// <returns>The persisted row, or <c>null</c> when nothing was written.</returns>
-    Task<InstanceData?> FlushAsync(
+    /// <param name="instance">The hop's aggregate; its <see cref="Instance.DataBuffer"/> is written.</param>
+    /// <param name="workflow">The instance's workflow definition, naming the master schema.</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    /// <returns>The written row, or <c>null</c> when nothing was pending or the merge changed nothing.</returns>
+    /// <exception cref="InvalidOperationException">No transaction is open on the flow's context.</exception>
+    Task<InstanceData?> WriteBufferAsync(
         Instance instance,
         Definitions.Workflow? workflow,
-        Func<CancellationToken, Task>? inSameTransaction = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Completes a committed <see cref="WriteBufferAsync"/>: the written row becomes the aggregate's latest and the
+    /// buffer is rebased onto it (an empty buffer for the next hop).
+    /// </summary>
+    /// <param name="instance">The hop's aggregate.</param>
+    /// <param name="written">What <see cref="WriteBufferAsync"/> returned.</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    Task AcceptBufferWriteAsync(
+        Instance instance,
+        InstanceData? written,
         CancellationToken cancellationToken = default);
 
     /// <summary>

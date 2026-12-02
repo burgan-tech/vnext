@@ -467,27 +467,42 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     private int _dataMemoCount = -1;
     private InstanceData? _latestRowMemo;
 
-    // history: none (vnext#1006): the in-memory data line, outside the EF navigation. Shared by
-    // reference with every snapshot of this aggregate.
+    // A transition hop's in-memory data line and task journal, outside the EF model. Shared by
+    // reference with every snapshot of this aggregate, so parallel branches merge into one head.
     private InstanceDataBuffer? _dataBuffer;
+    private InstanceTaskJournal? _taskJournal;
 
     /// <summary>
-    /// The in-memory data buffer of a <c>history: none</c> instance; null when appends persist directly.
+    /// The in-memory data buffer of a transition hop: appends merge here and the hop's flush writes them as one
+    /// version. Null when appends persist directly (the short funnel: <c>updateData</c>, subflow output mapping,
+    /// publish, instance creation).
     /// </summary>
     public InstanceDataBuffer? DataBuffer => _dataBuffer;
 
-    /// <summary>True when data appends of this aggregate are buffered in memory (vnext#1006).</summary>
+    /// <summary>True when data appends of this aggregate are buffered in memory for the hop's flush.</summary>
     public bool IsDataBuffered => _dataBuffer is not null;
 
+    /// <summary>The task journal rows the running hop staged for its flush; null outside a hop.</summary>
+    public InstanceTaskJournal? TaskJournal => _taskJournal;
+
     /// <summary>
-    /// Switches this aggregate to buffered data appends (vnext#1006); idempotent. The current latest
-    /// row becomes the buffer's base.
+    /// Switches this aggregate to buffered data appends; idempotent, so an inline follow-up hop keeps the buffer.
+    /// The current latest row becomes the buffer's base.
     /// </summary>
     public void EnableDataBuffering()
     {
         lock (_dataListLock)
         {
             _dataBuffer ??= new InstanceDataBuffer(LatestRowLocked());
+        }
+    }
+
+    /// <summary>Gives this aggregate a task journal for the hop's flush; idempotent.</summary>
+    public void EnableTaskJournal()
+    {
+        lock (_dataListLock)
+        {
+            _taskJournal ??= new InstanceTaskJournal();
         }
     }
 
@@ -701,8 +716,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         snapshot._decryptor = _decryptor;
         snapshot._decryptSchema = _decryptSchema;
 
-        // Shared by reference: every branch appends against one in-memory head (vnext#1006).
+        // Shared by reference: every branch appends against one in-memory head and stages into one journal.
         snapshot._dataBuffer = _dataBuffer;
+        snapshot._taskJournal = _taskJournal;
 
         return snapshot;
     }

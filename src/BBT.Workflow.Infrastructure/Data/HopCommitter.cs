@@ -8,69 +8,117 @@ namespace BBT.Workflow.Data;
 
 /// <inheritdoc cref="IHopCommitter" />
 /// <remarks>
-/// Scoped: one per hop scope. The flush goes through the instance repository's <c>UpdateAsync</c> so the
+/// Scoped: one per hop scope. The instance row goes through the instance repository's <c>UpdateAsync</c> so the
 /// repository's write rules still apply (the write-once <c>Type</c> column stays out of the UPDATE, pending
 /// incidents are inserted) and EF writes the changed columns only — a column another unit of work wrote
 /// set-based during the hop (a sub-state or effective-status projection) is not overwritten unless this
-/// hop changed it too.
+/// hop changed it too. New journal rows join the same <c>SaveChanges</c> as the transition record they reference,
+/// so EF inserts the record first; a row a retried hop reused is updated set-based in the same transaction.
 /// </remarks>
 public sealed class HopCommitter(
     IAetherDbContextProvider<WorkflowDbContext> dbContextProvider,
-    IInstanceRepository instanceRepository) : IHopCommitter
+    IInstanceRepository instanceRepository,
+    IInstanceTaskRepository instanceTaskRepository,
+    IInstanceDataWriteService instanceDataWriteService) : IHopCommitter
 {
     private const string FlushActivityName = "Hop.Flush";
 
     /// <inheritdoc />
-    public async Task CommitAsync(Instance instance, CancellationToken cancellationToken = default)
-    {
-        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
-        {
-            var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
-            await SaveAsync(context, instance, cancellationToken);
-        }
-    }
+    public Task CommitAsync(
+        Instance instance,
+        Definitions.Workflow workflow,
+        bool continuesInline = false,
+        CancellationToken cancellationToken = default)
+        => FlushAsync(instance, workflow, restWrites: null, continuesInline, cancellationToken);
 
     /// <inheritdoc />
-    public async Task CommitAtRestAsync(
+    public Task CommitAtRestAsync(
         Instance instance,
+        Definitions.Workflow workflow,
         Func<CancellationToken, Task> restWrites,
         CancellationToken cancellationToken = default)
+        => FlushAsync(instance, workflow, restWrites, continuesInline: false, cancellationToken);
+
+    private async Task FlushAsync(
+        Instance instance,
+        Definitions.Workflow workflow,
+        Func<CancellationToken, Task>? restWrites,
+        bool continuesInline,
+        CancellationToken cancellationToken)
     {
-        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
+        using var activity = PipelineStepActivityHelper.StartOperationActivity(FlushActivityName);
+
+        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
+
+        // A history: none stage writes its data once, at the end of the stage — not between its inline hops.
+        var writesData = instance.DataBuffer is { HasPendingChanges: true }
+                         && !(continuesInline && workflow.SuppressesHistory);
+        var journal = instance.TaskJournal?.Pending ?? [];
+        var updatesJournal = journal.Any(staged => staged.ExistsInDatabase);
+
+        // A plain SaveChanges is a transaction of its own. Anything written beside it — the guarded rest writes, the
+        // data row under its row lock, a reused journal row's set-based update — needs one that spans them all.
+        // Opened here, at the flush, never at hop start: nothing of the hop's task work runs inside it. Inside a
+        // transaction somebody else opened, the commit is theirs.
+        var needsTransaction = restWrites is not null || writesData || updatesJournal;
+        var transaction = needsTransaction && context.Database.CurrentTransaction is null
+            ? await context.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+
+        var inserted = new List<InstanceTask>();
+        InstanceData? written = null;
+        await using (transaction)
         {
-            var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
-
-            // Inside a transaction somebody else opened, the commit is theirs.
-            if (context.Database.CurrentTransaction is not null)
+            try
             {
-                await restWrites(cancellationToken);
-                await SaveAsync(context, instance, cancellationToken);
-                return;
-            }
+                // The rest-point writes go first so their in-memory consequences (the aligned status, a pending
+                // ModifiedAt stamp) are part of the save that follows.
+                if (restWrites is not null)
+                    await restWrites(cancellationToken);
 
-            // Opened here, at the flush, never at hop start: nothing of the hop's task work runs inside it.
-            // The rest-point writes go first so their in-memory consequences (the aligned status, a pending
-            // ModifiedAt stamp) are part of the save that follows.
-            await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
-            await restWrites(cancellationToken);
-            await SaveAsync(context, instance, cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+                if (writesData)
+                    written = await instanceDataWriteService.WriteBufferAsync(instance, workflow, cancellationToken);
+
+                await WriteJournalAsync(journal, inserted, cancellationToken);
+                await SaveAsync(context, instance, cancellationToken);
+
+                if (transaction is not null)
+                    await transaction.CommitAsync(cancellationToken);
+            }
+            catch
+            {
+                // Nothing of this flush was committed: the journal rows go back to the hop's journal only (still
+                // staged there), so a second flush — the fault path's — adds them again instead of finding them Added.
+                foreach (var task in inserted)
+                    context.Entry(task).State = EntityState.Detached;
+                throw;
+            }
         }
+
+        if (writesData)
+            await instanceDataWriteService.AcceptBufferWriteAsync(instance, written, cancellationToken);
+        instance.TaskJournal?.MarkWritten(journal);
     }
 
-    /// <inheritdoc />
-    public async Task EnsureRecordPersistedAsync(
-        InstanceTransition record,
-        Instance instance,
-        CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Puts the hop's journal rows on the flush: a new row is added to the change tracker (inserted by the save, after
+    /// the transition record it references), a row a retried hop reused is updated set-based.
+    /// </summary>
+    private async Task WriteJournalAsync(
+        IReadOnlyList<StagedTask> journal,
+        List<InstanceTask> inserted,
+        CancellationToken cancellationToken)
     {
-        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
-        if (context.Entry(record).State != EntityState.Added)
-            return;
-
-        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
+        foreach (var staged in journal)
         {
-            await SaveAsync(context, instance, cancellationToken);
+            if (staged.ExistsInDatabase)
+            {
+                await instanceTaskRepository.MarkCompletedAsync(staged.Task, cancellationToken);
+                continue;
+            }
+
+            await instanceTaskRepository.InsertAsync(staged.Task, false, cancellationToken);
+            inserted.Add(staged.Task);
         }
     }
 

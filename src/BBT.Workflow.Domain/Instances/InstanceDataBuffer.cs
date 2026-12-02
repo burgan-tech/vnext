@@ -3,25 +3,29 @@ using BBT.Workflow.Definitions;
 namespace BBT.Workflow.Instances;
 
 /// <summary>
-/// In-memory data line of a <c>history: none</c> instance (vnext#1006). Appends merge into a pending,
-/// never-persisted row instead of being written; the write service flushes the accumulated delta in a
-/// single INSERT at Finish, at a SubFlow handoff or on an in-pipeline fault.
+/// In-memory data line of a transition hop. Appends — the hop's request body, every task output, the agent's
+/// summary — merge into a pending, not yet persisted row instead of being written; the hop's flush
+/// (<c>IHopCommitter</c>) writes the accumulated delta as ONE <see cref="InstanceData"/> version, merged under the
+/// instance row lock onto the head it reads inside the flush transaction. A <c>history: none</c> stage (vnext#1006)
+/// keeps the buffer across its inline hops and writes once, at Finish, SubFlow handoff, rest or fault.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Lives on the aggregate outside the EF <c>DataList</c> navigation, so neither a tracked
 /// <c>UpdateAsync</c> nor a detached <c>Attach</c> ever sees the pending row. Snapshots of the
 /// aggregate (script context, parallel branches, refreshes) share the SAME buffer, so every branch
-/// appends against one in-memory head; the per-instance write gate serializes those appends.
+/// appends against one in-memory head and never touches the DbContext; <see cref="EnterAsync"/> serializes
+/// those read-merge-validate-accept appends.
 /// </para>
 /// <para>
-/// A reloaded aggregate has no buffer: paths that run after the stage (post-commit, SubFlow output
-/// mapping) append to the database as before.
+/// A reloaded aggregate has no buffer: the short funnel (<c>updateData</c>, SubFlow output mapping, publish,
+/// instance creation) appends to the database directly.
 /// </para>
 /// </remarks>
 public sealed class InstanceDataBuffer
 {
     private readonly Lock _lock = new();
+    private readonly SemaphoreSlim _appendGate = new(1, 1);
     private readonly List<VersionStrategy> _strategies = [];
     private InstanceData? _baseRow;
     private InstanceData? _pendingRow;
@@ -30,6 +34,27 @@ public sealed class InstanceDataBuffer
     internal InstanceDataBuffer(InstanceData? baseRow)
     {
         _baseRow = baseRow;
+    }
+
+    /// <summary>
+    /// Serializes one append's read-merge-validate-accept against the other branches of the hop. Hold it only
+    /// around that append — never across a task call. Dispose the returned handle to release it.
+    /// </summary>
+    public async Task<IDisposable> EnterAsync(CancellationToken cancellationToken = default)
+    {
+        await _appendGate.WaitAsync(cancellationToken);
+        return new Releaser(_appendGate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+                gate.Release();
+        }
     }
 
     /// <summary>The persisted latest row the buffer started from (null for a new instance).</summary>

@@ -313,11 +313,10 @@ public sealed class TransitionExecutionContext
             return;
         }
 
-        // Task outputs are persisted IMMEDIATELY by the InstanceData write service (identity
-        // computed under the per-instance row lock) — there is no data replay here anymore.
-        // What remains is keeping the LIVE aggregate's in-memory latest in sync with the
-        // snapshot's freshest persisted row (parallel-branch scopes write through their own
-        // DbContext, so EF fixup cannot attach those rows to this aggregate) and applying the
+        // Task outputs are already in the instance's data line — inside a hop in the buffer the
+        // snapshot shares with this aggregate (the pending row is not taken into DataList), on the
+        // short funnel (updateData) in the database. What remains is keeping the LIVE aggregate's
+        // in-memory latest in sync with the snapshot's freshest persisted row and applying the
         // non-data mutations.
         var snapshotLatest = scriptInstance.LatestData;
         if (snapshotLatest is not null

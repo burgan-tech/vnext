@@ -107,13 +107,11 @@ public sealed class TaskExecutionEngineTests : IDisposable
     }
 
     /// <summary>
-    /// Issue #807 core regression: on a task failure the completion persist is awaited to
-    /// completion before ExecuteAsync returns. With the previous fire-and-forget (`_ = ...`),
-    /// control returned while the SaveChanges was still in flight, racing the pipeline's next
-    /// DbContext write and tripping EF Core's ConcurrencyDetector.
+    /// Issue #807 regression, re-pinned for the hop journal: a failed task's journal row is staged (faulted)
+    /// before ExecuteAsync returns — the hop's flush writes it, the engine never touches the DbContext.
     /// </summary>
     [Fact]
-    public async Task ExecuteAsync_WhenTaskFails_AwaitsFailurePersistBeforeReturning()
+    public async Task ExecuteAsync_WhenTaskFails_StagesTheFaultedRowBeforeReturning()
     {
         // Arrange: reach the failure branch via an executor-not-found result.
         var task = WorkflowTaskFactory.CreateHttpTask("mock-api");
@@ -122,7 +120,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
         _executorRegistry.GetExecutor(Arg.Any<TaskType>())
             .Returns(Result<ITaskExecutor>.Fail(new Error("500", "no executor registered")));
 
-        var strategy = new TrackingPersistenceStrategy(completionDelay: TimeSpan.FromMilliseconds(75));
+        var strategy = new TrackingPersistenceStrategy();
         UsePersistenceStrategy(strategy);
 
         var onExecute = OnExecuteTask.Create(1, task, ScriptCode.FromNative(string.Empty));
@@ -131,10 +129,9 @@ public sealed class TaskExecutionEngineTests : IDisposable
         // Act
         await engine.ExecuteAsync(onExecute, Guid.NewGuid(), TaskTrigger.OnExecute, TaskExecutionOrigin.Flow, CreateScriptContext(), CancellationToken.None);
 
-        // Assert: the failure persist finished before ExecuteAsync returned (no fire-and-forget).
-        strategy.CompletionFinished.ShouldBeTrue(
-            "the failure-path completion persist must be awaited before ExecuteAsync returns");
+        // Assert: the faulted row was staged once, before ExecuteAsync returned.
         strategy.CompletionCallCount.ShouldBe(1);
+        strategy.LastCompleted!.Status.ShouldBe(BBT.Workflow.Definitions.TaskStatus.Faulted);
     }
 
     [Fact]
@@ -149,8 +146,8 @@ public sealed class TaskExecutionEngineTests : IDisposable
         var strategy = Substitute.For<ITaskPersistenceStrategy>();
         strategy.HandleCreationAsync(Arg.Any<InstanceTask>(), Arg.Any<TaskTrigger>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
             .Returns(callInfo => callInfo.Arg<InstanceTask>());
-        strategy.HandleCompletionAsync(Arg.Any<InstanceTask>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromException(new InvalidOperationException("journal write failed")));
+        strategy.When(s => s.HandleCompletion(Arg.Any<InstanceTask>(), Arg.Any<InstanceTaskJournal?>()))
+            .Do(_ => throw new InvalidOperationException("no journal to stage on"));
         UsePersistenceStrategy(strategy);
 
         var errorBoundary = ErrorBoundary.WithRules(new ErrorHandlerRule
@@ -170,7 +167,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
             CreateScriptContext(),
             CancellationToken.None);
 
-        result.IsSuccess.ShouldBeFalse("a failed journal write must not be reported as a persisted task failure");
+        result.IsSuccess.ShouldBeFalse("a journal row that cannot be staged must not be reported as a recorded task failure");
     }
 
     /// <summary>
@@ -193,7 +190,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
         _executorRegistry.GetExecutor(Arg.Any<TaskType>())
             .Returns(Result<ITaskExecutor>.Ok(executor));
 
-        UsePersistenceStrategy(new TrackingPersistenceStrategy(completionDelay: TimeSpan.Zero));
+        UsePersistenceStrategy(new TrackingPersistenceStrategy());
 
         // Issue's boundary config: Retry rule for HTTP codes + Ignore wildcard fallback.
         var errorBoundary = ErrorBoundary.WithRules(
@@ -245,7 +242,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
         _executorRegistry.GetExecutor(Arg.Any<TaskType>())
             .Returns(Result<ITaskExecutor>.Ok(executor));
 
-        UsePersistenceStrategy(new TrackingPersistenceStrategy(completionDelay: TimeSpan.Zero));
+        UsePersistenceStrategy(new TrackingPersistenceStrategy());
         return executor;
     }
 
@@ -296,7 +293,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
             .Returns(Result<WorkflowTask>.Ok(task));
         _executorRegistry.GetExecutor(Arg.Any<TaskType>())
             .Returns(Result<ITaskExecutor>.Fail(new Error("500", "no executor registered")));
-        UsePersistenceStrategy(new TrackingPersistenceStrategy(completionDelay: TimeSpan.Zero));
+        UsePersistenceStrategy(new TrackingPersistenceStrategy());
         var onExecute = OnExecuteTask.Create(1, task, ScriptCode.FromNative(string.Empty));
         using var spans = new TraceSpanCollector(TaskSourceName);
 
@@ -622,7 +619,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
         _executorRegistry.GetExecutor(Arg.Any<TaskType>())
             .Returns(Result<ITaskExecutor>.Ok(executor));
 
-        UsePersistenceStrategy(new TrackingPersistenceStrategy(completionDelay: TimeSpan.Zero));
+        UsePersistenceStrategy(new TrackingPersistenceStrategy());
     }
 
     /// <summary>
@@ -689,7 +686,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
         _executorRegistry.GetExecutor(Arg.Any<TaskType>())
             .Returns(Result<ITaskExecutor>.Ok(executor));
 
-        UsePersistenceStrategy(new TrackingPersistenceStrategy(completionDelay: TimeSpan.Zero));
+        UsePersistenceStrategy(new TrackingPersistenceStrategy());
 
         // Wildcard Retry rule with a zero delay: exactly one retry, so two attempts in total.
         var errorBoundary = ErrorBoundary.WithRules(new ErrorHandlerRule
@@ -920,37 +917,34 @@ public sealed class TaskExecutionEngineTests : IDisposable
             return Task.FromResult(instanceTask);
         }
 
-        public Task HandleCompletionAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default)
-            => Task.CompletedTask;
+        public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
+        {
+        }
     }
 
     /// <summary>
-    /// Test double that records whether the completion persist ran to completion, with an
-    /// optional delay so an un-awaited (fire-and-forget) call is observably incomplete when
-    /// ExecuteAsync returns.
+    /// Test double that counts the staged completions and keeps the last staged row.
     /// </summary>
-    private sealed class TrackingPersistenceStrategy(TimeSpan completionDelay) : ITaskPersistenceStrategy
+    private sealed class TrackingPersistenceStrategy : ITaskPersistenceStrategy
     {
-        public bool CompletionFinished { get; private set; }
         public int CompletionCallCount { get; private set; }
+        public InstanceTask? LastCompleted { get; private set; }
 
         public bool CanHandle(TaskExecutionOrigin origin) => true;
 
         public Task<InstanceTask> HandleCreationAsync(InstanceTask instanceTask, TaskTrigger taskTrigger, int order, bool skipLookup = false, CancellationToken cancellationToken = default)
             => Task.FromResult(instanceTask);
 
-        public async Task HandleCompletionAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default)
+        public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
         {
             CompletionCallCount++;
-            if (completionDelay > TimeSpan.Zero)
-                await Task.Delay(completionDelay, cancellationToken);
-            CompletionFinished = true;
+            LastCompleted = instanceTask;
         }
     }
 
     /// <summary>
     /// Test double that captures the <see cref="InstanceTask"/> instance passed to
-    /// <see cref="HandleCompletionAsync"/>, so tests can inspect its <see cref="InstanceTask.Request"/>
+    /// <see cref="HandleCompletion"/>, so tests can inspect its <see cref="InstanceTask.Request"/>
     /// after a successful execution (the engine sets Request via <c>SetRequest</c> before completion).
     /// </summary>
     private sealed class CapturingPersistenceStrategy : ITaskPersistenceStrategy
@@ -962,10 +956,7 @@ public sealed class TaskExecutionEngineTests : IDisposable
         public Task<InstanceTask> HandleCreationAsync(InstanceTask instanceTask, TaskTrigger taskTrigger, int order, bool skipLookup = false, CancellationToken cancellationToken = default)
             => Task.FromResult(instanceTask);
 
-        public Task HandleCompletionAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default)
-        {
-            CompletedInstanceTask = instanceTask;
-            return Task.CompletedTask;
-        }
+        public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
+            => CompletedInstanceTask = instanceTask;
     }
 }

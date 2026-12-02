@@ -24,8 +24,9 @@ using Npgsql;
 namespace BBT.Workflow.Data;
 
 /// <summary>
-/// The single InstanceData writer (architecture decision: immediate per-record persistence, no
-/// aggregate-side data mutation). Serializes concurrent writers with the per-instance PostgreSQL
+/// The single InstanceData writer (architecture decision: no aggregate-side data mutation). A transition hop's
+/// appends are buffered in memory and written as one version by the hop's flush (<see cref="WriteBufferAsync"/>);
+/// the short funnel (updateData, SubFlow output mapping, publish, creation) persists each append at once. Serializes concurrent writers with the per-instance PostgreSQL
 /// <c>FOR UPDATE</c> row lock and computes the ROW'S WHOLE IDENTITY under that lock from the
 /// authoritative head: <c>Version</c> = head version + strategy, <c>VersionNo</c> = the next
 /// ordinal WITHIN that Version line (1-based; each new semantic version restarts at 1), and
@@ -61,8 +62,9 @@ public sealed class InstanceDataWriteService(
     }
 
     /// <summary>
-    /// Serializes appends that arrive on the SAME DbContext concurrently. Parallel task
-    /// branches each get their own DI scope, but the ambient (AsyncLocal) UnitOfWork flows
+    /// Serializes direct appends that arrive on the SAME DbContext concurrently — the short funnel of an
+    /// <c>updateData</c> whose same-order tasks run on parallel branches (a hop's appends are buffered and never
+    /// get here). The branches each get their own DI scope, but the ambient (AsyncLocal) UnitOfWork flows
     /// into every branch and hands them all the same schema-bound context — and a Npgsql
     /// connection cannot run two commands at once (NpgsqlOperationInProgressException).
     /// Writers on different contexts are untouched; those serialize on the FOR UPDATE
@@ -71,109 +73,96 @@ public sealed class InstanceDataWriteService(
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<WorkflowDbContext, SemaphoreSlim>
         ContextGates = new();
 
-    // The striped per-instance gate (InstanceWriteGate) is taken BEFORE the context is even
-    // resolved: GetDbContextAsync itself can touch the shared connection (context/schema
-    // materialization in the ambient UnitOfWork), so two branches of the same instance must not
-    // enter it concurrently either ("A second operation was started on this context instance").
-    //
-    // It lives in InstanceWriteGate rather than here because this service is NOT the only writer
-    // of an instance's state: SubProcessTaskExecutor.CreateCorrelationAsync read-modify-writes the
-    // same parent aggregate from a parallel fan-out branch, and a per-item correlation write and
-    // this data append genuinely overlap. Both MUST take the same semaphore — a private gate array
-    // here would serialize this service against itself and against nothing else, and the collision
-    // would come straight back. Splitting it back into two arrays reintroduces the bug.
     /// <inheritdoc />
-    public Task<InstanceData?> AppendAsync(
+    public async Task<InstanceData?> AppendAsync(
         Instance instance,
         JsonData delta,
         VersionStrategy? versionStrategy,
         CancellationToken cancellationToken = default,
         Definitions.Workflow? workflow = null,
-        bool touchInstance = false) =>
-        AppendCoreWithAsync(instance, delta, versionStrategy, null, cancellationToken, workflow, touchInstance);
-
-    /// <inheritdoc />
-    public Task<InstanceData?> AppendWithAsync(
-        Instance instance,
-        JsonData delta,
-        VersionStrategy? versionStrategy,
-        Func<CancellationToken, Task> inSameTransaction,
-        CancellationToken cancellationToken = default,
-        Definitions.Workflow? workflow = null,
-        bool touchInstance = false) =>
-        AppendCoreWithAsync(instance, delta, versionStrategy, inSameTransaction, cancellationToken, workflow, touchInstance);
-
-    private async Task<InstanceData?> AppendCoreWithAsync(
-        Instance instance,
-        JsonData delta,
-        VersionStrategy? versionStrategy,
-        Func<CancellationToken, Task>? inSameTransaction,
-        CancellationToken cancellationToken,
-        Definitions.Workflow? workflow,
-        bool touchInstance)
+        bool touchInstance = false)
     {
-        // Before the gate: the master schema is loaded once (validation, x-encryption and x-storage all read it), and
-        // the x-storage offload runs here — no binding I/O under the instance gate or the row lock, and the buffered
-        // (history: none) path below never sees the bytes either.
+        // Before any gate: the master schema is loaded once (validation, x-encryption and x-storage all read it), and
+        // the x-storage offload runs here — no binding I/O under a gate or the row lock, and the buffered path below
+        // never sees the bytes either.
         var schema = await LoadSchemaAsync(workflow, cancellationToken);
         delta = await OffloadFilesAsync(instance, workflow, schema, delta, cancellationToken);
 
-        using var gate = await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken);
-
-        // A buffered (history: none) append writes nothing yet; the flush happens at the instance's
-        // Finish, SubFlow handoff or fault, whose own outcome stamps it.
+        // A transition hop's append writes nothing: it merges into the hop's in-memory data, serialized against the
+        // hop's other branches by the buffer itself — no DbContext, no shared gate. The hop's flush writes it.
         if (instance.DataBuffer is { } buffer)
         {
-            var buffered = await AppendBufferedAsync(instance, buffer, delta, versionStrategy, schema, cancellationToken);
-            if (inSameTransaction is not null)
-                await inSameTransaction(cancellationToken);
-            return buffered;
+            using var entered = await buffer.EnterAsync(cancellationToken);
+            return await AppendBufferedAsync(instance, buffer, delta, versionStrategy, schema, cancellationToken);
         }
 
+        // The short funnel (updateData, subflow output mapping) writes at once. The striped per-instance gate
+        // (InstanceWriteGate) is taken BEFORE the context is even resolved: same-order updateData tasks run on parallel
+        // branches that share the ambient unit of work's DbContext, and GetDbContextAsync itself can touch the shared
+        // connection. It is the gate SubProcessTaskExecutor's correlation write takes too — one gate, every writer.
+        using var gate = await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken);
         return await AppendCoreAsync(
-            instance, delta, versionStrategy, schema, cancellationToken,
-            afterPersist: inSameTransaction, touchInstance: touchInstance);
+            instance, delta, versionStrategy, schema, cancellationToken, touchInstance: touchInstance);
     }
 
     /// <inheritdoc />
-    public async Task<InstanceData?> FlushAsync(
+    public async Task<InstanceData?> WriteBufferAsync(
         Instance instance,
         Definitions.Workflow? workflow,
-        Func<CancellationToken, Task>? inSameTransaction = null,
         CancellationToken cancellationToken = default)
     {
         var buffer = instance.DataBuffer;
         if (buffer is null || !buffer.HasPendingChanges)
-        {
-            if (inSameTransaction is not null)
-                await inSameTransaction(cancellationToken);
             return null;
+
+        var context = await dbContextProvider.GetDbContextAsync();
+        if (context.Database.CurrentTransaction is null)
+        {
+            throw new InvalidOperationException(
+                "The hop's buffered data is written inside the hop flush's transaction; none is open.");
         }
 
         var schema = await LoadSchemaAsync(workflow, cancellationToken);
-        using var gate = await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken);
+        using var entered = await buffer.EnterAsync(cancellationToken);
         var baseVersion = buffer.BaseRow?.Version;
+        var baseId = buffer.BaseRow?.Id;
 
-        // The accumulated delta is merged onto the PERSISTED head, so encryption, hashing, sanitizing
-        // and validation run exactly as for a direct append; only the version is folded from the
-        // strategies the buffer accepted.
-        var row = await AppendCoreAsync(
-            instance,
-            buffer.AccumulatedDelta!,
-            VersionStrategy.None,
-            schema,
-            cancellationToken,
-            versionResolver: head =>
-            {
-                if (!string.Equals(head?.Version, baseVersion, StringComparison.Ordinal))
-                    logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
-                return buffer.ResolveVersion(head?.Version);
-            },
-            afterPersist: inSameTransaction);
+        // The accumulated delta is merged onto the head read under the row lock INSIDE the flush transaction, so
+        // encryption, hashing, sanitizing and validation run exactly as for a direct append; only the version is
+        // folded from the strategies the buffer accepted. A head that moved since the hop loaded its base (a
+        // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
+        return await RunLockedAsync(context, instance.Id, cancellationToken, head =>
+        {
+            if (head?.Id != baseId)
+                logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
 
-        buffer.MarkFlushed(row);
-        logger.InstanceDataBufferFlushed(instance.Id, row?.Version, row is not null);
-        return row;
+            return AppendLockedAsync(
+                context, instance, head, buffer.AccumulatedDelta!, VersionStrategy.None, schema,
+                versionResolver: h => buffer.ResolveVersion(h?.Version),
+                touchInstance: false,
+                acceptIntoAggregate: false,
+                cancellationToken);
+        });
+    }
+
+    /// <inheritdoc />
+    public async Task AcceptBufferWriteAsync(
+        Instance instance,
+        InstanceData? written,
+        CancellationToken cancellationToken = default)
+    {
+        var buffer = instance.DataBuffer;
+        if (buffer is null)
+            return;
+
+        if (written is not null)
+        {
+            var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
+            AcceptIntoAggregate(context, instance, written, demotedStaleLatest: true);
+        }
+
+        buffer.MarkFlushed(written);
+        logger.InstanceDataBufferFlushed(instance.Id, written?.Version, written is not null);
     }
 
     /// <inheritdoc />
@@ -305,23 +294,13 @@ public sealed class InstanceDataWriteService(
         VersionStrategy? versionStrategy,
         SchemaLoad schemaLoad,
         CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, string>? versionResolver = null,
-        Func<CancellationToken, Task>? afterPersist = null,
         bool touchInstance = false)
     {
         var context = await dbContextProvider.GetDbContextAsync();
 
-        return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
-        {
-            var row = await AppendLockedAsync(
-                context, instance, head, delta, versionStrategy, schemaLoad, versionResolver, touchInstance, cancellationToken);
-
-            // Runs inside the row-lock transaction, so a flush and the caller's own save commit together.
-            if (afterPersist is not null)
-                await afterPersist(cancellationToken);
-
-            return row;
-        });
+        return await RunLockedAsync(context, instance.Id, cancellationToken, head => AppendLockedAsync(
+            context, instance, head, delta, versionStrategy, schemaLoad,
+            versionResolver: null, touchInstance, acceptIntoAggregate: true, cancellationToken));
     }
 
     private async Task<InstanceData?> AppendLockedAsync(
@@ -333,6 +312,7 @@ public sealed class InstanceDataWriteService(
         SchemaLoad schemaLoad,
         Func<InstanceDataHeadRow?, string>? versionResolver,
         bool touchInstance,
+        bool acceptIntoAggregate,
         CancellationToken cancellationToken)
     {
         var schema = ResolveSchema(schemaLoad, head);
@@ -388,6 +368,8 @@ public sealed class InstanceDataWriteService(
         };
 
         await PersistAsync(context, instance, row, demoteStaleLatest: head is not null, touchInstance, cancellationToken);
+        if (acceptIntoAggregate)
+            AcceptIntoAggregate(context, instance, row, demotedStaleLatest: head is not null);
         return row;
     }
 
@@ -464,6 +446,7 @@ public sealed class InstanceDataWriteService(
 
             await PersistAsync(
                 context, instance, row, demoteStaleLatest: takesLatest && head is not null, touchInstance: false, cancellationToken);
+            AcceptIntoAggregate(context, instance, row, demotedStaleLatest: takesLatest && head is not null);
             return row;
         });
 
@@ -721,17 +704,14 @@ public sealed class InstanceDataWriteService(
 
     /// <summary>
     /// Demotes the stale latest row when needed and inserts the new row DIRECTLY (never via the
-    /// aggregate navigation) — the two statements pipelined in ONE round-trip, executed in order —
-    /// then attaches the row to the context as already persisted and refreshes the caller's
-    /// aggregate in-memory state.
+    /// aggregate navigation) — the two statements pipelined in ONE round-trip, executed in order.
+    /// The caller takes the row into its aggregate (<see cref="AcceptIntoAggregate"/>): a direct append at
+    /// once, the hop flush after its commit.
     /// <para>
     /// The INSERT is written by hand rather than through <c>SaveChangesAsync</c> so it can share
     /// the round-trip with the demote; the column list is the entity's whole mapping
     /// (<c>InstancesModelCreatingExtensions</c>: no audit or concurrency columns), and the
-    /// Testcontainers suite reads every row back through EF. The row is attached as
-    /// <c>Unchanged</c> afterwards for the same reason <c>Add</c> + save used to leave it tracked:
-    /// when the aggregate is tracked in THIS context, relationship fixup must see the row as
-    /// persisted, or the next save would try to insert it again.
+    /// Testcontainers suite reads every row back through EF.
     /// </para>
     /// <para>
     /// With <paramref name="touchInstance"/> (updateData only, see
@@ -797,6 +777,17 @@ public sealed class InstanceDataWriteService(
         if (demote is { RecordsAffected: > 0 })
             logger.InstanceDataStaleLatestDemoted(row.InstanceId, row.VersionNo);
 
+        if (touchInstance)
+            AcknowledgeModifiedAt(context, instance, row.EnteredAt);
+    }
+
+    /// <summary>
+    /// Takes a row this service wrote by hand into the caller's aggregate. A direct append does it right after the
+    /// insert; the hop flush only after its transaction committed (<see cref="AcceptBufferWriteAsync"/>), so a flush
+    /// that rolls back leaves the aggregate and its buffer as they were and can be written again.
+    /// </summary>
+    private static void AcceptIntoAggregate(WorkflowDbContext context, Instance instance, InstanceData row, bool demotedStaleLatest)
+    {
         // Persisted by hand, so tell the tracker so: Unchanged, never Added. When the aggregate is
         // tracked in THIS context, relationship fixup attaches the row to its collection from here —
         // AcceptPersistedData is Id-idempotent.
@@ -805,14 +796,11 @@ public sealed class InstanceDataWriteService(
 
         // AcceptPersistedData also flips the previous latest row's IsLatest in memory. When that row
         // is tracked (an aggregate loaded with its data), the tracker now sees a modification the
-        // demote above has ALREADY written, and the next SaveChanges on this context would emit a
+        // demote has ALREADY written, and the next SaveChanges on this context would emit a
         // second, redundant `UPDATE InstancesData SET IsLatest = false WHERE Id = …` — one more
-        // autocommit per hop (measured: once per start). Tell the tracker the column is in sync.
-        if (demoteStaleLatest)
+        // write per hop (measured: once per start). Tell the tracker the column is in sync.
+        if (demotedStaleLatest)
             AcknowledgeDemotedRows(context, row);
-
-        if (touchInstance)
-            AcknowledgeModifiedAt(context, instance, row.EnteredAt);
     }
 
     /// <summary>

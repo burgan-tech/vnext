@@ -17,7 +17,7 @@ internal static class HopCommitterTestDoubles
     {
         var committer = Substitute.For<IHopCommitter>();
         committer
-            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
             .Returns(call => call.Arg<Func<CancellationToken, Task>>()(call.Arg<CancellationToken>()));
         return committer;
     }

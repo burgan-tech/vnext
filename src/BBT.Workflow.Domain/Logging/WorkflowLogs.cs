@@ -5177,8 +5177,8 @@ public static partial class WorkflowLogs
         string flow);
 
     /// <summary>
-    /// Logs a data append that was merged into the in-memory buffer of a <c>history: none</c> instance
-    /// instead of being persisted (vnext#1006).
+    /// Logs a data append that was merged into the hop's in-memory buffer instead of being persisted; the hop's
+    /// flush writes it.
     /// </summary>
     [LoggerMessage(
         EventId = 20477,
@@ -5190,11 +5190,12 @@ public static partial class WorkflowLogs
         string version);
 
     /// <summary>
-    /// Logs the single write of a <c>history: none</c> instance's buffered data (vnext#1006).
+    /// Logs the write of a hop's buffered data — one version per hop (a <c>history: none</c> stage: one per stage).
+    /// Debug: it fires on every hop that changed data.
     /// </summary>
     [LoggerMessage(
         EventId = 20478,
-        Level = LogLevel.Information,
+        Level = LogLevel.Debug,
         Message = "Instance data buffer flushed. InstanceId={InstanceId}, Version={Version}, Persisted={Persisted}")]
     public static partial void InstanceDataBufferFlushed(
         this ILogger logger,
@@ -5203,8 +5204,9 @@ public static partial class WorkflowLogs
         bool persisted);
 
     /// <summary>
-    /// Logs that the persisted data head moved since the buffer was attached (for example a SubFlow
-    /// output mapping wrote in between); the buffered delta is re-based onto the persisted head.
+    /// Logs that the persisted data head moved since the hop loaded its data (a concurrent <c>updateData</c>, a
+    /// SubFlow output mapping): detected under the row lock inside the flush, the hop's delta is re-based onto the
+    /// persisted head instead of overwriting it.
     /// </summary>
     [LoggerMessage(
         EventId = 20479,
@@ -5215,19 +5217,6 @@ public static partial class WorkflowLogs
         Guid instanceId,
         string? baseVersion,
         string? headVersion);
-
-    /// <summary>
-    /// Logs a best-effort buffer flush that failed on the fault path. The fault still proceeds; the
-    /// buffered data is lost (accepted for <c>history: none</c>, vnext#1006).
-    /// </summary>
-    [LoggerMessage(
-        EventId = 20480,
-        Level = LogLevel.Error,
-        Message = "Instance data buffer flush failed on the fault path; the fault proceeds without it. InstanceId={InstanceId}")]
-    public static partial void InstanceDataBufferFlushFailed(
-        this ILogger logger,
-        Exception exception,
-        Guid instanceId);
 
     /// <summary>
     /// Logs that a <c>history: none</c> stage came to rest at a non-Finish state and is faulted (vnext#1006).
