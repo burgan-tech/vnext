@@ -19,22 +19,22 @@ load unrelated state or make policy decisions that belong to profile resolution.
 | 5 | Preflight | Cancel/exit detection and already-completed guard. |
 | 10 | Forward to active subflow | Queue a post-commit forward to an active subflow when the transition reaches the pipeline. Normally the [transition proxy](subflow-transition-proxy.md) has already forwarded it before the pipeline; this step covers the proxy-declined race and legacy jobs. Does not forward `updateData` or a parent shared transition available in the current state. |
 | 19 | Set Busy | Mark the instance Busy during transition execution. |
-| 20 | Create transition | Persist the transition attempt and duplicate guard. |
+| 20 | Create transition | Create the transition record (staged on the hop's change set) and run the duplicate-key guard. |
 | 21 | Parent update-data data-only | When a parent has an open SubFlow correlation, persist update data and skip state lifecycle/epilogue. |
 | 25 | Resource lock | Acquire, release, or extend business resource locks. |
 | 30 | OnExecute | Run transition tasks before leaving the state. |
 | 38 | Apply timeout state | Apply timeout target into context before exit. |
 | 39 | Cancel scheduled jobs | Cancel timer jobs for the leaving state. |
 | 40 | OnExit | Run leaving-state tasks. |
-| 50 | Change state | Persist current/effective state changes. |
+| 50 | Change state | Change current/effective state on the tracked instance (written by the hop flush). |
 | 60 | OnEntry | Run target-state tasks. |
-| 70 | SubFlow | Create correlation and enqueue subflow start work. |
+| 70 | SubFlow | Add the correlation (written by the hop flush) and enqueue subflow start work. |
 | 75 | Long-poll termination | Pause after state entry and arm an acknowledgment fallback job when configured. |
 | 79 | Clear busy on resume | Clear parent Busy state on subflow resume path. |
 | 80 | Auto | Evaluate automatic transitions and request the next transition. |
 | 90 | Schedule | Enqueue scheduled transitions. Skipped when Auto already selected a next transition. |
-| 100 | Finish | Complete or cancel terminal instances. |
-| 110 | Finalize | Complete transition record and clear script cache. |
+| 100 | Finish | Complete or cancel terminal instances (in memory; written by the hop flush). |
+| 110 | Finalize | Complete the transition record in memory and clear script cache. |
 | 112 | Resolve available | Resolve deferred Active status. |
 
 There is no step at order 9 (`HandleUpdateDataPreflightStep` was removed). Parent `updateData`
@@ -109,9 +109,9 @@ means "no state change" in only one of them:
 
 - **Start** — `InstanceCommandAppService` pre-positions a new instance into the initial state at
   creation, before dispatching the start transition. The state still needs entering.
-- **Retry after a partial commit** — `ChangeStateStep` persists with `saveChanges`, so a transition
-  faulting in OnEntry leaves the instance committed in the target state; the retry exists to redo
-  exactly that step.
+- **Retry after a partial commit** — a failing hop is flushed before the fault is written (an OnEntry
+  task failure saves together with its incident), so a transition faulting in OnEntry leaves the
+  instance committed in the target state; the retry exists to redo exactly that step.
 - **A genuine self-loop** (`from: A, target: A`) — the one case where it does mean unchanged. Authors
   wanting the no-state-change semantics use `$self`; naming a state reads as "enter that state".
 
@@ -191,7 +191,9 @@ automatic continuation. For an async client request, only the initial accepted t
 `flow.transition` job; that job awaits the whole uninterrupted auto-chain.
 
 Inside one uninterrupted pipeline/UoW, later hops use the previous hop's tracked `Instance` and
-resolved `Workflow` through `TransitionContextFactory.CreateFromPreloaded`. State/transition
+resolved `Workflow` through `TransitionContextFactory.CreateFromPreloaded`. Each hop is flushed before the
+next one starts (see [Hop flush](#hop-flush)); the flush does not end the reuse, because it runs on the
+same DbContext and leaves the aggregate tracked with its committed values as the new baseline. State/transition
 resolution, policy validation, profile resolution and step execution still happen for every hop.
 Temporary context state (`Directives`, `Items`, `Cache`) is rebuilt per hop.
 
@@ -201,6 +203,48 @@ authoritative instance load. Subflow start and forward therefore never receive t
 parent aggregate. See [Inline Auto-Chain Context Reuse](inline-chain-context-reuse.md) and
 [Subflow Execution](subflow-execution.md).
 
+## Hop flush
+
+A hop has one writer. Lifecycle steps mutate the change-tracked instance and the transition record;
+`IHopCommitter` (`HopCommitter`) writes everything the hop changed on the flow's unit of work in **one**
+`SaveChanges` — one database transaction, its commands batched — when the hop ends. No transaction is
+open while the hop runs its tasks: the physical transaction is the flush itself. The Busy flag taken at
+admission, not a database lock, keeps a second writer out of the hop.
+
+`TransitionPipeline.RunChainAsync` flushes at exactly one point per hop:
+
+| Hop ends with | Flush |
+| --- | --- |
+| an automatic continuation | `CommitAsync`, before the next hop's context is built on the same instance |
+| a post-commit handoff (SubFlow start, forward) | `CommitAsync`, before the runner hands the work off |
+| a rest point | `CommitAtRestAsync`: one transaction that runs the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) and then the save; the state notification job is armed after it commits |
+| a failure that faults | `CommitAsync` best effort, before the fault reloads the instance in its own unit of work |
+| a rejection (`onConflict: reject`) | none — the change set is discarded |
+
+What the flush sends for an ordinary hop: the instance `UPDATE` (changed columns only, `ModifiedAt`
+stamped by the flush), the transition record `INSERT` — once, already completed by
+`FinalizeTransitionStep` — and any other row the hop tracked (a SubFlow correlation, incidents). At a
+rest point the release CAS runs first in the same transaction. A column another unit of work wrote
+set-based during the hop (a sub-state or effective-status projection) is not overwritten unless this hop
+changed it too. A lost release CAS writes no status: the run's pending status change is dropped, so the
+winner's status stands.
+
+Still committed **mid-hop**, deliberately, until later phases of the single-commit-hop plan move them
+into the flush:
+
+- the transition record before the hop's first task or agent tool call runs (`TaskJournalAnchor`, used by
+  the three task steps and `RunAgentStep`): the task journal
+  (`InstanceTasks`) commits in units of its own and references the record by foreign key. A hop with
+  tasks therefore writes the record as `INSERT` before the tasks and one `UPDATE` in its flush;
+- task output data and the task journal (`InstanceDataWriteService`, task persistence);
+- a task step's failure save that commits the incident before the fault path runs;
+- job rows (`InstanceJobs`) and the `history: none` buffer flush;
+- the SubProcess correlation written by `SubProcessTaskExecutor`.
+
+The outbox rows are **not** part of the flush: they live in `MessagingDbContext` (`sys_queues`), a
+different DbContext, and are still staged by `TransitionRunner` after the chain, in a commit of their own.
+State and its outbox events are therefore not yet atomic.
+
 ## Failure Modes
 
 - Validation failure prevents the pipeline from starting.
@@ -208,8 +252,12 @@ parent aggregate. See [Inline Auto-Chain Context Reuse](inline-chain-context-reu
 - Unhandled pipeline errors mark the instance Faulted and add an incident when needed.
 - Post-commit failure can fault the instance if it returns a fault request.
 - Chain depth is capped to prevent infinite automatic transition loops.
-- A process crash during an inline auto-chain rolls back the current UoW; the initial Dapr job is
-  retried for async entry. There is no per-automatic-hop Scheduler checkpoint.
+- A process crash during an inline auto-chain keeps every hop that already flushed: the hop's unit of
+  work is not transactional, each hop is its own commit. The hop in progress has written nothing of
+  its own, except the mid-hop commits listed under [Hop flush](#hop-flush). The initial Dapr job is
+  retried for async entry; there is no per-automatic-hop Scheduler checkpoint.
+- A hop whose flush fails is a hop failure: the instance is faulted against its last committed state,
+  never left Busy with nothing written.
 
 ## Observability
 

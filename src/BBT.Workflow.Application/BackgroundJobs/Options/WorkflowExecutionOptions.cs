@@ -77,7 +77,7 @@ public sealed class WorkflowExecutionOptions
     public InstanceDataWriteOptions InstanceDataWrite { get; set; } = new();
 
     /// <summary>
-    /// How the pipeline's bookkeeping rows (task journal, transition record) are committed. See
+    /// How the pipeline's bookkeeping rows (the task journal) are committed. See
     /// <see cref="BookkeepingWriteOptions"/>.
     /// </summary>
     public BookkeepingWriteOptions Bookkeeping { get; set; } = new();
@@ -163,8 +163,8 @@ public sealed class TransitionJobFailurePolicyOptions
 
 /// <summary>
 /// Commit policy of the pipeline's bookkeeping writes — the task journal row
-/// (<c>InstanceTasks</c>) and the transition record (<c>InstanceTransitions</c> insert and
-/// completion). Section <c>WorkflowExecution:Bookkeeping</c>.
+/// (<c>InstanceTasks</c>). The transition record is written by the hop's flush and is not affected.
+/// Section <c>WorkflowExecution:Bookkeeping</c>.
 /// <para>
 /// The hop's unit of work is not transactional, so every one of these writes is its own
 /// autocommit transaction and pays a WAL fsync. Measured on digital-investment under 14 starts/s:
@@ -179,7 +179,7 @@ public sealed class BookkeepingWriteOptions
     /// <c>synchronous_commit = off</c> (PostgreSQL asynchronous commit): the row is visible at
     /// once but its WAL is flushed by the WAL writer (<c>wal_writer_delay</c>, 200 ms default) or by
     /// the next synchronous commit on the connection, so a database crash can lose the last few
-    /// hundred milliseconds of journal / transition-record rows — never instance state or data.
+    /// hundred milliseconds of journal rows — never instance state, data or the transition record.
     /// Retry re-executes a task whose journal row is missing; its data append then dedups.
     /// <para>
     /// Cost model: the wrapper is BEGIN + SET LOCAL + write + COMMIT (four round-trips) with no

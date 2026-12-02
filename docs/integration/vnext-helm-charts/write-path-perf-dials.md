@@ -25,8 +25,9 @@ behaviour or improve it without configuration:
    (`WorkflowExecution:SubItemTerminalLockRetry`). No chart change unless an environment overrides it.
 3. **InstanceData append** runs in two database round-trips instead of six. No configuration.
 4. **Bookkeeping commits**: the task journal is written once per task; a new, default-off switch
-   `WorkflowExecution:Bookkeeping:AsynchronousCommit` lets the journal and transition-record writes
-   commit with `synchronous_commit = off`.
+   `WorkflowExecution:Bookkeeping:AsynchronousCommit` lets the journal writes commit with
+   `synchronous_commit = off`. The transition record is written by the hop's single flush and is not
+   affected (docs/architecture/workflow-execution-pipeline.md § Hop flush).
 
 Source of truth: `vnext-meta/unreleased/http-client-pool-and-terminal-lock-wait.json`,
 `instance-data-append-pipelining.json`, `bookkeeping-commits.json`; `docs/runtime/task-invocation-routing.md`.

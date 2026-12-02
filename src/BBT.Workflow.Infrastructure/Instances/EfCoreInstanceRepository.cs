@@ -673,6 +673,10 @@ public sealed class EfCoreInstanceRepository(
         if (!await TryTransitionStatusAsync(
                 instance.Id, InstanceStatus.Busy, InstanceStatus.Active, cancellationToken, effectiveStatus))
         {
+            // Lost: the row is no longer Busy, so its status belongs to whoever changed it. A status the run
+            // still carries as a pending change — Busy mirrored from an admission that flipped the row in
+            // another unit of work — must not reach the row through the save that closes the hop.
+            await AlignStatusBaselineAsync(instance);
             return false;
         }
 
@@ -767,6 +771,14 @@ public sealed class EfCoreInstanceRepository(
         }
 
         var status = entry.Property(nameof(Instance.Status));
+
+        // AcceptPersistedBusyAsync leaves Status modified on purpose while the caller's ModifiedBy stamp is
+        // pending: the next save is the write the audit interceptor stamps. Aligning Status here would drop
+        // that write when nothing else of the row changed — a start that rests in its initial state then
+        // ends with no UPDATE and an empty modifiedBy. Keep a write for the stamp: ModifiedAt, which the
+        // CAS has just set anyway.
+        var keepsAuditWrite = status.IsModified && WouldStampModificationAudit(entry);
+
         status.OriginalValue = instance.Status;
         status.IsModified = false;
 
@@ -775,6 +787,9 @@ public sealed class EfCoreInstanceRepository(
         var effectiveStatus = entry.Property(nameof(Instance.EffectiveStatus));
         effectiveStatus.OriginalValue = instance.EffectiveStatus;
         effectiveStatus.IsModified = false;
+
+        if (keepsAuditWrite)
+            entry.Property(nameof(Instance.ModifiedAt)).IsModified = true;
     }
 
     /// <inheritdoc />

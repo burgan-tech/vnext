@@ -1478,18 +1478,14 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// and stamps nothing; the caller decides which write of its hop carries that hop's stamp.
     /// </summary>
     /// <param name="state">The state entered; may be the current one (a <c>$self</c> transition).</param>
-    /// <param name="markModified">
-    /// <c>false</c> leaves the stamp to a later write of the same hop even when the state moves — a Finish
-    /// save deferred to the completion, which stamps it.
-    /// </param>
     /// <returns><c>true</c> when the state moved.</returns>
-    public bool ChangeState(State state, bool markModified = true)
+    public bool ChangeState(State state)
     {
         var previousState = GetCurrentState;
         var moved = !string.Equals(previousState, state.Key, StringComparison.Ordinal);
         SetState(state.Key);
 
-        if (markModified && moved)
+        if (moved)
             MarkModified();
 
         CurrentStateType = state.StateType;

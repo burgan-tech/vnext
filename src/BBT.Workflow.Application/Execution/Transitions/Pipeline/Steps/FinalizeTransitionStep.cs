@@ -7,44 +7,38 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 
 /// <summary>
 /// Pipeline step that finalizes the transition execution.
-/// Updates the transition record and performs cleanup operations.
+/// Completes the hop's transition record in memory — the hop's flush writes it, so the record reaches
+/// the database once, complete, or as one UPDATE beside the instance when a task step had to write it
+/// earlier — and performs cleanup operations.
 /// </summary>
-public sealed class FinalizeTransitionStep(
-    IInstanceTransitionRepository instanceTransitionRepository,
-    Persistence.IBookkeepingWriter? bookkeepingWriter = null) : ITransitionStep
+public sealed class FinalizeTransitionStep : ITransitionStep
 {
     /// <inheritdoc />
     public int Order => LifecycleOrder.Finalize;
 
     /// <inheritdoc />
-    public async Task<Result<StepOutcome>> ExecuteAsync(TransitionExecutionContext context,
+    public Task<Result<StepOutcome>> ExecuteAsync(TransitionExecutionContext context,
         CancellationToken cancellationToken)
     {
-        
-        var recordId = GetTransitionRecordId(context);
-
-        // history: none (vnext#1006): the record was never persisted, so there is nothing to complete.
-        if (recordId != Guid.Empty && !context.Workflow.SuppressesHistory)
+        // history: none (vnext#1006): the record is never persisted, so there is nothing to complete.
+        // A SubFlow resume carries no record of its own (CreateTransitionRecordStep is skipped).
+        if (!context.Workflow.SuppressesHistory &&
+            context.Items.TryGetValue(WellKnownItems.InstanceTransition, out var value) &&
+            value is InstanceTransition transition)
         {
-            // Prefer the record created/reused earlier in this pipeline. Resume and recovery
-            // paths may not carry it, so retain the repository read as a fallback.
-            await Result.Ok(recordId)
-                .BindAsync(id => ResolveTransitionRecordAsync(context, id, cancellationToken))
-                .Tap(transition => transition?.Completed(
-                    context.Instance.GetCurrentState,
-                    context.Instance.EffectiveState,
-                    context.Instance.EffectiveStateType,
-                    context.Instance.EffectiveStateSubType,
-                    context.Instance.Stage))
-                .Tap(transition => RecordDurationMetricIfAvailable(context, transition))
-                .TapAsync(transition => UpdateTransitionIfExistsAsync(transition, cancellationToken));
+            transition.Completed(
+                context.Instance.GetCurrentState,
+                context.Instance.EffectiveState,
+                context.Instance.EffectiveStateType,
+                context.Instance.EffectiveStateSubType,
+                context.Instance.Stage);
         }
 
         ResolveIncidentOnSuccessfulErrorBoundaryTransition(context);
 
         PerformCleanup(context);
 
-        return Result<StepOutcome>.Ok(StepOutcome.Continue());
+        return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
     }
 
     /// <summary>
@@ -68,66 +62,6 @@ public sealed class FinalizeTransitionStep(
             return;
 
         context.Instance.ResolveOpenIncidents();
-    }
-
-    /// <summary>
-    /// Gets the transition record ID from context items.
-    /// </summary>
-    private static Guid GetTransitionRecordId(TransitionExecutionContext context)
-    {
-        return context.Items.TryGetValue(WellKnownItems.TransitionRecordId, out var record) && record is Guid recordId
-            ? recordId
-            : Guid.Empty;
-    }
-
-    /// <summary>
-    /// Resolves the transition record already carried by the pipeline, falling back to a
-    /// read-only repository lookup for resume/recovery paths that only carry its identifier.
-    /// </summary>
-    private async Task<Result<InstanceTransition?>> ResolveTransitionRecordAsync(
-        TransitionExecutionContext context,
-        Guid recordId,
-        CancellationToken cancellationToken)
-    {
-        if (context.Items.TryGetValue(WellKnownItems.InstanceTransition, out var value)
-            && value is InstanceTransition carriedTransition
-            && carriedTransition.Id == recordId)
-        {
-            return Result<InstanceTransition?>.Ok(carriedTransition);
-        }
-
-        // Read-only on purpose: Completed() below only computes the values UpdateCompletedAsync
-        // writes set-based. A tracked load made the ambient UoW's later flush rewrite the same
-        // row a second time on every transition.
-        var loadedTransition = await instanceTransitionRepository.FindAsReadOnlyAsync(recordId, cancellationToken);
-        return Result<InstanceTransition?>.Ok(loadedTransition);
-    }
-
-    /// <summary>
-    /// Records duration metric if available.
-    /// </summary>
-    private void RecordDurationMetricIfAvailable(TransitionExecutionContext context, InstanceTransition? transition)
-    {
-        if (transition?.Duration.HasValue == true)
-        {
-        }
-    }
-
-    /// <summary>
-    /// Updates transition record if it exists.
-    /// </summary>
-    private async Task UpdateTransitionIfExistsAsync(InstanceTransition? transition, CancellationToken cancellationToken)
-    {
-        if (transition == null)
-            return;
-
-        // Bookkeeping: may commit asynchronously under WorkflowExecution:Bookkeeping — see
-        // BookkeepingWriteOptions. The instance's own state and status writes are not affected.
-        if (bookkeepingWriter is null)
-            await instanceTransitionRepository.UpdateCompletedAsync(transition, cancellationToken);
-        else
-            await bookkeepingWriter.RunAsync(
-                ct => instanceTransitionRepository.UpdateCompletedAsync(transition, ct), cancellationToken);
     }
 
     /// <summary>

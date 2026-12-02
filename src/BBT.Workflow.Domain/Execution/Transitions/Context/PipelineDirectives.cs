@@ -233,6 +233,12 @@ public sealed class PipelineDirectives
     public void RecordActivation(ActivationVerdict verdict) => Activation = verdict;
 
     /// <summary>
+    /// Drops a verdict whose settlement never committed (the hop's flush failed after it was recorded):
+    /// the fault that follows closes the episode instead.
+    /// </summary>
+    public void DiscardActivation() => Activation = null;
+
+    /// <summary>
     /// True once the Enqueue continuation strategy has durably handed the chain to a follow-up job.
     /// The settlement reads it to know the episode has NOT reached its rest point even though this
     /// hop has nothing left to run in-process.

@@ -9,6 +9,7 @@ using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution;
 using BBT.Workflow.Execution.ErrorHandling;
+using BBT.Workflow.Execution.Persistence;
 using BBT.Workflow.Execution.Pipeline;
 using BBT.Workflow.Execution.Pipeline.Steps;
 using BBT.Workflow.Instances;
@@ -45,6 +46,7 @@ public sealed class TaskStepIncidentPersistenceTests
 
     private readonly IInstanceRepository _instanceRepository = Substitute.For<IInstanceRepository>();
     private readonly ITaskCoordinatorExtended _taskCoordinator = Substitute.For<ITaskCoordinatorExtended>();
+    private readonly IHopCommitter _hopCommitter = Substitute.For<IHopCommitter>();
     private readonly RunOnExecuteTasksStep _step;
 
     /// <summary>Incidents pending on the aggregate at the moment the step called UpdateAsync.</summary>
@@ -66,6 +68,7 @@ public sealed class TaskStepIncidentPersistenceTests
             Substitute.For<IScriptContextFactory>(),
             _instanceRepository,
             Substitute.For<IInstanceTaskRepository>(),
+            _hopCommitter,
             Substitute.For<IRuntimeInfoProvider>(),
             Substitute.For<ILogger<RunOnExecuteTasksStep>>());
     }
@@ -176,6 +179,56 @@ public sealed class TaskStepIncidentPersistenceTests
         result.IsSuccess.ShouldBeTrue();
         result.Value!.SkipToOrder.ShouldBeNull();
         instance.HasActiveIncident.ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// The success path writes nothing itself: the script's changes stay on the tracked aggregate and ride
+    /// the hop's single flush (<see cref="IHopCommitter"/>).
+    /// </summary>
+    [Fact]
+    public async Task A_successful_task_step_leaves_the_write_to_the_hop_flush()
+    {
+        var context = CreateContext(out _);
+        ArrangeTaskOutcome(TasksExecutionResult.Success());
+
+        var result = await _step.ExecuteAsync(context, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        _pendingAtSave.ShouldBeEmpty();
+        await _hopCommitter.DidNotReceive().CommitAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// The task journal commits its rows on its own and references the transition record by foreign key, so
+    /// the record must be in the database before the first task runs.
+    /// </summary>
+    [Fact]
+    public async Task The_transition_record_is_made_persistent_before_the_first_task_runs()
+    {
+        var context = CreateContext(out var instance);
+        var record = InstanceTransition.Create(
+            Guid.NewGuid(), instance.Id, context.TransitionKey, "state1", TriggerType.Manual,
+            new JsonData("{}"), new JsonData("{}"));
+        context.Items[WellKnownItems.InstanceTransition] = record;
+        context.Items[WellKnownItems.TransitionRecordId] = record.Id;
+        ArrangeTaskOutcome(TasksExecutionResult.Success());
+
+        (await _step.ExecuteAsync(context, CancellationToken.None)).IsSuccess.ShouldBeTrue();
+
+        Received.InOrder(() =>
+        {
+            _hopCommitter.EnsureRecordPersistedAsync(record, instance, Arg.Any<CancellationToken>());
+            _taskCoordinator.ExecuteWithDetailsAsync(
+                Arg.Any<IEnumerable<OnExecuteTask>>(),
+                record.Id,
+                Arg.Any<TaskTrigger>(),
+                Arg.Any<TaskExecutionOrigin>(),
+                Arg.Any<ScriptContext>(),
+                Arg.Any<IEnumerable<string>>(),
+                Arg.Any<bool>(),
+                Arg.Any<Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>?>(),
+                Arg.Any<CancellationToken>());
+        });
     }
 
     private void ArrangeTaskOutcome(TasksExecutionResult outcome)

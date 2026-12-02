@@ -1,12 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.Guids;
 using BBT.Aether.Results;
-using BBT.Workflow.Application.Tests.Telemetry;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution;
 using BBT.Workflow.Execution.Pipeline.Steps;
@@ -77,7 +75,8 @@ public class CreateTransitionRecordStepRetryTests
         await _transitionRepository.DidNotReceiveWithAnyArgs().FindAsync(Arg.Any<Guid>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
         await _transitionRepository.DidNotReceiveWithAnyArgs().InsertAsync(default!, default, default);
         await _transitionRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
-        await _instanceRepository.Received(1).UpdateAsync(context.Instance, true, Arg.Any<CancellationToken>());
+        // The instance's own field changes ride the hop's flush; the step writes nothing.
+        await _instanceRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
     [Fact]
@@ -97,8 +96,8 @@ public class CreateTransitionRecordStepRetryTests
         context.Items["TransitionRecordId"].ShouldBe(original.Id);
         await _transitionRepository.DidNotReceive()
             .InsertAsync(Arg.Any<InstanceTransition>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
-        await _transitionRepository.Received(1)
-            .UpdateAsync(original, true, Arg.Any<CancellationToken>());
+        // The reused record is tracked by the lookup; its completion rides the hop's flush.
+        await _transitionRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
     [Fact]
@@ -124,27 +123,14 @@ public class CreateTransitionRecordStepRetryTests
         var result = await _step.ExecuteAsync(context, CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
+        // Staged on the hop's change set, not saved: the hop's flush inserts it once, complete.
         await _transitionRepository.Received(1)
-            .InsertAsync(Arg.Any<InstanceTransition>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+            .InsertAsync(Arg.Any<InstanceTransition>(), false, Arg.Any<CancellationToken>());
+        await _transitionRepository.DidNotReceive()
+            .InsertAsync(Arg.Any<InstanceTransition>(), true, Arg.Any<CancellationToken>());
         await _transitionRepository.DidNotReceive()
             .FindAsync(Arg.Any<Guid>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task ExecuteAsync_PersistWork_IsOwnedByTransitionRecordPersistSpan()
-    {
-        using var spans = new TraceSpanCollector("BBT.Workflow.Pipeline");
-        var root = spans.Root;
-
-        var result = await _step.ExecuteAsync(CreateContext(), CancellationToken.None);
-
-        result.IsSuccess.ShouldBeTrue();
-        var span = spans.Spans.Single(a =>
-            a.TraceId == root.TraceId && a.DisplayName == "TransitionRecord.Persist");
-        span.ParentId.ShouldBe(root.Id);
-        span.GetTagItem(TelemetryConstants.TagNames.SpanCategory)
-            .ShouldBe(TelemetryConstants.SpanCategories.Business);
-        span.GetTagItem(TelemetryConstants.TagNames.TransitionKey).ShouldBe("test-transition");
+        await _instanceRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
     private static TransitionExecutionContext CreateContext()

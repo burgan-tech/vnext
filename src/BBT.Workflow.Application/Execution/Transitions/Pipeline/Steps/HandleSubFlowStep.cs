@@ -109,7 +109,7 @@ public sealed class HandleSubFlowStep(
     }
 
     /// <summary>
-    /// Executes the SubFlow operations: creates correlation, updates instance, and enqueues post-commit job.
+    /// Executes the SubFlow operations: adds the correlation to the instance (the hop's flush writes it) and enqueues the post-commit job.
     /// The actual subflow start happens after the lock is released via the post-commit handler.
     /// </summary>
     private async Task ExecuteSubFlowOperationsAsync(
@@ -121,7 +121,8 @@ public sealed class HandleSubFlowStep(
 
         // history: none (vnext#1006): the handoff ends this stage, and the child's input mapping,
         // the output mapping and the resume all read the parent from the database — so the buffered
-        // data is written here, in one transaction with the correlation.
+        // data is written here, in one transaction with the correlation. Otherwise the correlation
+        // rides the hop's flush, which lands before the runner starts the child post-commit.
         if (context.Instance.IsDataBuffered && instanceDataWriteService is not null)
         {
             await instanceDataWriteService.FlushAsync(
@@ -129,10 +130,6 @@ public sealed class HandleSubFlowStep(
                 context.Workflow,
                 ct => instanceRepository.UpdateAsync(context.Instance, true, ct),
                 cancellationToken);
-        }
-        else
-        {
-            await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
         }
 
         // Enqueue post-commit job - actual subflow start happens after lock release

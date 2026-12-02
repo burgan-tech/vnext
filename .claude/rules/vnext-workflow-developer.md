@@ -25,15 +25,15 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 |-------|------|----------------|
 | 5 | HandleCancelPreflightStep | Detect cancel/exit; short-circuit if instance already completed |
 | 10 | ForwardToActiveSubflowStep | Queue post-commit forward to active subflow (normally the transition proxy already did); skip epilogue. Does not forward `updateData` or an available parent shared transition. |
-| 19 | SetBusyStep | Set instance status to Busy and persist |
-| 20 | CreateTransitionRecordStep | Create transition record; duplicate key guard |
+| 19 | SetBusyStep | Mirror admission's Busy onto the run's copy; CAS Active→Busy only as a safety net |
+| 20 | CreateTransitionRecordStep | Stage the transition record (hop flush inserts it); duplicate key guard |
 | 21 | HandleUpdateDataDataOnlyStep | Parent with active SubFlow: persist update data and skip lifecycle/epilogue |
 | 25 | ResourceLockStep | Acquire/release/extend resource locks via script |
 | 30 | RunOnExecuteTasksStep | Run transition OnExecute tasks |
 | 38 | ApplyTimeoutStateStep | Apply timeout target into context before exit |
 | 39 | CancelScheduledJobsStep | Cancel scheduled jobs for current state |
 | 40 | RunOnExitTasksStep | Run leaving-state OnExit tasks |
-| 50 | ChangeStateStep | Persist state change |
+| 50 | ChangeStateStep | Change state in memory (hop flush writes it) |
 | 60 | RunOnEntryTasksStep | Run target-state OnEntry tasks |
 | 65 | RunAgentStep | AiAgent state: run the agent, leave its decision for step 80 (not on updateData) |
 | 70 | HandleSubFlowStep | Start subflow correlation; enqueue StartSubflowJob |
@@ -43,8 +43,13 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 | 90 | ScheduleTransitionsStep | Schedule future transitions — skipped when auto selected a winner |
 | 100 | HandleFinishStep | Complete/cancel instance on finish states |
 | 109 | VersionRegistryInvalidationStep | `sys-version-registry` instance only: enqueue the target flow's cache-generation bump (post-commit) |
-| 110 | FinalizeTransitionStep | Complete transition record; dispose script cache |
+| 110 | FinalizeTransitionStep | Complete transition record in memory; dispose script cache |
 | 112 | ResolveAvailableStep | Resolve deferred Active status |
+
+**One flush per hop.** Steps mutate the tracked instance/record and never `UpdateAsync(…, true)` on the
+success path; `IHopCommitter` writes the hop in one `SaveChanges` (rest point: the guarded Busy release
+runs inside it). Mid-hop commits that remain on purpose and the outbox gap:
+`docs/architecture/workflow-execution-pipeline.md` § Hop flush.
 
 **Epilogue order is Auto → Schedule.** When Auto picked a winner (`Directives.NextTransition` set),
 `ScheduleTransitionsStep` arms no timer. Do not reintroduce "arm, then cancel on the next hop".
@@ -257,9 +262,11 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 
 ## Locking — one lock, at the status change
 
-- **The Busy flag is the mutex.** Exactly one short lock per hop, on `ctx.LockKey`
+- **The Busy flag is the mutex.** Exactly one short lock per request, at admission, on `ctx.LockKey`
   (`vnext:{domain}:{flow}:{id}`): sync admission (`ReserveAsync` / `TakeOverAsync`) or async
-  `ITransitionAdmissionService.AcceptAsync`. Never hold it across the pipeline body.
+  `ITransitionAdmissionService.AcceptAsync`. An inline chain's later hops take no lock (Busy carries the
+  ownership); the release is a `WHERE Status = Busy` CAS inside the last hop's flush. Never hold the lock
+  across the pipeline body.
 - Order: fast-fail Busy check → validation → lock → flip → work → release.
 - Never call `ReserveAsync`/`TakeOverAsync`/`Release*` inside
   `AcceptAsync`'s callback — the lock is held and non-reentrant.

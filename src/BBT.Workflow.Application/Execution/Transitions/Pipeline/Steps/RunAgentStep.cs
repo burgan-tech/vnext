@@ -23,7 +23,8 @@ public sealed class RunAgentStep(
     AgentStateRunner runner,
     IScriptContextFactory scriptContextFactory,
     IInstanceRepository instanceRepository,
-    IRuntimeInfoProvider runtimeInfoProvider) : ITransitionStep
+    IRuntimeInfoProvider runtimeInfoProvider,
+    Persistence.IHopCommitter hopCommitter) : ITransitionStep
 {
     /// <inheritdoc />
     public int Order => LifecycleOrder.AgentRun;
@@ -39,6 +40,10 @@ public sealed class RunAgentStep(
 
         var scriptContext = await context.GetOrBuildScriptContextAsync(ct => BuildScriptContextAsync(context, ct), cancellationToken);
         var transitionId = context.Items.TryGetValue("TransitionRecordId", out var record) ? record as Guid? : null;
+
+        // A task-kind tool call writes a task journal row under this hop's record (foreign key), so the
+        // record has to be in the database before the agent runs — same anchor as the task steps.
+        await TaskJournalAnchor.EnsureAsync(hopCommitter, context, cancellationToken);
 
         var decision = await runner.RunAsync(context, scriptContext, transitionId, cancellationToken);
         if (!decision.IsSuccess)

@@ -34,6 +34,25 @@ internal static class TransitionSettlement
         CancellationToken cancellationToken,
         bool chainSettled)
     {
+        await SettleStatusAsync(context, resolvedStatus, instanceRepository, logger, chainSettled, cancellationToken);
+        if (scheduleNotification)
+            await ScheduleNotificationAsync(context, stateNotificationScheduler, logger, cancellationToken);
+    }
+
+    /// <summary>
+    /// The status half of <see cref="ApplyAsync"/>: the guarded Busy→Active release, the pending
+    /// <c>ModifiedAt</c> stamp, the activation verdict and the episode's <c>sub:state-changed</c>. Touches
+    /// the database only through the release's set-based CAS, so the pipeline runs it inside the hop's
+    /// flush transaction (<see cref="Persistence.IHopCommitter.CommitAtRestAsync"/>).
+    /// </summary>
+    public static async Task SettleStatusAsync(
+        TransitionExecutionContext context,
+        InstanceStatus? resolvedStatus,
+        IInstanceRepository instanceRepository,
+        ILogger logger,
+        bool chainSettled,
+        CancellationToken cancellationToken)
+    {
         // The resting-status flip closes a transition: a status write, its lock, and the state
         // notification. It ran unnamed at the very end of the pipeline, so a trace showed the last
         // step finishing and then a stretch of nothing before the hop ended.
@@ -56,7 +75,8 @@ internal static class TransitionSettlement
             // carries Active (ResolveAvailableStep / ClearBusyOnResumeStep) and the old write was
             // Active() unconditionally, so Busy → Active CAS is behavior-identical; a lost CAS
             // means the row is no longer Busy and the flip is moot. Pending tracked changes still
-            // commit with the enclosing unit of work.
+            // commit with the caller's write — in the pipeline, the hop's flush, whose transaction
+            // this CAS runs in.
             flipped = await instanceRepository.TryReleaseBusyAsync(context.Instance, cancellationToken);
             if (flipped)
             {
@@ -69,7 +89,7 @@ internal static class TransitionSettlement
         // A same-state hop left its ModifiedAt stamp to the write that closes it (ChangeStateStep).
         // The Busy release above is that write and stamps the row itself; when it did not happen —
         // the hop ends parked in Busy, waits on a SubFlow, or does not hold the status — nothing else
-        // will, so stamp the aggregate here: the enclosing unit of work's commit sends it.
+        // will, so stamp the aggregate here: the caller's save (the hop's flush) sends it.
         if (context.Directives.ModifiedAtStampPending && !flipped)
             context.Instance.MarkModified();
 
@@ -123,15 +143,27 @@ internal static class TransitionSettlement
             // calls ChangeState, so it never has a pending change and never reaches this branch.
             context.ExtractAndDeferInstanceEvents();
         }
+    }
 
-        if (scheduleNotification && context.Target?.HasStateNotifications == true)
-        {
-            await stateNotificationScheduler.ScheduleAsync(context, cancellationToken);
-            logger.LogDebug(
-                "State notification scheduled for instance {InstanceId} in state {StateKey}",
-                context.InstanceId,
-                context.Target.Key);
-        }
+    /// <summary>
+    /// The notification half of <see cref="ApplyAsync"/>: arms the rest state's notification job, when
+    /// the state declares one. An external call (the job scheduler), so the pipeline runs it after the
+    /// hop's flush has committed, never inside it.
+    /// </summary>
+    public static async Task ScheduleNotificationAsync(
+        TransitionExecutionContext context,
+        IStateNotificationScheduler stateNotificationScheduler,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        if (context.Target?.HasStateNotifications != true)
+            return;
+
+        await stateNotificationScheduler.ScheduleAsync(context, cancellationToken);
+        logger.LogDebug(
+            "State notification scheduled for instance {InstanceId} in state {StateKey}",
+            context.InstanceId,
+            context.Target.Key);
     }
 
     /// <summary>
