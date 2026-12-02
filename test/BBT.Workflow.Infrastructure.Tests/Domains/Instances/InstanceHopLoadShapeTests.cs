@@ -290,6 +290,51 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
         ctx.Entry(loaded).Property(nameof(Instance.Status)).IsModified.ShouldBeTrue();
     }
 
+    /// <summary>
+    /// The hop's Busy release is folded into its flush: the release CAS runs first and aligns Status. When the
+    /// write AcceptPersistedBusyAsync kept for the pending ModifiedBy stamp was the row's only change (a start
+    /// that rests in its initial state), the flush must still send an UPDATE for the audit interceptor to stamp
+    /// — otherwise metadata.modifiedBy stays empty.
+    /// </summary>
+    [Fact]
+    public async Task Busy_release_keeps_the_write_the_pending_audit_stamp_needs()
+    {
+        var seeded = await SeedAsync("release-audit-pending", withCorrelations: false);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true, CallerServices("alice"));
+        var loaded = (await repository.FindByIdentifierAsync(seeded.Id.ToString(), CancellationToken.None))!;
+        await MarkBusyInAnotherUnitOfWorkAsync(seeded.Id);
+        await repository.AcceptPersistedBusyAsync(loaded, CancellationToken.None);
+
+        (await repository.TryReleaseBusyAsync(loaded, CancellationToken.None)).ShouldBeTrue();
+        recorder.Commands.Clear();
+        await ctx.SaveChangesAsync();
+
+        var update = recorder.Commands.Single(c => c.StartsWith("UPDATE", StringComparison.Ordinal));
+        update.ShouldContain("\"ModifiedAt\"");
+        update.ShouldNotContain("\"Status\"");
+        (await ReadStatusAsync(seeded.Id)).ShouldBe(InstanceStatus.Active.Code);
+    }
+
+    [Fact]
+    public async Task Busy_release_sends_no_write_once_the_audit_stamp_is_done()
+    {
+        var seeded = await SeedAsync("release-audit-done", withCorrelations: false, modifiedBy: "alice");
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true, CallerServices("alice"));
+        var loaded = (await repository.FindByIdentifierAsync(seeded.Id.ToString(), CancellationToken.None))!;
+        await MarkBusyInAnotherUnitOfWorkAsync(seeded.Id);
+        await repository.AcceptPersistedBusyAsync(loaded, CancellationToken.None);
+
+        (await repository.TryReleaseBusyAsync(loaded, CancellationToken.None)).ShouldBeTrue();
+        recorder.Commands.Clear();
+        await ctx.SaveChangesAsync();
+
+        recorder.Commands.ShouldNotContain(c => c.StartsWith("UPDATE", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task AcceptPersistedBusy_drops_the_write_once_the_audit_stamp_is_done()
     {
