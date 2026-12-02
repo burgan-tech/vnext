@@ -232,7 +232,8 @@ winner's status stands.
 Still committed **mid-hop**, deliberately, until later phases of the single-commit-hop plan move them
 into the flush:
 
-- the transition record before the hop's first task runs (`TaskJournalAnchor`): the task journal
+- the transition record before the hop's first task or agent tool call runs (`TaskJournalAnchor`, used by
+  the three task steps and `RunAgentStep`): the task journal
   (`InstanceTasks`) commits in units of its own and references the record by foreign key. A hop with
   tasks therefore writes the record as `INSERT` before the tasks and one `UPDATE` in its flush;
 - task output data and the task journal (`InstanceDataWriteService`, task persistence);
