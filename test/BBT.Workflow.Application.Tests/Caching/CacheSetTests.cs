@@ -724,9 +724,11 @@ public class CacheSetTests
         var options = new ComponentCacheOptions();
 
         // Assert
-        options.FullVersionTtlSeconds.ShouldBe(1800);
-        options.GenerationTtlSeconds.ShouldBe(3600);
-        options.ResolutionTtlSeconds.ShouldBe(3600);
+        options.FullVersionTtlSeconds.ShouldBe(7200);
+        options.GenerationTtlSeconds.ShouldBe(21600);
+        options.ResolutionTtlSeconds.ShouldBe(
+            options.GenerationTtlSeconds,
+            "a resolution entry is unreachable once its generation token expires, so the two move together");
         options.NegativeTtlSeconds.ShouldBe(30);
         options.GenerationMemoSeconds.ShouldBe(
             5,
