@@ -97,8 +97,8 @@ public interface IInstanceDataWriteService
     /// <summary>
     /// Writes the buffered data of a transition hop as ONE row, inside the hop flush's open transaction: the
     /// accumulated delta is merged onto the head read under the instance row lock (encryption, hashing and validation
-    /// as for <see cref="AppendAsync"/>; the version is the persisted head folded with every strategy the buffer
-    /// accepted). A head that moved since the hop loaded its base — a concurrent <c>updateData</c> or sub-item write —
+    /// as for <see cref="AppendAsync"/>; the version is ONE bump of the persisted head by the strongest strategy the
+    /// buffer accepted — no version gaps). A head that moved since the hop loaded its base — a concurrent <c>updateData</c> or sub-item write —
     /// is detected and kept: the hop's delta lands on top of it. Neither the aggregate nor the buffer changes here;
     /// call <see cref="AcceptBufferWriteAsync"/> once the transaction committed.
     /// </summary>

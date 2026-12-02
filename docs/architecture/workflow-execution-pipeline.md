@@ -230,9 +230,9 @@ What one flush sends, in this order inside one transaction:
 1. at a rest point, the guarded Busy release;
 2. the hop's data as **one** `InstancesData` version: the instance row is locked `FOR UPDATE`, the head is
    read under that lock, the accumulated delta of the hop is merged onto it (encryption, hashing, master-schema
-   validation as for any append) and the row is inserted. Its version is the head folded with every strategy
-   the hop's appends carried (three patch tasks → head + 3 patches, the version a per-task write used to end
-   on). A head that moved since the hop loaded its data — a concurrent `updateData`, a sub-item write — is
+   validation as for any append) and the row is inserted. Its version is **one** bump of the head by the
+   strongest strategy the hop's appends carried (Major over Minor over Patch; three patch tasks → head +
+   one patch) — decision D2, no version gaps. A head that moved since the hop loaded its data — a concurrent `updateData`, a sub-item write — is
    **detected and kept**: the hop's delta lands on top of it (`InstanceDataBufferDrift` logged), it is never
    overwritten. A merge that changes nothing writes no row;
 3. the journal rows: a new one joins the `SaveChanges`, a row a retried hop reused is updated set-based;

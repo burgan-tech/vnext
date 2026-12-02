@@ -377,7 +377,7 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
 - One version per hop: a hop's appends merge in `InstanceDataBuffer` (outside the EF navigation) and its
-  flush writes one row (version = head + every strategy). Visible to other requests only after the commit.
+  flush writes one row (ONE bump of the head by the strongest strategy, no gaps). Visible to others only after commit.
 - `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; the buffer spans the
   stage's inline hops and is written once at Finish, SubFlow handoff, rest or fault; a
   non-Finish rest faults (`Instance:100046`); a `none` parent needs `none` S children (`Instance:100044`);

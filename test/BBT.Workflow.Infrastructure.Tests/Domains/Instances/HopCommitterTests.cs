@@ -190,8 +190,8 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
     }
 
     /// <summary>
-    /// D2: a hop with N tasks writes ONE data version (the merged result, its version folded from every task's
-    /// strategy) and one journal row per task, with the instance and its transition record, in one transaction.
+    /// D2: a hop with N tasks writes ONE data version (the merged result, ONE version bump — no gaps) and one
+    /// journal row per task, with the instance and its transition record, in one transaction.
     /// Nothing reached the database before the flush.
     /// </summary>
     [Fact]
@@ -227,7 +227,7 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         var rows = await read.InstancesData.AsNoTracking().Where(d => d.InstanceId == instanceId).ToListAsync();
         rows.Count.ShouldBe(2);
         var latest = rows.Single(d => d.IsLatest);
-        latest.Version.ShouldBe("1.0.3");
+        latest.Version.ShouldBe("1.0.1");
         JsonDocument.Parse(latest.Data.Json).RootElement.GetProperty("task2").GetInt32().ShouldBe(2);
         JsonDocument.Parse(latest.Data.Json).RootElement.GetProperty("start").GetBoolean().ShouldBeTrue();
         (await read.InstanceTasks.AsNoTracking().CountAsync(t => t.TransitionId == record.Id)).ShouldBe(3);

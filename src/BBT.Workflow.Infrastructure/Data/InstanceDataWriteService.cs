@@ -128,8 +128,8 @@ public sealed class InstanceDataWriteService(
         var baseId = buffer.BaseRow?.Id;
 
         // The accumulated delta is merged onto the head read under the row lock INSIDE the flush transaction, so
-        // encryption, hashing, sanitizing and validation run exactly as for a direct append; only the version is
-        // folded from the strategies the buffer accepted. A head that moved since the hop loaded its base (a
+        // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
+        // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
         // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
         return await RunLockedAsync(context, instance.Id, cancellationToken, head =>
         {
@@ -282,8 +282,10 @@ public sealed class InstanceDataWriteService(
                 writeOptions.PreserveNumericPrecision ? JsonNumberPolicy.PreservePrecision : JsonNumberPolicy.Legacy).NormalizedJson)
             : delta;
 
+        // One version bump per hop (D2): the pending row already shows the version the flush will write.
         var row = buffer.Accept(
-            instance.Id, plan.Content, InstanceData.ComputeDataHash(plan.Content), plan.Version, accumulated, versionStrategy);
+            instance.Id, plan.Content, InstanceData.ComputeDataHash(plan.Content), buffer.PreviewVersion(versionStrategy),
+            accumulated, versionStrategy);
         logger.InstanceDataBuffered(instance.Id, row.Version);
         return row;
     }

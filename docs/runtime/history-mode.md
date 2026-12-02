@@ -76,7 +76,8 @@ the same buffer. The start path writes no initial row; the start transition maps
 the pipeline. `updateData` of a `none` instance is buffered too.
 
 The flush writes the **accumulated delta** onto the persisted head as one row (encryption, hashing
-and validation as for a direct append; the version folds every accepted strategy onto that head).
+and validation as for a direct append; the version is one bump of that head by the strongest accepted
+strategy — no gaps, as for every hop).
 Write points — each is the hop flush that ends the stage, in the same transaction as the instance row:
 
 | Point | Flush | Notes |
