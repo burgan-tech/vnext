@@ -131,17 +131,23 @@ public sealed class InstanceDataWriteService(
         // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
         // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
         // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
-        return await RunLockedAsync(context, instance.Id, cancellationToken, head =>
+        return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
         {
             if (head?.Id != baseId)
                 logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
 
-            return AppendLockedAsync(
+            var row = await AppendLockedAsync(
                 context, instance, head, buffer.AccumulatedDelta!, VersionStrategy.None, schema,
                 versionResolver: h => buffer.ResolveVersion(h?.Version),
                 touchInstance: false,
                 acceptIntoAggregate: false,
+                restoreSessionTimeouts: true,
                 cancellationToken);
+
+            // A merge that changed nothing wrote no batch to carry the reset: send it on its own.
+            if (row is null)
+                await RestoreSessionTimeoutsAsync(context, cancellationToken);
+            return row;
         });
     }
 
@@ -302,7 +308,7 @@ public sealed class InstanceDataWriteService(
 
         return await RunLockedAsync(context, instance.Id, cancellationToken, head => AppendLockedAsync(
             context, instance, head, delta, versionStrategy, schemaLoad,
-            versionResolver: null, touchInstance, acceptIntoAggregate: true, cancellationToken));
+            versionResolver: null, touchInstance, acceptIntoAggregate: true, restoreSessionTimeouts: false, cancellationToken));
     }
 
     private async Task<InstanceData?> AppendLockedAsync(
@@ -315,6 +321,7 @@ public sealed class InstanceDataWriteService(
         Func<InstanceDataHeadRow?, string>? versionResolver,
         bool touchInstance,
         bool acceptIntoAggregate,
+        bool restoreSessionTimeouts,
         CancellationToken cancellationToken)
     {
         var schema = ResolveSchema(schemaLoad, head);
@@ -369,7 +376,8 @@ public sealed class InstanceDataWriteService(
                 : head.LineMax + 1
         };
 
-        await PersistAsync(context, instance, row, demoteStaleLatest: head is not null, touchInstance, cancellationToken);
+        await PersistAsync(context, instance, row, demoteStaleLatest: head is not null, touchInstance, cancellationToken,
+            restoreSessionTimeouts);
         if (acceptIntoAggregate)
             AcceptIntoAggregate(context, instance, row, demotedStaleLatest: head is not null);
         return row;
@@ -685,6 +693,30 @@ public sealed class InstanceDataWriteService(
     private const int HeadColumnCount = 5;
 
     /// <summary>
+    /// Puts the transaction's <c>lock_timeout</c> / <c>statement_timeout</c> back to the session's values after the
+    /// data write. The lock prologue sets them with <c>SET LOCAL</c> for the remainder of the transaction, which is
+    /// right for the short funnel (the transaction ends with the write) but would make them govern the rest of a hop
+    /// flush — the batched <c>SaveChanges</c> of the instance, the record and the journal — with limits sized for a
+    /// single-row lock and insert (<c>InstanceDataWrite:LockTimeoutMs</c> 5 000 ms,
+    /// <c>StatementTimeoutMs</c> 10 000 ms by default). <c>SET LOCAL … TO DEFAULT</c> restores the session value and
+    /// stays transaction-scoped, so it is PgBouncer transaction-mode safe like the prologue.
+    /// </summary>
+    private static void AddSessionTimeoutReset(NpgsqlBatch batch)
+    {
+        batch.BatchCommands.Add(new NpgsqlBatchCommand("SET LOCAL lock_timeout TO DEFAULT"));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand("SET LOCAL statement_timeout TO DEFAULT"));
+    }
+
+    private static async Task RestoreSessionTimeoutsAsync(WorkflowDbContext context, CancellationToken cancellationToken)
+    {
+        var connection = (NpgsqlConnection)context.Database.GetDbConnection();
+        var transaction = (NpgsqlTransaction?)context.Database.CurrentTransaction?.GetDbTransaction();
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        AddSessionTimeoutReset(batch);
+        await batch.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// Reads the target version line's current maximum VersionNo under the lock. VersionNo is
     /// line-scoped: an ordinal WITHIN one semantic Version string (1-based), not an
     /// instance-global sequence. Strategy appends whose planned version differs from the head
@@ -727,7 +759,8 @@ public sealed class InstanceDataWriteService(
         InstanceData row,
         bool demoteStaleLatest,
         bool touchInstance,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool restoreSessionTimeouts = false)
     {
         var schema = SanitizeIdentifier(context.CurrentSchemaName ?? "public");
 
@@ -774,6 +807,11 @@ public sealed class InstanceDataWriteService(
             touch.Parameters.AddWithValue(row.EnteredAt);
             batch.BatchCommands.Add(touch);
         }
+
+        // The hop flush keeps its transaction open after the data write: the lock prologue's timeouts are sized for
+        // this write, so they end with it — same round-trip, no extra command.
+        if (restoreSessionTimeouts)
+            AddSessionTimeoutReset(batch);
 
         await batch.ExecuteNonQueryAsync(cancellationToken);
         if (demote is { RecordsAffected: > 0 })

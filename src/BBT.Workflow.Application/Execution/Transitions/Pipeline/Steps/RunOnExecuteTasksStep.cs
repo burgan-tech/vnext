@@ -86,6 +86,8 @@ public sealed class RunOnExecuteTasksStep(
             // verdict and a bare pipeline row, with the pipeline row the newer of the two.
             // The save is the hop's flush: the incident commits with the journal rows and the data of the
             // tasks that ran, which the retry's skip of already-succeeded tasks relies on.
+            // PHASE 3 REMOVES (single-commit hop): a failed hop is discarded and retry re-runs every task, so this
+            // mid-hop flush and the one in the unhandled branch below go away.
             var outcome = BoundaryOutcomeHandler.Handle(context, tasksResult, logger);
             await hopCommitter.CommitAsync(context.Instance, context.Workflow, cancellationToken: cancellationToken);
 

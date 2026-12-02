@@ -337,6 +337,42 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         instance.TaskJournal.HasPending.ShouldBeFalse();
     }
 
+    /// <summary>
+    /// The head lock's <c>SET LOCAL</c> timeouts (5 000 ms lock, 10 000 ms statement by default) are sized for the
+    /// data write; they must not govern the rest of the flush transaction (the batched SaveChanges). After the data
+    /// write the session's values are back — whether a row was written or the merge changed nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_head_lock_timeouts_end_with_the_data_write(bool headAlreadyCarriesTheDelta)
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        await using var db = CreateContext();
+        var writer = CreateWriter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        await writer.AppendAsync(instance, new JsonData("""{"amount":2}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        if (headAlreadyCarriesTheDelta)
+        {
+            // A concurrent write already stored the same content: the merge under the lock changes nothing.
+            await using var other = CreateContext();
+            var concurrent = await other.Instances.Include(i => i.DataList).SingleAsync(i => i.Id == instanceId);
+            await CreateWriter(other).AppendAsync(concurrent, new JsonData("""{"amount":2}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var before = (await ShowAsync(db, "lock_timeout"), await ShowAsync(db, "statement_timeout"));
+
+        var written = await writer.WriteBufferAsync(instance, Flow);
+
+        (written is null).ShouldBe(headAlreadyCarriesTheDelta);
+        (await ShowAsync(db, "lock_timeout"), await ShowAsync(db, "statement_timeout")).ShouldBe(before);
+        await transaction.RollbackAsync();
+    }
+
+    private static async Task<string> ShowAsync(WorkflowDbContext db, string setting)
+        => await db.Database.SqlQueryRaw<string>($"SELECT current_setting('{setting}') AS \"Value\"").SingleAsync();
+
     /// <summary>A retried hop's reused journal row is updated in the flush, never inserted a second time.</summary>
     [Fact]
     public async Task A_reused_journal_row_is_updated_in_the_flush()

@@ -692,6 +692,10 @@ public class TransitionPipeline
     /// must be there). A <c>history: none</c> stage writes its buffered data here. Best effort, on its own
     /// bounded token: the fault is written in its own unit of work regardless.
     /// </summary>
+    /// <remarks>
+    /// PHASE 3 REMOVES (single-commit hop): a failed hop is discarded; the fault writes Faulted, the incident and
+    /// the failed-hop record in its own unit of work, and retry re-runs every task of the hop.
+    /// </remarks>
     private async Task FlushFailedHopAsync(TransitionExecutionContext context, CancellationToken cancellationToken)
     {
         _ = cancellationToken;

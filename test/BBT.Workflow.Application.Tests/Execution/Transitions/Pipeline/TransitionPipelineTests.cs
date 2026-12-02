@@ -1984,6 +1984,35 @@ public class TransitionPipelineTests
         });
     }
 
+    /// <summary>
+    /// One failure, one incident (until Phase 3 replaces the failed-hop flush with "discard"): a task step that
+    /// failed has already committed its incident through the hop's flush, so the fault path's reload sees the
+    /// committed flag and adds no fallback incident of its own.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenATaskStepCommittedItsIncident_TheFaultAddsNoSecondIncident()
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        var reloaded = Instance.Create(context.InstanceId, context.WorkflowKey, "1.0.0");
+        reloaded.AddIncident(InstanceIncidentFactory.Create(
+            "state1", context.TransitionKey, "failing-task", "downstream refused", "500", "Task"));
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockInstanceRepository
+            .FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnExecute)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("500", "downstream refused")));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        reloaded.Status.ShouldBe(InstanceStatus.Faulted);
+        reloaded.GetPendingIncidents().ShouldHaveSingleItem().Task.ShouldBe("failing-task");
+    }
+
     private TransitionPipeline CreatePipelineWithCleanupDecider(ITerminalCleanupDecider decider) =>
         new(
             new TransitionExecutor(_mockSteps, Substitute.For<ILogger<TransitionExecutor>>()),
