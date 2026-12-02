@@ -1427,8 +1427,20 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// </summary>
     /// <param name="previousState">The previous state before the change</param>
     /// <param name="newState">The new state after the change</param>
-    private void PublishSubStateChangedEvent(string previousState, string newState)
+    /// <returns><c>true</c> when an event was raised.</returns>
+    private bool PublishSubStateChangedEvent(string previousState, string newState)
     {
+        // A notification reporting this instance's terminal Completed status (finish state, cancel,
+        // exit — Complete() and Cancel() both write Completed) is NOT raised: no outbox row, no
+        // sequence number. The terminal event raised in the same commit (InstanceSubCompletedEvent /
+        // InstanceSubCanceledEvent) owns that transition, and no reader ever applied this one — the
+        // post-commit relay declined it and SubflowStateService dropped it unread.
+        // Those receiver-side guards (SubStateTerminalStatus) stay on purpose: during a rolling
+        // deploy an older publisher, or an outbox row written before this change, still delivers one.
+        // Faulted never reaches here (TransitionSettlement excludes it); non-terminal statuses publish.
+        if (EffectiveStatus.Equals(InstanceStatus.Completed))
+            return false;
+
         var contractInfo = ExtraProperties.ToSubFlowContractInfo();
         if (contractInfo.Id != Guid.Empty)
         {
@@ -1453,7 +1465,10 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
                 NotificationSeq = SubStateNotificationSeq,
                 RootInstanceId = rootId != Id ? rootId : (Guid?)null
             });
+            return true;
         }
+
+        return false;
     }
 
     /// <summary>
@@ -1522,6 +1537,11 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// auto-gate, a Busy-subtype state). Callers must invoke it inside the unit of work that
     /// persists the state, so the event and the state it describes commit together.
     /// <para>
+    /// A finish-state rest point (complete, cancel, exit) consumes the pending change but raises
+    /// nothing: the instance is Completed and its terminal event carries that to the parent. See
+    /// <c>docs/runtime/event-publish-modes.md#substate-changed-is-emitted-once-per-activation-episode</c>.
+    /// </para>
+    /// <para>
     /// The instance's own creation is its own such point: it is pre-positioned into the initial
     /// state and committed in a unit of work that has no settlement, so
     /// <c>InstanceCommandAppService</c> flushes it there. That matters for a child whose start
@@ -1562,8 +1582,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         if (!stateMoved && !statusChanged)
             return false;
 
-        PublishSubStateChangedEvent(stateMoved ? previousState : newState, newState);
-        return true;
+        // The pending change is consumed either way: a terminal Completed rest point raises nothing
+        // (see PublishSubStateChangedEvent) and must not leak into a later episode — there is none.
+        return PublishSubStateChangedEvent(stateMoved ? previousState : newState, newState);
     }
 
     public void AddTags(string[]? tags)

@@ -279,6 +279,80 @@ public sealed class PostCommitParentMutationServiceTests
             Arg.Any<CancellationToken>());
     }
 
+    // ── Terminal cleanup decision on the post-commit fault ─────────────────────────────────────────
+
+    private static ITerminalCleanupDecider CleanupDeciderAnswering(TerminalCleanupReason reason)
+    {
+        var decider = Substitute.For<ITerminalCleanupDecider>();
+        decider.DecideAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<State?>(), Arg.Any<CancellationToken>())
+            .Returns(reason);
+        return decider;
+    }
+
+    private static async Task<Instance> FaultWithDeciderAsync(ITerminalCleanupDecider? decider, Definitions.Workflow? workflow = null)
+    {
+        var authoritative = CreateBusyInstance();
+        var fixture = CreateFixture(authoritative, cleanupDecider: decider);
+
+        var result = await fixture.Service.FaultAsync(
+            CreateSnapshot(authoritative.Id, workflow),
+            new PostCommitFaultRequest("PostCommit:Dependency", "child invocation failed", "stack"),
+            CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        authoritative.Status.ShouldBe(InstanceStatus.Faulted);
+        return authoritative;
+    }
+
+    [Fact]
+    public async Task FaultAsync_WithNothingToClean_RaisesNoCleanupEvent_AndAsksWithTheSnapshotDefinition()
+    {
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+        var workflow = CreateWorkflow(
+            State.Create("state", StateType.Intermediate, StateSubType.None, VersionStrategy.IncreaseMinor.Code));
+
+        var faulted = await FaultWithDeciderAsync(decider, workflow);
+
+        faulted.GetDomainEvents().Select(e => e.Event).OfType<InstanceFaultedCleanupEvent>().ShouldBeEmpty();
+        await decider.Received(1).DecideAsync(faulted, workflow, null, Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(TerminalCleanupReason.ActiveJobs)]
+    [InlineData(TerminalCleanupReason.ResourceLocks)]
+    [InlineData(TerminalCleanupReason.FlowTimeout)]
+    [InlineData(TerminalCleanupReason.ProbeFailed)]
+    public async Task FaultAsync_WithAnythingToClean_RaisesTheCleanupEvent(TerminalCleanupReason reason)
+    {
+        var faulted = await FaultWithDeciderAsync(CleanupDeciderAnswering(reason));
+
+        faulted.GetDomainEvents().Select(e => e.Event).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task FaultAsync_WithoutADecider_RaisesTheCleanupEventAsBefore()
+    {
+        var faulted = await FaultWithDeciderAsync(decider: null);
+
+        faulted.GetDomainEvents().Select(e => e.Event).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task FaultAsync_WhenParentAlreadyTerminal_DoesNotAskTheDecider()
+    {
+        var authoritative = CreateBusyInstance();
+        authoritative.Complete("domain");
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+        var fixture = CreateFixture(authoritative, cleanupDecider: decider);
+
+        await fixture.Service.FaultAsync(
+            CreateSnapshot(authoritative.Id),
+            new PostCommitFaultRequest("PostCommit:Dependency", "late", "stack"),
+            CancellationToken.None);
+
+        await decider.DidNotReceiveWithAnyArgs().DecideAsync(default!, default!, default, default);
+    }
+
     [Fact]
     public async Task FaultAsync_Stamps_Filtered_Source_Headers_On_SubFaultedEvent()
     {
@@ -393,7 +467,8 @@ public sealed class PostCommitParentMutationServiceTests
         List<string>? calls = null,
         bool lockAcquired = true,
         Definitions.Workflow? workflow = null,
-        ICarriedHeaderPolicy? policy = null)
+        ICarriedHeaderPolicy? policy = null,
+        ITerminalCleanupDecider? cleanupDecider = null)
     {
         calls ??= [];
         workflow ??= CreateWorkflow(State.Create("state", StateType.Intermediate, StateSubType.None, VersionStrategy.IncreaseMinor.Code));
@@ -459,7 +534,8 @@ public sealed class PostCommitParentMutationServiceTests
             statusLock,
             notificationScheduler,
             NullLogger<PostCommitParentMutationService>.Instance,
-            carriedHeaderPolicy: policy);
+            carriedHeaderPolicy: policy,
+            cleanupDecider: cleanupDecider);
 
         return new Fixture(service, repository, uowManager, statusLock, notificationScheduler);
     }

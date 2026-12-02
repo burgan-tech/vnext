@@ -19,6 +19,11 @@ namespace BBT.Workflow.SubFlow;
 /// <c>TransitionSettlement</c> does not publish it — and a notification without a status (a publisher
 /// that predates the field) is not recognised and keeps its old handling.
 /// </para>
+/// <para>
+/// The current publisher no longer raises it at all (<c>Instance.PublishSubStateChangedEvent</c>).
+/// These guards stay: during a rolling deploy an older publisher, or an outbox row committed before
+/// that change, still delivers one, and it must keep being dropped.
+/// </para>
 /// </summary>
 internal static class SubStateTerminalStatus
 {
