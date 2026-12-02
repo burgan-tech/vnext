@@ -1083,6 +1083,34 @@ public static partial class WorkflowLogs
         string expressionError);
 
     /// <summary>
+    /// Logs when the flush that ends a hop (the hop's one <c>SaveChanges</c>) fails. Nothing of the hop
+    /// reached the database in that flush; the instance is faulted next.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10284,
+        Level = LogLevel.Error,
+        Message = "Hop flush failed for transition {TransitionKey}. InstanceId={InstanceId}")]
+    public static partial void HopCommitFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
+    /// <summary>
+    /// Logs when what a failed hop changed before its failure could not be written ahead of the fault.
+    /// Best effort: the fault is written in its own unit of work regardless.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10285,
+        Level = LogLevel.Warning,
+        Message = "The changes of failed transition {TransitionKey} could not be flushed before the fault. InstanceId={InstanceId}")]
+    public static partial void FailedHopFlushFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
+    /// <summary>
     /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent
     /// decision) labelled <c>dynamicExpresso</c> did not evaluate as an expression but ran as a C# script — the meaning
     /// such a script had before the label was honoured. Kept for compatibility; relabel the script with a file

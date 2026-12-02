@@ -28,16 +28,7 @@ public class ChangeStateStepTests
     private const string Domain = "test-domain";
     private const string WorkflowKey = "test-workflow";
 
-    private readonly IInstanceRepository _mockInstanceRepository;
-    private readonly ChangeStateStep _step;
-
-    public ChangeStateStepTests()
-    {
-        _mockInstanceRepository = Substitute.For<IInstanceRepository>();
-        _step = new ChangeStateStep(
-            _mockInstanceRepository,
-            Substitute.For<ILogger<ChangeStateStep>>());
-    }
+    private readonly ChangeStateStep _step = new(Substitute.For<ILogger<ChangeStateStep>>());
 
     [Fact]
     public void Order_ShouldBeChangeState()

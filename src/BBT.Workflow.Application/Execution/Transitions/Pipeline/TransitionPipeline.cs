@@ -6,6 +6,7 @@ using BBT.Workflow.BackgroundJobs;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution.Cancellation;
 using BBT.Workflow.Execution.Continuations;
+using BBT.Workflow.Execution.Persistence;
 using BBT.Workflow.Execution.ErrorHandling;
 using BBT.Workflow.Execution.Transitions;
 using BBT.Workflow.Execution.Validation;
@@ -47,6 +48,7 @@ public class TransitionPipeline
     private readonly ILogger<TransitionPipeline> _logger;
     private readonly IInstanceDataWriteService? _instanceDataWriteService;
     private readonly IFileAdmission _fileAdmission;
+    private readonly IHopCommitter _hopCommitter;
     private readonly IClock _clock;
 
     /// <summary>
@@ -130,6 +132,7 @@ public class TransitionPipeline
         ITransitionAdmissionService admissionService,
         IInstanceStatusLock statusLock,
         IFileAdmission fileAdmission,
+        IHopCommitter hopCommitter,
         IClock clock,
         ILogger<TransitionPipeline> logger,
         ISubItemEventDataResolver? subItemDataResolver = null,
@@ -156,6 +159,7 @@ public class TransitionPipeline
         _admissionService = admissionService;
         _statusLock = statusLock;
         _fileAdmission = fileAdmission;
+        _hopCommitter = hopCommitter;
         _clock = clock;
         _logger = logger;
     }
@@ -543,6 +547,12 @@ public class TransitionPipeline
                 // buffer, this only covers a handoff that did not go through it.
                 await FlushBufferedDataAsync(context, cancellationToken);
 
+                // The hop ends here: one flush writes it before the runner hands the work off.
+                var handoffCommit = await CommitHopAsync(
+                    context, ct => _hopCommitter.CommitAsync(context.Instance, ct), cancellationToken);
+                if (!handoffCommit.IsSuccess)
+                    return await FaultUncommittedHopAsync(context, handoffCommit.Error, cancellationToken);
+
                 // Keep the continuation intact so the runner awaits it after commit and child handoff.
                 return Result<TransitionExecutionContext>.Ok(context);
             }
@@ -560,6 +570,8 @@ public class TransitionPipeline
                 if (reservedForHandoff)
                     await _admissionService.ReleaseReservationAsync(context, cancellationToken);
 
+                // The hop itself completed; only its continuation could not be built.
+                await FlushFailedHopAsync(context, cancellationToken);
                 return await FailChainAsync(context, continuationResult.Error, cancellationToken);
             }
 
@@ -569,19 +581,38 @@ public class TransitionPipeline
                 if (await SettleHistoryNoneStageAsync(context, cancellationToken))
                     return Result<TransitionExecutionContext>.Ok(context);
 
-                // The inline chain is complete; apply the deferred status.
-                await TransitionSettlement.ApplyAsync(
+                // The inline chain is complete. The deferred status is applied inside the hop's flush:
+                // the guarded Busy→Active release commits in one transaction with the state it rests
+                // in, and a lost guard leaves the status to whoever won it.
+                var resolvedStatus = context.Directives.ConsumeResolvedStatus();
+                var restCommit = await CommitHopAsync(
                     context,
-                    context.Directives.ConsumeResolvedStatus(),
-                    scheduleNotification: !hadNextTransition,
-                    _instanceRepository,
-                    _stateNotificationScheduler,
-                    _logger,
-                    cancellationToken,
-                    chainSettled: !hadNextTransition);
+                    ct => _hopCommitter.CommitAtRestAsync(
+                        context.Instance,
+                        rest => TransitionSettlement.SettleStatusAsync(
+                            context, resolvedStatus, _instanceRepository, _logger, rest,
+                            chainSettled: !hadNextTransition),
+                        ct),
+                    cancellationToken);
+                if (!restCommit.IsSuccess)
+                    return await FaultUncommittedHopAsync(context, restCommit.Error, cancellationToken);
+
+                // An external call (the job scheduler): after the commit, never inside it.
+                if (!hadNextTransition)
+                {
+                    await TransitionSettlement.ScheduleNotificationAsync(
+                        context, _stateNotificationScheduler, _logger, cancellationToken);
+                }
 
                 return Result<TransitionExecutionContext>.Ok(context);
             }
+
+            // The hop is done and another one follows on the same in-memory instance: this hop's
+            // flush lands first, so the next hop starts from a committed state.
+            var hopCommit = await CommitHopAsync(
+                context, ct => _hopCommitter.CommitAsync(context.Instance, ct), cancellationToken);
+            if (!hopCommit.IsSuccess)
+                return await FaultUncommittedHopAsync(context, hopCommit.Error, cancellationToken);
 
             // Rebuild and validate the next chained transition context (single source of truth).
             var nextContextResult = await CreateAndValidateContextAsync(continuationResult.Value, context, cancellationToken);
@@ -595,6 +626,65 @@ public class TransitionPipeline
         {
             if (continuationClaimHeld)
                 await ReleaseContinuationClaimAsync(initialContext.InstanceId);
+        }
+    }
+
+    /// <summary>
+    /// Runs the hop's flush and turns a failure into a <see cref="Result"/>: a flush that throws is a hop
+    /// failure like a step that throws (<see cref="TransitionExecutor"/> catches those), never an
+    /// exception that leaves the instance Busy with nothing written.
+    /// </summary>
+    private async Task<Result> CommitHopAsync(
+        TransitionExecutionContext context,
+        Func<CancellationToken, Task> commit,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await commit(cancellationToken);
+            return Result.Ok();
+        }
+        catch (Exception ex)
+        {
+            _logger.HopCommitFailed(ex, context.InstanceId, context.TransitionKey);
+            context.FailureCause = ex;
+            return Result.Fail(Error.Failure("HopCommitFailed", ex.Message));
+        }
+    }
+
+    /// <summary>
+    /// Faults the instance after its hop's flush failed. The flush wrote nothing, so the fault is
+    /// recorded against the last committed state; the caller sees the same 200 + <c>F</c> as for any
+    /// other pipeline fault.
+    /// </summary>
+    private async Task<Result<TransitionExecutionContext>> FaultUncommittedHopAsync(
+        TransitionExecutionContext context,
+        Error error,
+        CancellationToken cancellationToken)
+    {
+        context.Directives.DiscardActivation();
+        Activity.Current.MarkFaultedOnLocalChain(error.Code, error.Message);
+        await MarkInstanceFaultedAsync(context, error, cancellationToken);
+        return Result<TransitionExecutionContext>.Ok(context);
+    }
+
+    /// <summary>
+    /// Writes what a failed hop changed before it failed — what the per-step saves used to commit as the
+    /// hop went — so the fault that follows reloads the instance as far as the hop got: the state it
+    /// moved to, the record of the hop (retry looks for it), the incident a task step recorded. Best
+    /// effort, on its own bounded token: the fault is written in its own unit of work regardless.
+    /// </summary>
+    private async Task FlushFailedHopAsync(TransitionExecutionContext context, CancellationToken cancellationToken)
+    {
+        _ = cancellationToken;
+        using var compensation = CompensationCancellation.Create();
+        try
+        {
+            await _hopCommitter.CommitAsync(context.Instance, compensation.Token);
+        }
+        catch (Exception ex)
+        {
+            _logger.FailedHopFlushFailed(ex, context.InstanceId, context.TransitionKey);
         }
     }
 
@@ -876,6 +966,9 @@ public class TransitionPipeline
         using var activity = PipelineStepActivityHelper.StartTransitionActivity(
             "Instance.Fault", context.TransitionKey);
         activity.SetResultError(error.Code, error.Message);
+
+        // The hop's own changes first, outside the status lock: the reload below must see them.
+        await FlushFailedHopAsync(context, cancellationToken);
 
         await using var statusScope = await _statusLock.AcquireAsync(context.LockKey, cancellationToken);
 

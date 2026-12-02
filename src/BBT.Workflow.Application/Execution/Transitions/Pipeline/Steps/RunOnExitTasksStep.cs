@@ -24,6 +24,7 @@ public sealed class RunOnExitTasksStep(
     IScriptContextFactory scriptContextFactory,
     IInstanceRepository instanceRepository,
     IInstanceTaskRepository instanceTaskRepository,
+    Persistence.IHopCommitter hopCommitter,
     IRuntimeInfoProvider runtimeInfoProvider,
     ILogger<RunOnExitTasksStep> logger,
     ICallerAccessorFactory? callerAccessorFactory = null) : ITransitionStep
@@ -50,13 +51,15 @@ public sealed class RunOnExitTasksStep(
             return Result<StepOutcome>.Ok(StepOutcome.ContinueNoWork());
         }
 
-        // Railway chain: Build context -> Get successful tasks -> Execute remaining -> Apply changes -> Persist
+        // Railway chain: Build context -> Get successful tasks -> Execute remaining -> Apply changes (the hop flush persists)
         var scriptContext = await BuildScriptContextAsync(context, cancellationToken);
         
         // Get task IDs that completed with business success for bypass during retry
         // Only bypass tasks that succeeded at business level (not just platform level)
         var successfulTaskIds = await GetSuccessfulTaskIdsAsync(context, cancellationToken);
         
+        await TaskJournalAnchor.EnsureAsync(hopCommitter, context, cancellationToken);
+
         var executeResult = await ExecuteTasksWithDetailsAsync(context, scriptContext, successfulTaskIds, cancellationToken);
         if (!executeResult.IsSuccess)
         {
@@ -118,8 +121,8 @@ public sealed class RunOnExitTasksStep(
             return Result<StepOutcome>.Fail(tasksResult.TaskError.ToError());
         }
 
+        // The hop's flush writes the script's changes with the rest of the hop.
         context.ApplyScriptContextChanges(scriptContext);
-        await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
         
         return Result<StepOutcome>.Ok(StepOutcome.Continue());
     }

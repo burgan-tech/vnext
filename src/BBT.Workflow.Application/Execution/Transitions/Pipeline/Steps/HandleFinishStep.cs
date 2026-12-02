@@ -24,7 +24,7 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 /// cleanup path (InstanceCancellationService) stays as an idempotent backstop for the terminal paths
 /// that never reach this step.
 /// </summary>
-/// <param name="instanceRepository">Persists the finished instance.</param>
+/// <param name="instanceRepository">Persists the finished instance with its buffered data (<c>history: none</c>); otherwise the hop's flush does.</param>
 /// <param name="logger">Step logger.</param>
 /// <param name="subItemDataResolver">Opens the data a sub-item hands its parent; null uses the stored row.</param>
 /// <param name="instanceDataWriteService">Flushes buffered data for <c>history: none</c> flows.</param>
@@ -83,11 +83,11 @@ public sealed class HandleFinishStep(
             return Result<StepOutcome>.Ok(StepOutcome.Continue());
         }
 
-        // Railway chain: Update status -> Extract events -> Persist -> Mark finish
+        // Railway chain: Update status -> Extract events -> Mark finish. The completion columns ride the
+        // hop's flush, in the same transaction as the state change into this Finish state.
         return await Result.Ok(context)
             .Tap(ctx => UpdateInstanceStatus(ctx, subItemData, publishCleanup))
             .Tap(ctx => ctx.ExtractAndDeferInstanceEvents())
-            .TapAsync(ctx => instanceRepository.UpdateAsync(ctx.Instance, true, cancellationToken))
             .Tap(ctx => ctx.Items["IsFinishState"] = true)
             .TapAsync(ctx => ArmResourceLockReleaseAsync(ctx, cancellationToken))
             .Map(_ => StepOutcome.Continue());

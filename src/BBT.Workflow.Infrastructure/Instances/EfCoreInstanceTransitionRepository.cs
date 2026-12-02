@@ -114,23 +114,13 @@ public class EfCoreInstanceTransitionRepository(
                 cancellationToken
             );
 
-        // The normal pipeline now finalizes the already-carried transition instance. Because
-        // ExecuteUpdate bypasses change tracking, mark that tracked instance synchronized so a
-        // later ambient SaveChanges does not issue a duplicate UPDATE for the same completion.
+        // ExecuteUpdate bypasses change tracking: mark a tracked copy synchronized so a later
+        // SaveChanges in the same unit of work does not issue a duplicate UPDATE for the same completion.
         var entry = context.Entry(transition);
         if (entry.State != EntityState.Detached)
         {
             entry.State = EntityState.Unchanged;
         }
-    }
-
-    /// <inheritdoc />
-    public async Task<InstanceTransition?> FindAsReadOnlyAsync(Guid id, CancellationToken cancellationToken = default)
-    {
-        var context = await GetDbContextAsync();
-        return await context.InstanceTransitions
-            .AsNoTracking()
-            .FirstOrDefaultAsync(p => p.Id == id, cancellationToken);
     }
 
     /// <inheritdoc />

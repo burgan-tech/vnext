@@ -39,7 +39,10 @@ public class HandleFinishStepTests
         message.TerminationOrigin.ShouldBe(termination.Origin);
         message.InitiatorInstanceId.ShouldBe(termination.InitiatorInstanceId);
         message.CascadeId.ShouldBe(termination.CascadeId);
-        await repository.Received(1).UpdateAsync(instance, true, CancellationToken.None);
+
+        // The completion is not saved here: it rides the hop's flush with the state change.
+        instance.Status.ShouldBe(InstanceStatus.Completed);
+        await repository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
     /// <summary>

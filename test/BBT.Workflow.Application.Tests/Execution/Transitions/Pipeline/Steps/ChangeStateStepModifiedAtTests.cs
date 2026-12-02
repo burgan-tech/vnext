@@ -15,11 +15,11 @@ using Xunit;
 namespace BBT.Workflow.Application.Tests.Execution.Transitions.Pipeline.Steps;
 
 /// <summary>
-/// How <see cref="ChangeStateStep"/> plans <c>Instances.ModifiedAt</c>. A state change is stamped here, riding
-/// the UPDATE that writes the new state. A same-state hop (the start transition into the pre-positioned initial
-/// state, a <c>$self</c> shared transition) is not — its save would write the row for the stamp alone — and is
-/// marked pending instead, for <c>TransitionSettlement</c> to apply unless the Busy release stamps it. updateData
-/// (its data row stamps it) and a deferred Finish save (its completion stamps it) are neither. Status ownership
+/// How <see cref="ChangeStateStep"/> plans <c>Instances.ModifiedAt</c>. A state change is stamped here, in
+/// memory; the hop's flush writes the row (and restamps it as it does). A same-state hop (the start transition
+/// into the pre-positioned initial state, a <c>$self</c> shared transition) is not — it changes no column — and
+/// is marked pending instead, for <c>TransitionSettlement</c> to apply unless the Busy release stamps it.
+/// updateData (its data row stamps it) is neither. Status ownership
 /// plays no part: a job re-entry counts as the owner without having flipped anything, so the outcome is decided
 /// where it is known, at the end of the hop.
 /// </summary>
@@ -29,13 +29,7 @@ public class ChangeStateStepModifiedAtTests
     private const string WorkflowKey = "test-workflow";
     private static readonly DateTime LongAgo = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
-    private readonly IInstanceRepository _instanceRepository = Substitute.For<IInstanceRepository>();
-    private readonly ChangeStateStep _step;
-
-    public ChangeStateStepModifiedAtTests()
-    {
-        _step = new ChangeStateStep(_instanceRepository, Substitute.For<ILogger<ChangeStateStep>>());
-    }
+    private readonly ChangeStateStep _step = new(Substitute.For<ILogger<ChangeStateStep>>());
 
     [Theory]
     [InlineData(true)]
@@ -95,17 +89,20 @@ public class ChangeStateStepModifiedAtTests
         context.Directives.ModifiedAtStampPending.ShouldBeFalse();
     }
 
+    /// <summary>
+    /// A Finish state is entered like any other: no save of its own any more (the completion and the state
+    /// share the hop's flush), so it needs no special stamp plan either.
+    /// </summary>
     [Fact]
-    public async Task A_deferred_finish_save_is_left_to_its_completion()
+    public async Task Entering_a_finish_state_is_stamped_like_any_state_change()
     {
         var context = CreateContext("finish", "done", ownsStatus: true);
 
         (await _step.ExecuteAsync(context, CancellationToken.None)).IsSuccess.ShouldBeTrue();
 
         context.Instance.GetCurrentState.ShouldBe("done");
-        context.Instance.ModifiedAt.ShouldBe(LongAgo);
+        context.Instance.ModifiedAt.ShouldNotBe(LongAgo);
         context.Directives.ModifiedAtStampPending.ShouldBeFalse();
-        await _instanceRepository.Received(1).UpdateAsync(context.Instance, false, Arg.Any<CancellationToken>());
     }
 
     [Fact]
