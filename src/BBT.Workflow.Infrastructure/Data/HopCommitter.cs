@@ -18,12 +18,16 @@ public sealed class HopCommitter(
     IAetherDbContextProvider<WorkflowDbContext> dbContextProvider,
     IInstanceRepository instanceRepository) : IHopCommitter
 {
+    private const string FlushActivityName = "Hop.Flush";
+
     /// <inheritdoc />
     public async Task CommitAsync(Instance instance, CancellationToken cancellationToken = default)
     {
-        using var activity = PipelineStepActivityHelper.StartOperationActivity("Hop.Flush");
-        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
-        await SaveAsync(context, instance, cancellationToken);
+        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
+        {
+            var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
+            await SaveAsync(context, instance, cancellationToken);
+        }
     }
 
     /// <inheritdoc />
@@ -32,24 +36,26 @@ public sealed class HopCommitter(
         Func<CancellationToken, Task> restWrites,
         CancellationToken cancellationToken = default)
     {
-        using var activity = PipelineStepActivityHelper.StartOperationActivity("Hop.Flush");
-        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
-
-        // Inside a transaction somebody else opened, the commit is theirs.
-        if (context.Database.CurrentTransaction is not null)
+        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
         {
+            var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
+
+            // Inside a transaction somebody else opened, the commit is theirs.
+            if (context.Database.CurrentTransaction is not null)
+            {
+                await restWrites(cancellationToken);
+                await SaveAsync(context, instance, cancellationToken);
+                return;
+            }
+
+            // Opened here, at the flush, never at hop start: nothing of the hop's task work runs inside it.
+            // The rest-point writes go first so their in-memory consequences (the aligned status, a pending
+            // ModifiedAt stamp) are part of the save that follows.
+            await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
             await restWrites(cancellationToken);
             await SaveAsync(context, instance, cancellationToken);
-            return;
+            await transaction.CommitAsync(cancellationToken);
         }
-
-        // Opened here, at the flush, never at hop start: nothing of the hop's task work runs inside it.
-        // The rest-point writes go first so their in-memory consequences (the aligned status, a pending
-        // ModifiedAt stamp) are part of the save that follows.
-        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
-        await restWrites(cancellationToken);
-        await SaveAsync(context, instance, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -62,8 +68,10 @@ public sealed class HopCommitter(
         if (context.Entry(record).State != EntityState.Added)
             return;
 
-        using var activity = PipelineStepActivityHelper.StartOperationActivity("Hop.Flush");
-        await SaveAsync(context, instance, cancellationToken);
+        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
+        {
+            await SaveAsync(context, instance, cancellationToken);
+        }
     }
 
     private async Task SaveAsync(WorkflowDbContext context, Instance instance, CancellationToken cancellationToken)

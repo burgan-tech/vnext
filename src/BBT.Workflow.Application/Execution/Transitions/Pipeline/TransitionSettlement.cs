@@ -34,7 +34,7 @@ internal static class TransitionSettlement
         CancellationToken cancellationToken,
         bool chainSettled)
     {
-        await SettleStatusAsync(context, resolvedStatus, instanceRepository, logger, cancellationToken, chainSettled);
+        await SettleStatusAsync(context, resolvedStatus, instanceRepository, logger, chainSettled, cancellationToken);
         if (scheduleNotification)
             await ScheduleNotificationAsync(context, stateNotificationScheduler, logger, cancellationToken);
     }
@@ -50,8 +50,8 @@ internal static class TransitionSettlement
         InstanceStatus? resolvedStatus,
         IInstanceRepository instanceRepository,
         ILogger logger,
-        CancellationToken cancellationToken,
-        bool chainSettled)
+        bool chainSettled,
+        CancellationToken cancellationToken)
     {
         // The resting-status flip closes a transition: a status write, its lock, and the state
         // notification. It ran unnamed at the very end of the pipeline, so a trace showed the last

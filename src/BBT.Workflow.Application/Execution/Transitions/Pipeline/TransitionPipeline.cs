@@ -537,24 +537,7 @@ public class TransitionPipeline
             // Do not consume the jobs: it returns the intact directives to the runner.
             if (context.Directives.PostCommitJobs.Count > 0)
             {
-                // The handoff ends the hop without a settlement, so no Busy release in this unit of work
-                // closes it: a same-state hop's pending ModifiedAt stamp is applied here, and the runner's
-                // commit sends it (see TransitionSettlement for the settled path).
-                if (context.Directives.ModifiedAtStampPending)
-                    context.Instance.MarkModified();
-
-                // history: none — the handoff ends the stage; HandleSubFlowStep already wrote the
-                // buffer, this only covers a handoff that did not go through it.
-                await FlushBufferedDataAsync(context, cancellationToken);
-
-                // The hop ends here: one flush writes it before the runner hands the work off.
-                var handoffCommit = await CommitHopAsync(
-                    context, ct => _hopCommitter.CommitAsync(context.Instance, ct), cancellationToken);
-                if (!handoffCommit.IsSuccess)
-                    return await FaultUncommittedHopAsync(context, handoffCommit.Error, cancellationToken);
-
-                // Keep the continuation intact so the runner awaits it after commit and child handoff.
-                return Result<TransitionExecutionContext>.Ok(context);
+                return await CommitHandoffHopAsync(context, cancellationToken);
             }
 
             // Auto-chain always runs in the awaited pipeline loop, including async entry jobs.
@@ -577,34 +560,7 @@ public class TransitionPipeline
 
             if (continuationResult.Value is null)
             {
-                // history: none — a one-shot stage must end at Finish (or hand off to a SubFlow).
-                if (await SettleHistoryNoneStageAsync(context, cancellationToken))
-                    return Result<TransitionExecutionContext>.Ok(context);
-
-                // The inline chain is complete. The deferred status is applied inside the hop's flush:
-                // the guarded Busy→Active release commits in one transaction with the state it rests
-                // in, and a lost guard leaves the status to whoever won it.
-                var resolvedStatus = context.Directives.ConsumeResolvedStatus();
-                var restCommit = await CommitHopAsync(
-                    context,
-                    ct => _hopCommitter.CommitAtRestAsync(
-                        context.Instance,
-                        rest => TransitionSettlement.SettleStatusAsync(
-                            context, resolvedStatus, _instanceRepository, _logger, rest,
-                            chainSettled: !hadNextTransition),
-                        ct),
-                    cancellationToken);
-                if (!restCommit.IsSuccess)
-                    return await FaultUncommittedHopAsync(context, restCommit.Error, cancellationToken);
-
-                // An external call (the job scheduler): after the commit, never inside it.
-                if (!hadNextTransition)
-                {
-                    await TransitionSettlement.ScheduleNotificationAsync(
-                        context, _stateNotificationScheduler, _logger, cancellationToken);
-                }
-
-                return Result<TransitionExecutionContext>.Ok(context);
+                return await CommitRestingHopAsync(context, hadNextTransition, cancellationToken);
             }
 
             // The hop is done and another one follows on the same in-memory instance: this hop's
@@ -627,6 +583,68 @@ public class TransitionPipeline
             if (continuationClaimHeld)
                 await ReleaseContinuationClaimAsync(initialContext.InstanceId);
         }
+    }
+
+    /// <summary>
+    /// Ends a hop at a post-commit handoff: one flush writes the hop, and the continuation stays intact
+    /// so the runner awaits it after the commit and the child handoff.
+    /// </summary>
+    private async Task<Result<TransitionExecutionContext>> CommitHandoffHopAsync(
+        TransitionExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        // The handoff ends the hop without a settlement, so no Busy release closes it: a same-state
+        // hop's pending ModifiedAt stamp is applied here (see TransitionSettlement for the settled path).
+        if (context.Directives.ModifiedAtStampPending)
+            context.Instance.MarkModified();
+
+        // history: none — the handoff ends the stage; HandleSubFlowStep already wrote the
+        // buffer, this only covers a handoff that did not go through it.
+        await FlushBufferedDataAsync(context, cancellationToken);
+
+        var handoffCommit = await CommitHopAsync(
+            context, ct => _hopCommitter.CommitAsync(context.Instance, ct), cancellationToken);
+        if (!handoffCommit.IsSuccess)
+            return await FaultUncommittedHopAsync(context, handoffCommit.Error, cancellationToken);
+
+        return Result<TransitionExecutionContext>.Ok(context);
+    }
+
+    /// <summary>
+    /// Ends the inline chain at a rest point. The deferred status is applied inside the hop's flush: the
+    /// guarded Busy→Active release commits in one transaction with the state it rests in, and a lost
+    /// guard leaves the status to whoever won it.
+    /// </summary>
+    private async Task<Result<TransitionExecutionContext>> CommitRestingHopAsync(
+        TransitionExecutionContext context,
+        bool hadNextTransition,
+        CancellationToken cancellationToken)
+    {
+        // history: none — a one-shot stage must end at Finish (or hand off to a SubFlow).
+        if (await SettleHistoryNoneStageAsync(context, cancellationToken))
+            return Result<TransitionExecutionContext>.Ok(context);
+
+        var resolvedStatus = context.Directives.ConsumeResolvedStatus();
+        var restCommit = await CommitHopAsync(
+            context,
+            ct => _hopCommitter.CommitAtRestAsync(
+                context.Instance,
+                rest => TransitionSettlement.SettleStatusAsync(
+                    context, resolvedStatus, _instanceRepository, _logger,
+                    chainSettled: !hadNextTransition, rest),
+                ct),
+            cancellationToken);
+        if (!restCommit.IsSuccess)
+            return await FaultUncommittedHopAsync(context, restCommit.Error, cancellationToken);
+
+        // An external call (the job scheduler): after the commit, never inside it.
+        if (!hadNextTransition)
+        {
+            await TransitionSettlement.ScheduleNotificationAsync(
+                context, _stateNotificationScheduler, _logger, cancellationToken);
+        }
+
+        return Result<TransitionExecutionContext>.Ok(context);
     }
 
     /// <summary>
