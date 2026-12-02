@@ -7,8 +7,10 @@ Automatic transition continuations run inline and are awaited. Within one uninte
 resolved `Workflow` definition from the previous hop. This avoids reloading the same aggregate
 and resolving the same definition for every automatic transition.
 
-This is request-scoped reuse, not a process-wide cache. It ends at a commit/post-commit boundary,
-a new dependency-injection scope, a retry, or a subflow callback.
+This is request-scoped reuse, not a process-wide cache. It ends at a post-commit boundary, a new
+dependency-injection scope, a retry, or a subflow callback. Each hop's own flush does **not** end it:
+the flush runs on the same DbContext, so the aggregate stays tracked with the values it just wrote as
+its baseline (see [Hop flush](workflow-execution-pipeline.md#hop-flush)).
 
 ## Execution Model
 
@@ -16,11 +18,12 @@ a new dependency-injection scope, a retry, or a subflow callback.
 flowchart LR
     A["CreateAsync: load workflow + active instance"] --> B["Hop 1: new TransitionExecutionContext"]
     B --> C{"automatic winner?"}
-    C -->|yes| D["CreateFromPreloaded(previous.Workflow, previous.Instance)"]
+    C -->|yes| J["flush hop (one SaveChanges)"]
+    J --> D["CreateFromPreloaded(previous.Workflow, previous.Instance)"]
     D --> E["Hop N: new context + policy validation"]
     E --> C
-    C -->|no| F["settle and commit"]
-    B -->|post-commit job| G["commit + dispose scope"]
+    C -->|no| F["flush hop with the guarded Busy release"]
+    B -->|post-commit job| G["flush hop, runner commit + dispose scope"]
     G --> H["run post-commit work"]
     H --> I["new stage: CreateAsync reloads authoritative state"]
 ```
