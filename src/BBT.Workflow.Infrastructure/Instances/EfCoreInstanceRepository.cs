@@ -673,6 +673,10 @@ public sealed class EfCoreInstanceRepository(
         if (!await TryTransitionStatusAsync(
                 instance.Id, InstanceStatus.Busy, InstanceStatus.Active, cancellationToken, effectiveStatus))
         {
+            // Lost: the row is no longer Busy, so its status belongs to whoever changed it. A status the run
+            // still carries as a pending change — Busy mirrored from an admission that flipped the row in
+            // another unit of work — must not reach the row through the save that closes the hop.
+            await AlignStatusBaselineAsync(instance);
             return false;
         }
 
