@@ -27,6 +27,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
+using NSubstitute;
 using Shouldly;
 using Xunit;
 
@@ -819,7 +820,103 @@ public sealed class SubflowFaultServiceTests
         Options.Create(new SubFlowCarriedHeadersOptions { ApplyToResume = applyToResume }),
         NullLogger<CarriedHeaderPolicy>.Instance);
 
-    private SubflowFaultService CreateService(ICarriedHeaderPolicy? policy = null)
+    // ── Terminal cleanup decision on the parent fault ──────────────────────────────────────────────
+
+    private static ITerminalCleanupDecider CleanupDeciderAnswering(TerminalCleanupReason reason)
+    {
+        var decider = NSubstitute.Substitute.For<ITerminalCleanupDecider>();
+        decider.DecideAsync(
+                NSubstitute.Arg.Any<Instance>(), NSubstitute.Arg.Any<Definitions.Workflow>(),
+                NSubstitute.Arg.Any<State?>(), NSubstitute.Arg.Any<CancellationToken>())
+            .Returns(reason);
+        return decider;
+    }
+
+    private static List<object> RaisedEvents(Instance instance) =>
+        instance.GetDomainEvents().Select(e => (object)e.Event).ToList();
+
+    [Fact]
+    public async Task FaultAsync_AbortFault_WithNothingToClean_RaisesNoCleanupEvent()
+    {
+        var parentInstance = CreateParentInstance(out var subInstanceId);
+        var parentWorkflow = CreateParentWorkflow(ErrorBoundary.AbortAll);
+        SetupParent(parentInstance, parentWorkflow);
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+
+        await CreateService(cleanupDecider: decider).FaultAsync(
+            CreateInput(parentInstance.Id, subInstanceId, CreateJsonElement("{}")), CancellationToken.None);
+
+        parentInstance.Status.ShouldBe(InstanceStatus.Faulted);
+        RaisedEvents(parentInstance).OfType<InstanceFaultedCleanupEvent>().ShouldBeEmpty();
+        await decider.Received(1).DecideAsync(parentInstance, parentWorkflow, null, NSubstitute.Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(TerminalCleanupReason.ActiveJobs)]
+    [InlineData(TerminalCleanupReason.ResourceLocks)]
+    [InlineData(TerminalCleanupReason.FlowTimeout)]
+    [InlineData(TerminalCleanupReason.ProbeFailed)]
+    public async Task FaultAsync_AbortFault_WithAnythingToClean_RaisesTheCleanupEvent(TerminalCleanupReason reason)
+    {
+        var parentInstance = CreateParentInstance(out var subInstanceId);
+        SetupParent(parentInstance, CreateParentWorkflow(ErrorBoundary.AbortAll));
+
+        await CreateService(cleanupDecider: CleanupDeciderAnswering(reason)).FaultAsync(
+            CreateInput(parentInstance.Id, subInstanceId, CreateJsonElement("{}")), CancellationToken.None);
+
+        RaisedEvents(parentInstance).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task FaultAsync_AbortFault_WithoutADecider_RaisesTheCleanupEventAsBefore()
+    {
+        var parentInstance = CreateParentInstance(out var subInstanceId);
+        SetupParent(parentInstance, CreateParentWorkflow(ErrorBoundary.AbortAll));
+
+        await CreateService().FaultAsync(
+            CreateInput(parentInstance.Id, subInstanceId, CreateJsonElement("{}")), CancellationToken.None);
+
+        RaisedEvents(parentInstance).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task FaultAsync_IgnoredFault_DoesNotAskTheDecider()
+    {
+        var parentInstance = CreateParentInstance(out var subInstanceId);
+        var parentWorkflow = CreateParentWorkflow(ErrorBoundary.Builder().OnError(ErrorAction.Ignore).Build());
+        SetupCapturingResume(parentInstance, parentWorkflow);
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+
+        await CreateService(cleanupDecider: decider).FaultAsync(
+            CreateInput(parentInstance.Id, subInstanceId, CreateJsonElement("{}")), CancellationToken.None);
+
+        await decider.DidNotReceiveWithAnyArgs().DecideAsync(default!, default!, default, default);
+    }
+
+    [Fact]
+    public async Task FaultAsync_WorkflowLoadFault_RaisesTheCleanupEventWithoutAskingTheDecider()
+    {
+        var parentInstance = CreateParentInstance(out var subInstanceId);
+        SetupParentInstance(parentInstance);
+        _instanceRepository
+            .Setup(x => x.UpdateAsync(parentInstance, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parentInstance);
+        _componentCacheStore
+            .Setup(x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Definitions.Workflow>.Fail(
+                Error.NotFound(WorkflowErrorCodes.NotFoundWorkflow, "not found", "parent-flow")));
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+
+        await CreateService(cleanupDecider: decider).FaultAsync(
+            CreateInput(parentInstance.Id, subInstanceId, CreateJsonElement("{}")), CancellationToken.None);
+
+        parentInstance.Status.ShouldBe(InstanceStatus.Faulted);
+        RaisedEvents(parentInstance).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+        await decider.DidNotReceiveWithAnyArgs().DecideAsync(default!, default!, default, default);
+    }
+
+    private SubflowFaultService CreateService(
+        ICarriedHeaderPolicy? policy = null, ITerminalCleanupDecider? cleanupDecider = null)
     {
         var resolver = new ErrorBoundaryResolver(Mock.Of<ILogger<ErrorBoundaryResolver>>());
         var executor = new ErrorActionExecutor(Mock.Of<ILogger<ErrorActionExecutor>>());
@@ -837,7 +934,8 @@ public sealed class SubflowFaultServiceTests
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
             _logger.Object,
-            carriedHeaderPolicy: policy);
+            carriedHeaderPolicy: policy,
+            cleanupDecider: cleanupDecider);
     }
 
     private void VerifyTerminalConflictLogged(string existingOutcome)

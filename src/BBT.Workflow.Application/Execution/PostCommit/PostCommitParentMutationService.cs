@@ -16,6 +16,7 @@ namespace BBT.Workflow.Execution.PostCommit;
 /// Applies post-handoff settlement and failure recovery to freshly reloaded parent state.
 /// </summary>
 /// <param name="carriedHeaderPolicy">Filters the request headers that ride the terminal event to the parent; null disables header capture, production DI always supplies it.</param>
+/// <param name="cleanupDecider">Decides whether a post-commit fault raises its cleanup event; null keeps the event unconditional, production DI always supplies it.</param>
 public sealed class PostCommitParentMutationService(
     IUnitOfWorkManager uowManager,
     IInstanceRepository instanceRepository,
@@ -23,7 +24,8 @@ public sealed class PostCommitParentMutationService(
     IStateNotificationScheduler stateNotificationScheduler,
     ILogger<PostCommitParentMutationService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
-    ICarriedHeaderPolicy? carriedHeaderPolicy = null) : IPostCommitParentMutationService
+    ICarriedHeaderPolicy? carriedHeaderPolicy = null,
+    ITerminalCleanupDecider? cleanupDecider = null) : IPostCommitParentMutationService
 {
     public async Task<Result<TransitionOutput>> SettleAsync(
         PostCommitParentSnapshot source,
@@ -88,9 +90,13 @@ public sealed class PostCommitParentMutationService(
                     traceId: source.TraceId));
             }
 
+            // Under the status lock, on the fresh reload, after the originating hop committed: every job
+            // row that hop armed is visible to the probe, and the definition rides the snapshot.
+            var publishCleanup = await cleanupDecider.IsFaultCleanupNeededAsync(instance, source.Workflow, ct);
             instance.Fault(source.Domain, source.CallerMode == ExecMode.Sync,
                 subItemData: await subItemDataResolver.ResolveOrStoredAsync(instance, cancellationToken),
-                carriedHeaders: carriedHeaderPolicy?.Capture(source.Headers));
+                carriedHeaders: carriedHeaderPolicy?.Capture(source.Headers),
+                publishCleanup: publishCleanup);
             await instanceRepository.UpdateAsync(instance, true, ct);
             return new ActivationVerdict(
                 TelemetryConstants.ActivationOutcomes.Faulted, CasFlipped: false, instance.GetCurrentState);
