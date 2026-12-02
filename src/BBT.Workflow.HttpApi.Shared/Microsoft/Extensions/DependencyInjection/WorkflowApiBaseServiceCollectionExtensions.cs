@@ -629,6 +629,8 @@ public static class WorkflowApiBaseServiceCollectionExtensions
             opt.Map(WorkflowErrorCodes.CallerRolesUnavailable, HttpStatusCode.ServiceUnavailable);
             opt.Map(WorkflowErrorCodes.FileReferenceInvalid, HttpStatusCode.BadRequest);
             opt.Map(WorkflowErrorCodes.FileNotFound, HttpStatusCode.NotFound);
+            // The object is gone from the store: 404 with its own code, so a client stops retrying (503 stays an outage).
+            opt.Map(WorkflowErrorCodes.FileObjectMissing, HttpStatusCode.NotFound);
             opt.Map(WorkflowErrorCodes.FileSchemaUnavailable, HttpStatusCode.ServiceUnavailable);
             // flow default version: above the activation ceiling is 404, a broken pointer is a 409
             // configuration conflict, an unreadable registry is transient (503).

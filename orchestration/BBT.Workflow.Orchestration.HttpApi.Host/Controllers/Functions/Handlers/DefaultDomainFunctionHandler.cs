@@ -12,6 +12,9 @@ public sealed class DefaultDomainFunctionHandler(
 {
     public string FunctionType => string.Empty;
 
+    /// <summary>Not a built-in function: a custom function's own <c>verbs</c> decide, so nothing is rejected here.</summary>
+    public IReadOnlyList<string>? AllowedVerbs => null;
+
     public async Task<IActionResult> HandleAsync(
         DomainFunctionRequest request, CancellationToken cancellationToken)
     {

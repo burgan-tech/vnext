@@ -32,6 +32,9 @@ public sealed class HumanTaskFunctionHandler(
 
     public string FunctionType => FunctionTypeConst.HumanTask;
 
+    /// <inheritdoc />
+    public IReadOnlyList<string> AllowedVerbs => SystemFunctionVerbs.Get;
+
     public async Task<IActionResult> HandleAsync(
         DomainFunctionRequest request, CancellationToken cancellationToken)
     {

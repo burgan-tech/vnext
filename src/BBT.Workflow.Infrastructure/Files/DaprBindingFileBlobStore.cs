@@ -30,7 +30,7 @@ public sealed class DaprBindingFileBlobStore(
             await daprClient.InvokeBindingAsync(request, cancellationToken);
             return Result.Ok();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
         {
             logger.FileStoreFailed(ex, component, "create", Guid.Empty);
             return Result.Fail(WorkflowErrors.FileStoreUnavailable(component));
@@ -46,8 +46,15 @@ public sealed class DaprBindingFileBlobStore(
             var response = await daprClient.InvokeBindingAsync(request, cancellationToken);
             return Result<byte[]>.Ok(response.Data.ToArray());
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
         {
+            // The binding has no "not found" status: "the object does not exist" is told apart by the component's own error.
+            if (BindingMissingObject.ReasonOf(ex, component) is { } reason)
+            {
+                logger.FileObjectMissing(component, file, reason);
+                return Result<byte[]>.Fail(WorkflowErrors.FileObjectMissing(component, file));
+            }
+
             logger.FileStoreFailed(ex, component, "get", Guid.Empty);
             return Result<byte[]>.Fail(WorkflowErrors.FileStoreUnavailable(component));
         }
@@ -82,6 +89,13 @@ public sealed class DaprBindingFileBlobStore(
             ? Result<StoredBlob>.Ok(new StoredBlob(length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(buffer))))
             : Result<StoredBlob>.Fail(put.Error);
     }
+
+    /// <summary>
+    /// Only the caller's own cancellation is passed on as an exception. A cancellation the caller did not ask for (a
+    /// timeout inside the client) is a store that did not answer: it is logged and returned as a failure like any other.
+    /// </summary>
+    private static bool IsCallerCancellation(Exception exception, CancellationToken cancellationToken)
+        => exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
 
     private void AddKey(BindingRequest request, string file)
     {

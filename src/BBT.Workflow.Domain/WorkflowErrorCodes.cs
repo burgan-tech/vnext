@@ -139,6 +139,14 @@ public static class WorkflowErrorCodes
     public const string FileSchemaUnavailable = "Instance:100050";
 
     /// <summary>
+    /// The instance's data references the file, but the store answered that its object does not exist (typically deleted
+    /// by a lifecycle rule or by hand; a wrong key prefix or mount answers the same). Do not auto-retry; distinct from
+    /// <see cref="FileNotFound"/> (the instance does not reference the file) and from <see cref="FileStoreUnavailable"/>
+    /// (the store did not answer). Maps to HTTP 404.
+    /// </summary>
+    public const string FileObjectMissing = "Instance:100056";
+
+    /// <summary>
     /// The requested flow version is published but not activated: the flow's version registry holds a default
     /// (<c>defaultVersion</c>) that is lower than the request, so the version is above the activation ceiling.
     /// Maps to HTTP 404.

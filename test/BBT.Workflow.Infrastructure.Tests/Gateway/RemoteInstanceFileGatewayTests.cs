@@ -102,6 +102,29 @@ public sealed class RemoteInstanceFileGatewayTests
     }
 
     [Fact]
+    public async Task ObjectGoneInTheOtherDomain_KeepsItsCode_SoAScriptCanTellItFromAnOutage()
+    {
+        // vnext#1264: the other domain's internal/file answers 404 Instance:100056 in the runtime's error format.
+        var (sut, _) = Create(() =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.NotFound)
+            {
+                Content = new StringContent(
+                    """{"error":{"code":"Instance:100056","message":"File \"f-1\" is referenced by this instance but its object is no longer in file store \"vnext-blob-s3\"","target":"f-1"}}""",
+                    System.Text.Encoding.UTF8, "application/json"),
+            };
+            response.Headers.TryAddWithoutValidation("_aether_error_format", "true");
+            return response;
+        });
+
+        var result = await sut.ReadAsync("partner", "kyc", "i-1", "f-1", CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.FileObjectMissing);
+        result.Error.Code.ShouldNotBe(WorkflowErrorCodes.FileStoreUnavailable);
+    }
+
+    [Fact]
     public async Task OversizeContentLength_IsFileStoreUnavailable()
     {
         var (sut, _) = Create(() => Ok(Bytes, contentLength: RemoteInstanceFileGateway.MaxBytes + 1));

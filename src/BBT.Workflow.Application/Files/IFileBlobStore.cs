@@ -11,7 +11,10 @@ public interface IFileBlobStore
     /// <summary>Stores <paramref name="bytes"/> under <paramref name="file"/>.</summary>
     Task<Result> PutAsync(string component, string file, ReadOnlyMemory<byte> bytes, string? mimeType, CancellationToken cancellationToken);
 
-    /// <summary>Reads the whole object into memory.</summary>
+    /// <summary>
+    /// Reads the whole object into memory. When the store answers that the object does not exist the read fails with
+    /// <c>FileObjectMissing</c> (do not auto-retry); a store that did not answer fails with <c>FileStoreUnavailable</c>.
+    /// </summary>
     Task<Result<byte[]>> GetAsync(string component, string file, CancellationToken cancellationToken);
 
     /// <summary>

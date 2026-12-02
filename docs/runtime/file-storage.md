@@ -122,10 +122,11 @@ Applied per `x-storage` node of an incoming payload:
 
 | Code | Name | HTTP | Meaning |
 |---|---|---|---|
-| `Instance:100047` | `FileStoreUnavailable` | 503 | The binding call failed (also: `get` of a missing object, see limitations); the request was not applied and can be retried |
+| `Instance:100047` | `FileStoreUnavailable` | 503 | The binding call failed; the request was not applied and can be retried |
 | `Instance:100048` | `FileReferenceInvalid` | 400 | Both `content` and `file`, bad base64, non-string `content`, unknown/foreign reference, missing `file` query on `functions/file` |
 | `Instance:100049` | `FileNotFound` | 404 | `functions/file`/`internal/file`: the file is not in this instance's `LatestData`, the stored handle there is invalid, or its path is hidden by `x-roles` |
 | `Instance:100050` | `FileSchemaUnavailable` | 503 | The flow's master schema could not be loaded and the payload carries a `content`/`file` member (write), or a file was read (`functions/file`, `internal/file`); nothing was applied, retry |
+| `Instance:100056` | `FileObjectMissing` | 404 | Reads only: the instance references the file, but the store answered that its object does not exist. Do not auto-retry (see [A missing object](#a-missing-object-is-not-an-outage)) |
 
 ## Streamed uploads (`transport`)
 
@@ -232,17 +233,51 @@ After schema validation, before anything is persisted or enqueued:
   identity documents.
 - Not in `LatestData` (or a different flow sharing the schema): `404` `FileNotFound`. Missing `file`
   parameter: `400`.
+- **Read-only.** `POST`, `PATCH` and `DELETE` answer `405` with `Allow: GET, HEAD` and never touch the file
+  (see [Write verbs on system functions](#write-verbs-on-system-functions)). Deleting a file is a flow's job
+  ([Deleting and listing objects](#deleting-and-listing-objects)).
 - `If-None-Match` equal to `"<eTag>"` (weak comparison, `*`, lists) answers `304` without a store read; the
-  authorization checks run first.
+  authorization checks run first. The value must be **quoted**: the handle's `eTag` sent as it is stored
+  (`If-None-Match: 0390…`) is not an entity tag and never matches.
+- **Caching: `Cache-Control: private, no-cache`.** A browser may keep the bytes, but must ask before every
+  use. The bytes of a file never change (a new upload is a new file id), while who may read it does: the
+  revalidation runs `queryRoles` and `x-roles` again, so **on its next request** a caller whose role was
+  revoked gets `403`/`404` and no bytes, and an unchanged file costs a record read and a `304`. (Before
+  vnext#1264 the header was `private, max-age=31536000, immutable`: a copy was reused for a year without
+  asking.) What this does **not** promise: the stored copy stays on the device, and what a browser shows from
+  its history (Back, a restored tab) without making a request is outside the header's reach — neither was
+  measured. A copy cached under the old header keeps its one-year lifetime in the browser that holds it.
+- `Last-Modified` is when the data version that carries the handle was written. The handle records no time
+  of its own, so this is the latest moment the file can have been stored: it moves forward when a later
+  version still carries the same file. It exists for a dated `If-Range` / `If-Modified-Since`; the `ETag` is
+  the validator that identifies the bytes, and it wins when both are sent.
+- **Date preconditions.** `If-Modified-Since` is looked at only when the request has no `If-None-Match`
+  (RFC 9110 §13.1.3): a date at or after `Last-Modified` answers `304` **without a store read**, after the
+  same authorization checks. `If-Unmodified-Since` earlier than `Last-Modified` (and an `If-Match` that does
+  not name the `ETag`) answers `412`. Because `Last-Modified` moves forward while the bytes stay the same, a
+  date precondition can fail for an unchanged file: use the `ETag` (`If-None-Match` / `If-Match`) when the
+  answer matters.
+- **Access log.** `FileRead` (20493) is written once per authorized access and says its outcome in
+  `Operation`: `read` (the bytes were returned to the HTTP layer), `stat` (a `HEAD`), `not-modified` (a `304`),
+  `missing` (the store answered that the object does not exist) or `failed` (the store read failed, or the
+  bytes did not match the handle). Only `read` means bytes left the store. A failed read is logged twice on
+  purpose: the store's line (`FileObjectMissing` 20524, `FileStoreFailed` 20491) names the component and the
+  reason, this one names the instance and the caller's kind. `read` is written before the response is: a
+  `412` or `416` the file executor answers afterwards is still logged as `read`.
 - `200`: raw bytes; `Content-Type` = stored `mimeType` when it parses (else `application/octet-stream`, never
-  a `500`); `ETag: "<eTag>"`; `Accept-Ranges: bytes`; `Cache-Control: private, max-age=31536000, immutable`;
+  a `500`); `ETag: "<eTag>"`; `Accept-Ranges: bytes`;
   `X-Content-Type-Options: nosniff`; `Content-Security-Policy: sandbox; default-src 'none'` (always: the type
   is client-declared, so the response never runs as a document of this origin);
   `Content-Disposition: inline; filename*=UTF-8''...`, **`attachment`** for active types (`text/html`,
   `application/xhtml+xml`, `image/svg+xml`, `text/xml`, `application/xml`, `text/javascript`,
   `application/javascript` and any `+xml`). Control characters in the name are replaced; quotes and non-ASCII
-  are escaped by the header writer. `Range` answers `206`/`416` (and honours `If-Range`). `HEAD` returns the
-  headers only.
+  are escaped by the header writer. `Range` answers `206`/`416` (and honours `If-Range`).
+- **`HEAD` is answered from the stored handle**: the same headers as `GET` (`Content-Length` = the handle's
+  `size`, `Range`, `If-None-Match`), no body, and **no store read** (`IInstanceFileAppService.StatAsync`).
+  The lookup and both authorization checks still run. It therefore does not prove the object is still in the
+  store: a `HEAD` can answer `200` for a file whose `GET` answers `404` `Instance:100056`.
+- **OpenAPI.** `GET|HEAD …/functions/file` is its own action (`FunctionController.FileFunctionAsync`; the
+  literal route wins over `functions/{function}`) and is listed with an `application/octet-stream` response.
 - `Content-Encoding: identity` is set on purpose: compression and `Range` do not mix (the response
   compression middleware would gzip an already-sliced `206` body), and a pre-set encoding makes it skip the
   response.
@@ -273,6 +308,72 @@ trailer (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`), and an S3-compatible server that
 the frame itself (a 6265-byte PDF becomes a 6309-byte object). Over plain HTTP the binding signs the full payload and
 stores the bytes as sent. See [S3 writes through Dapr](#s3-writes-through-dapr-aws-chunked) for why the runtime
 cannot stop the framing on write and what an operator can do.
+
+### A missing object is not an outage
+
+An object can leave the store while a handle still points at it: a bucket lifecycle rule, a manual delete, a
+flow's own `delete` that did not clear the field. A viewer must tell that apart from a store that is down — one is
+"this document is not there", the other is "try again".
+
+**What `Instance:100056` means is exactly this: the store answered that the key does not exist.** It tells a
+caller not to retry on its own; it is not proof that the object was deleted. A wrong `FileStorage:KeyPrefix`, a
+binding pointed at another bucket, or a local storage `rootPath` whose volume is not mounted answers the same
+for **every** file, with no 5xx — so a burst of warning `20524` across many files is a configuration problem to
+alert on, not many deleted documents.
+
+| The binding answers | Read result |
+|---|---|
+| The key does not exist | `404` `Instance:100056` `FileObjectMissing`; warning `20524`. Do not auto-retry |
+| Anything else (missing bucket, missing component, timeout, access denied) | `503` `Instance:100047` `FileStoreUnavailable`; warning `20491`. Retry |
+
+Dapr has no "not found" status for an output binding: daprd reports every failure as gRPC `Internal` with the
+text `error invoking output binding <name>: <component error>`. The component's own error is the only signal and
+it differs per binding type, so `DaprBindingFileBlobStore` (`BindingMissingObject`) recognises exactly these,
+measured on daprd 1.16.19 and 1.18.0:
+
+| Binding type | Component error for a missing object |
+|---|---|
+| `bindings.aws.s3` | `object not found` (S3 `NoSuchKey`; a missing bucket is a different text and stays `503`) |
+| `bindings.localstorage` | `file not found: <absolute path>` |
+
+- **The texts are Dapr's internal wording, not an API**, so they are pinned by a contract test against a real
+  sidecar: `DaprBindingMissingObjectContractTests` (Infrastructure.Tests, Testcontainers) runs the production
+  store over a real `DaprClient` and daprd with an S3 binding (an S3-compatible server) and a local storage
+  binding. A sidecar that words a missing object differently fails that test; without it the read would
+  silently fall back to `503`. Its `DaprdImage` constant is the version last verified — raise it together with
+  the sidecar the environments run (the compose files do not pin one).
+- **S3 needs `s3:ListBucket`.** Real S3 answers `AccessDenied`, not `NoSuchKey`, for a missing key when the
+  identity may not list the bucket (general S3 behaviour; not measured here). With such an identity a missing
+  object still answers `503`. Grant `s3:ListBucket` on the bucket where clients must tell the two apart.
+- **Any other binding type** (Azure Blob, GCS, …) is not recognised: a missing object there still answers
+  `503`. Add its text to `BindingMissingObject` together with a measurement and a case in the contract test.
+- **A cancellation the caller did not ask for** (a timeout inside the Dapr client) is a store that did not
+  answer: `503` `FileStoreUnavailable` with the store's log line, not an unhandled exception. Only the caller's
+  own cancellation is passed on.
+- **Local storage cannot tell a deleted file from a volume that is not mounted**: both are a file that is not
+  there, so an unmounted `rootPath` answers `404` for every file. This is why the status is `404` and not
+  `410`: the runtime cannot prove the object is gone for good.
+- `404` `Instance:100049` (`FileNotFound`) stays "this instance does not reference that file, or you may not see
+  it"; a client tells the two apart by the code, not the status.
+- `internal/file` answers the same `404` `Instance:100056`, in the same domain and across domains (the code
+  travels in the error body). `ScriptBase.GetFileAsync` does not hand a script an error code: a failed read
+  throws `InvalidOperationException` whose **message** contains the code (`File <id> could not be read:
+  Instance:100056 …`, `ScriptFileReader`). A script that must tell a missing object from an outage has to look
+  for the code in that message; there is no typed way yet.
+
+### Write verbs on system functions
+
+A built-in system function (`state`, `view`, `data`, `schema`, `extensions`, `authorize`, `permissions`,
+`instance-correlation`, `master`, `catalog`, `tasks`, `actions`, `agent-runs`, `file`, and the domain-level
+`human-task`) is a read. Its handler never looks at the HTTP verb, so before vnext#1264 a `POST`, `PATCH` or
+`DELETE` on one was answered like a `GET` — a client that "deleted" a file with `DELETE …/functions/file` got
+`200` and the bytes. These verbs now answer `405` with `Allow: GET` (`Allow: GET, HEAD` for `file`) and the
+code `Function:800003`, through the same mapping a custom function's undeclared verb uses. The rule is one
+comparison: the controller checks the request's verb against the handler's declared list
+(`IInstanceFunctionHandler.AllowedVerbs`, default `GET`; `IDomainFunctionHandler.AllowedVerbs`, default
+`null` = not built-in) and runs the handler only when it is listed, so a built-in function that one day
+declares a write verb receives it, with the request body. Custom (`sys-functions`) functions are unaffected:
+their `verbs` decide, as before.
 
 ### `GetFileAsync` and `internal/file` (service-to-service)
 
@@ -339,7 +440,7 @@ deletes, reads or lists objects itself with a `DaprBinding` task (type `2`) on t
   `Headers` holds the binding's response metadata. A failure carries the sidecar's reason (for example
   `couldn't find output binding …`) instead of the generic Dapr client message.
 - **Clear the field.** After a delete, set the field to `null` (an `updateData` or a mapping): a handle whose object is
-  gone answers `503` (the binding reports a missing object like an outage).
+  gone answers `404` `Instance:100056` on every read until the field is cleared.
 
 Retention tied to the instance ("delete seven days after completion") cannot run on the completed instance itself (a
 completed instance takes no transition): run it from a scheduled housekeeping flow that queries completed instances
@@ -408,7 +509,8 @@ options, in order of preference:
 | 10 MiB request cap | Client requests above Kestrel's 10 MiB `MaxRequestBodySize` (about 7.5 MiB of file after base64) are rejected with `413`; larger files need a raised host limit |
 | 64 MiB remote cap after buffering | A cross-domain read buffers the object first and rejects above 64 MiB |
 | Overlapping async proxy revert | Two overlapping async requests on one parent: one failed-forward revert can clear the other's Busy stamp (self-heals on the next child notification) |
-| Missing object looks like an outage | A `get` of an object that is gone from the store reports `503`, like an outage |
+| A missing object is recognised for S3 and local storage only | `bindings.aws.s3` and `bindings.localstorage` answer `404` `Instance:100056`; any other binding type still reports a missing object as `503`, like an outage, and so does S3 when the identity lacks `s3:ListBucket` (see [A missing object](#a-missing-object-is-not-an-outage)) |
+| Copies cached before vnext#1264 | A browser that fetched a file under the old `private, max-age=31536000, immutable` header reuses that copy for up to a year without asking; the server cannot recall it. Clear the client's cache where a revoke must reach those files |
 | Master schema unavailable is a `503` | No longer fails open: a payload carrying a `content`/`file` member is refused with `503` `FileSchemaUnavailable` while the master schema cannot be loaded (see Write rules); payloads without one proceed |
 | Unclaimed streamed uploads | An upload never referenced before its ticket expires leaves its object in the store; the staging entry expires, the object does not (use the store's lifecycle rules, as for other orphans) |
 | Duplicate property names | A payload with duplicate member names in a file node is handled inconsistently between the content probe and the swap |
@@ -416,5 +518,6 @@ options, in order of preference:
 
 Machine-readable entries: `vnext-meta/known-issues.json` (`file-store-orphans-on-rollback`,
 `file-store-no-delete`, `file-in-task-record`, `file-trusted-payload-cross-domain`,
-`file-seed-data-not-offloaded`, `file-async-proxy-overlapping-revert`, `file-missing-object-503`,
+`file-seed-data-not-offloaded`, `file-async-proxy-overlapping-revert`,
+`file-missing-object-unknown-binding-503`, `file-copies-cached-under-immutable`,
 `file-duplicate-property-names`).

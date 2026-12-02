@@ -480,6 +480,16 @@ public static class WorkflowErrors
             target: file);
 
     /// <summary>
+    /// The instance references the file, but the store answered that its object does not exist. Not transient: a
+    /// caller should not retry on its own. It is what the store said, not proof that the object was deleted.
+    /// </summary>
+    public static Error FileObjectMissing(string component, string file)
+        => Error.NotFound(
+            WorkflowErrorCodes.FileObjectMissing,
+            $"File \"{file}\" is referenced by this instance, but file store \"{component}\" answered that its object does not exist",
+            target: file);
+
+    /// <summary>
     /// Instance is Busy: a transition is already queued or executing.
     /// Returned when a new non-reserved async transition is requested while the
     /// instance is in Busy status (queued job or running pipeline).
