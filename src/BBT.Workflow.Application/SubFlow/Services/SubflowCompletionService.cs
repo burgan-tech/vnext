@@ -35,7 +35,8 @@ public sealed class SubflowCompletionService(
     IOptions<WorkflowExecutionOptions> executionOptions,
     ILogger<SubflowCompletionService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
-    ICarriedHeaderPolicy? carriedHeaderPolicy = null)
+    ICarriedHeaderPolicy? carriedHeaderPolicy = null,
+    ITerminalCleanupDecider? cleanupDecider = null)
     : ISubflowCompletionService
 {
     /// <summary>
@@ -307,6 +308,8 @@ public sealed class SubflowCompletionService(
                             errorLayer: "SubFlow",
                             stackTrace: parentWorkflowResult.Error.Detail);
                         parentInstance.AddIncident(loadIncident);
+                        // No definition, so the cleanup decider cannot be asked (it reads the flow
+                        // timeout): the cleanup event stays unconditional on this rare path.
                         parentInstance.Fault(completedInput.Domain, completedInput.Sync,
                             subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
                             carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders));
@@ -352,9 +355,15 @@ public sealed class SubflowCompletionService(
                             errorLayer: "SubFlow",
                             stackTrace: mappingResult.Error.Detail);
                         parentInstance.AddIncident(incident);
+                        // Asked in this unit of work, before Fault, on the parent loaded here (its tracked
+                        // resource locks ride ExtraProperties). See event-publish-modes.md § Terminal
+                        // cleanup events are conditional.
+                        var publishCleanup = await cleanupDecider.IsFaultCleanupNeededAsync(
+                            parentInstance, parentWorkflow, cancellationToken);
                         parentInstance.Fault(completedInput.Domain, completedInput.Sync,
                             subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
-                            carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders));
+                            carriedHeaders: carriedHeaderPolicy?.Capture(completedInput.CarriedHeaders),
+                            publishCleanup: publishCleanup);
                         await instanceRepository.UpdateAsync(parentInstance, true, cancellationToken);
                         await correlationUow.CommitAsync(cancellationToken);
                         return;

@@ -50,6 +50,9 @@ public sealed class ChildSubflowFaultService(
             return Result.Ok();
         }
 
+        // The cleanup event stays unconditional here: no definition is loaded and no status lock is
+        // held, so a hop admitted on the child concurrently can arm a job row after any probe —
+        // the cleanup, processed later, is what cancels it.
         childInstance.Fault(domain, termination: termination,
             subItemData: await subItemDataResolver.ResolveOrStoredAsync(childInstance, cancellationToken));
         await instanceRepository.UpdateAsync(childInstance, true, cancellationToken);

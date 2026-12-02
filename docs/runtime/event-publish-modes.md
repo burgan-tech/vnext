@@ -283,27 +283,31 @@ nonprod these two events were 73–99 % of all outbox traffic. They are now rais
 can have work. **Conservative by contract: anything not proven empty keeps the event.**
 
 `ITerminalCleanupDecider` answers before `Instance.Complete` (`HandleFinishStep`) and before
-`Instance.Fault` (the pipeline's own fault path, `TransitionPipeline.MarkInstanceFaultedAsync`). It keeps
+`Instance.Fault` on the paths listed under [Which fault paths decide](#which-fault-paths-decide). It keeps
 the event when any of these holds, checked cheapest first:
 
 | Reason | Why the event is still needed |
 |---|---|
 | The instance tracks resource locks | On a fault nothing releases them in-request; on a completion `HandleFinishStep` releases them best-effort and the event is the retry. On a fault the reloaded copy's locks count too. |
-| A flow timeout is in force (definition, parent override, or a malformed override) | The start request arms the timeout job only **after** the start transition ran, so a start that finishes or faults in its first hop has no row yet. |
+| A flow timeout is in force (definition, parent override, or a malformed override) — **unless this instance's own flow-timeout job is the one executing** | The start request arms the timeout job only **after** the start transition ran, so a start that finishes or faults in its first hop (or whose async start job, or a fast timer, settles before the request tail arms it) has no row yet. When the hop runs inside the instance's own `flow.timeout` job (`RunningJobScope` decodes to `JobType.Timeout` for this instance id), that arm is already behind it and runs once per instance, so the rule steps aside and the probe below decides. |
 | The completing state has state notifications | `TransitionSettlement` arms them after `HandleFinishStep`. |
 | Another active `InstanceJobs` row exists | One `EXISTS` on the active-job index, in the hop's own unit of work (job inserts use `autoSave`, so this hop's rows are visible). The job executing right now is excluded: its handler closes its own row, and `RunningJobScope` names it. |
 | The probe failed | E.g. the failed hop's transaction is already aborted — the event is raised as before. |
+
+Why the flow-timeout rule is not narrowed further: proving "the arm has already happened" from any
+other hop needs either a lookup of the timeout row in any status — `InstanceJobs` has only the partial
+`IsActive = true` index on `InstanceId`, so that is a scan without a migration — or a serialization
+between the start request's arm and the terminal hop's probe (the arm holds no instance lock and runs
+concurrently with the start job, a timer or any other hop that can reach a terminal state). Without one of those, the rule stays.
 
 Scope and compatibility:
 
 - **Contracts, topics, Inbox handlers and `cancel-cleanup` are unchanged.** A message already in flight
   is handled exactly as before; a skipped event is simply never written.
-- Only the two dominant raise sites decide. Every other `Instance.Fault` caller (sub-item cascades,
-  post-commit settlement, job-timeout recovery, child-fault requests) raises the event unconditionally.
-  `InstanceCanceledEvent` is not affected.
-- The fault decision runs on the **failed hop's** unit of work, before the fault's own `RequiresNew`
-  scope: that hop's uncommitted job rows are visible only there, and the outer unit of work commits after
-  the fault.
+- `InstanceCanceledEvent` is not affected.
+- The pipeline's fault decision runs on the **failed hop's** unit of work, before the fault's own
+  `RequiresNew` scope: that hop's uncommitted job rows are visible only there, and the outer unit of work
+  commits after the fault.
 - Parent/child events (`InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`,
   `ChildSubflowFaultRequestedEvent`) are raised exactly as before.
 - A skipped decision logs `TerminalCleanupEventNotNeeded` (20524, Debug); a failed probe logs
@@ -314,7 +318,26 @@ active on a terminal instance — before, a late cleanup could have closed it (a
 keeps the event). The row then shows up only in the active-job monitor listings. A flow-timeout decision reads the definition the hop ran with; a hot republish of
 the same version that removes `timeout` in the few milliseconds between a start's first hop and its
 timeout arm would leave that one armed timeout to fire into a completed instance, where its handler is
-a no-op.
+a no-op. A flow timeout whose deadline elapses before the start request's arm has committed its
+`InstanceJobs` row can fire first; its hop then decides without the timeout rule, and the row the arm
+inserts afterwards stays active (no scheduler entry behind it) — again visible only in the monitor
+listings.
+
+### Which fault paths decide
+
+| `Instance.Fault` caller | Decides? | Why |
+|---|---|---|
+| `TransitionPipeline` fault path | yes | Failed hop's unit of work; the reloaded copy's locks also keep the event. |
+| `SubflowFaultService` — child fault resolved to abort, no boundary transition | yes | Parent and its definition are loaded in the settlement's unit of work; the probe reads that unit of work. |
+| `SubflowCompletionService` — output mapping failed permanently | yes | Same as above. |
+| `PostCommitParentMutationService.FaultAsync` | yes | Fresh reload under the instance status lock, after the originating hop committed (its job rows are visible); the definition rides the snapshot. The job executing now (the parent's own job on an async chain) is excluded and closed by its handler. |
+| `SubflowFaultService` / `SubflowCompletionService` — parent definition could not be loaded | no, always raises | No definition to read the flow timeout from; rare. |
+| `ChildSubflowFaultService` (downward cascade) | no, always raises | No definition loaded and no status lock held: a hop admitted on the child concurrently can arm a job row after any probe, and the later cleanup is what cancels it. |
+| `JobTimeoutRecoveryService` | no, always raises | No status lock — the lock-conflict branch runs exactly while another holder may still run a hop that arms job rows — and no definition loaded. |
+
+Every deciding path asks before `Instance.Fault`, on the aggregate it faults (tracked resource locks ride
+`ExtraProperties`, so they are always loaded); a caller built without a decider raises the event
+(`TerminalCleanupDeciderExtensions.IsFaultCleanupNeededAsync`).
 
 ## Re-arm on phase-2 resume failure
 
