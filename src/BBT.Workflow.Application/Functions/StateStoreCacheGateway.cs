@@ -99,7 +99,8 @@ public sealed class StateStoreCacheGateway(ITaskInvocationDispatcher dispatcher)
         // seeing. The key is authored by the domain, so it is tagged and deliberately NOT in the
         // span name.
         using var activity = CacheActivityHelper.StartActivity(
-            CacheActivityHelper.OperationGet, componentType: componentType ?? ComponentType);
+            CacheActivityHelper.OperationGet, componentType: componentType ?? ComponentType,
+            store: CacheActivityHelper.StoreDapr);
         CacheActivityHelper.SetCacheKey(activity, key);
 
         var built = BuildEnvelope("get", key, storeName, consistency, ttlInSeconds: null, value: null);
@@ -149,7 +150,8 @@ public sealed class StateStoreCacheGateway(ITaskInvocationDispatcher dispatcher)
         TaskTraceContext traceContext, CancellationToken cancellationToken = default, string? componentType = null)
     {
         using var activity = CacheActivityHelper.StartActivity(
-            CacheActivityHelper.OperationSet, componentType: componentType ?? ComponentType);
+            CacheActivityHelper.OperationSet, componentType: componentType ?? ComponentType,
+            store: CacheActivityHelper.StoreDapr);
         CacheActivityHelper.SetCacheKey(activity, key);
 
         var built = BuildEnvelope("set", key, storeName, consistency, ttlInSeconds, value);

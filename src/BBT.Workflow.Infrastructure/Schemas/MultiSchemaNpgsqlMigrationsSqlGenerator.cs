@@ -46,12 +46,16 @@ public sealed class MultiSchemaNpgsqlMigrationsSqlGenerator(
         // Rewrite hardcoded "public" schema in structured DDL operations to the target schema.
         RewriteSchema(operation, schema);
 
-        // For raw SQL operations (MigrationBuilder.Sql), inject SET search_path so that
+        // For raw SQL operations (MigrationBuilder.Sql), inject SET LOCAL search_path so that
         // unqualified table/function references resolve to the correct tenant schema.
+        // LOCAL, not session-level: every migration runs in its own transaction, and a session-level
+        // SET outlives it — on a reused connection, or on a server connection a transaction-mode
+        // pooler (PgBouncer) hands to another schema's migration, where unqualified names then
+        // resolve into this schema. Structured operations never rely on search_path (RewriteSchema).
         // This is migration-path only; runtime queries never hit this code path.
         if (operation is SqlOperation sqlOp && !string.IsNullOrWhiteSpace(schema))
         {
-            sqlOp.Sql = $"SET search_path = \"{schema}\";\n{sqlOp.Sql}";
+            sqlOp.Sql = $"SET LOCAL search_path = \"{schema}\";\n{sqlOp.Sql}";
         }
 
         base.Generate(operation, model, builder);
@@ -68,6 +72,13 @@ public sealed class MultiSchemaNpgsqlMigrationsSqlGenerator(
             // TABLES
             case CreateTableOperation op:
                 op.Schema = Normalize(op.Schema, targetSchema);
+                // Inline foreign keys are emitted by the base generator directly, never through
+                // Generate(MigrationOperation), so they need the same rewrite as a standalone one —
+                // otherwise a null principalSchema renders an unqualified REFERENCES "Instances".
+                foreach (var foreignKey in op.ForeignKeys)
+                {
+                    RewriteForeignKey(foreignKey, targetSchema);
+                }
                 break;
 
             case DropTableOperation op:
@@ -107,13 +118,7 @@ public sealed class MultiSchemaNpgsqlMigrationsSqlGenerator(
 
             // FOREIGN KEY
             case AddForeignKeyOperation op:
-                op.Schema = Normalize(op.Schema, targetSchema);
-                op.PrincipalSchema = Normalize(op.PrincipalSchema, targetSchema);
-                // If principal schema is still unset but the table schema is known, use it
-                if (string.IsNullOrWhiteSpace(op.PrincipalSchema) && !string.IsNullOrWhiteSpace(op.Schema))
-                {
-                    op.PrincipalSchema = op.Schema;
-                }
+                RewriteForeignKey(op, targetSchema);
                 break;
 
             case DropForeignKeyOperation op:
@@ -136,6 +141,20 @@ public sealed class MultiSchemaNpgsqlMigrationsSqlGenerator(
             case EnsureSchemaOperation _:
             case DropSchemaOperation _:
                 break;
+        }
+    }
+
+    /// <summary>
+    /// Points a foreign key — standalone or declared inside <c>CreateTable</c> — at the target
+    /// schema; a principal schema still unset falls back to the table's own schema.
+    /// </summary>
+    private static void RewriteForeignKey(AddForeignKeyOperation op, string? targetSchema)
+    {
+        op.Schema = Normalize(op.Schema, targetSchema);
+        op.PrincipalSchema = Normalize(op.PrincipalSchema, targetSchema);
+        if (string.IsNullOrWhiteSpace(op.PrincipalSchema) && !string.IsNullOrWhiteSpace(op.Schema))
+        {
+            op.PrincipalSchema = op.Schema;
         }
     }
 

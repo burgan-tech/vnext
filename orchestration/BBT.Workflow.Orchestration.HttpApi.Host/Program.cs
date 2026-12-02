@@ -30,6 +30,10 @@ if(builder.Configuration.GetValue<bool>("Vault:Enabled", false)){
 // After every connection-string source: adds Application Name when the string has none.
 builder.Configuration.ApplyDatabaseConnectionDefaults("vnext-orchestration");
 
+// After the secret store: the native Redis connection reads the same redis-password /
+// sentinel-password secret keys the Dapr Redis components use, unless Redis:* sets its own.
+builder.Configuration.ApplyRedisSecretDefaults();
+
 
 builder.WebHost.ConfigureKestrel(options =>
 {

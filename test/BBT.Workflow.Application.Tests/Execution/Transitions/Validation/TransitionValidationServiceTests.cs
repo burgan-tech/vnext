@@ -62,7 +62,8 @@ public class TransitionValidationServiceTests
             _mockSchemaValidator.Object,
             _mockComponentCacheStore.Object,
             Substitute.For<BBT.Workflow.Versions.IVersionRegistryWriteGuard>(),
-            _schemaResolver);
+            _schemaResolver,
+            Substitute.For<BBT.Workflow.Authorization.ISchemaFieldFilterService>());
     }
 
     [Fact]

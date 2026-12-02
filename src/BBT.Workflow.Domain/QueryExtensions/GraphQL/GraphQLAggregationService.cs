@@ -393,9 +393,9 @@ public static class GraphQLAggregationService
         if (path.StartsWith("attributes.", StringComparison.OrdinalIgnoreCase)) path = path[11..].Trim();
 
         // groupBy keys are returned to the caller unfiltered and aggregates over ciphertext are meaningless.
-        if (context?.IsEncryptedOrAncestor(path) == true)
+        if (context?.IsProtectedOrAncestor(path) == true)
             throw new BBT.Workflow.ExceptionHandling.SchemaFilterValidationException(
-                $"Field '{path}' is encrypted (x-encryption type 'encrypt') and cannot be grouped or aggregated.");
+                $"Field '{path}' holds or contains a protected value (x-encryption 'encrypt', or x-masking / x-encryption inside array items) and cannot be grouped or aggregated.");
 
         return column == "Data" ? AttributeSqlExpression.Resolve(path, numeric ? "numeric" : "text", fallback, context) : fallback;
     }

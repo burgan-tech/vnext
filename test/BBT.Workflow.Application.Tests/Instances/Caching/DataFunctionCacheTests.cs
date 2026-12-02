@@ -74,7 +74,7 @@ public class DataFunctionCacheTests
 
         // The v2 segment is a cache generation: bump it whenever a change alters what a cached body
         // means for a given caller hash — v1 for provider-resolved caller roles, v2 for x-masking, v3 for x-encryption encrypt.
-        key.ShouldStartWith($"data-fn:v3:{TestDomain}:{TestWorkflow}:{TestInstance}:");
+        key.ShouldStartWith($"data-fn:v4:{TestDomain}:{TestWorkflow}:{TestInstance}:");
     }
 
     [Fact]
@@ -350,6 +350,6 @@ public class DataFunctionCacheTests
 
         off.BuildKey(input).ShouldNotBe(on.BuildKey(input));
         off.ComputeEtag(input, fingerprint).ShouldNotBe(on.ComputeEtag(input, fingerprint));
-        off.BuildKey(input).ShouldStartWith("data-fn:v3-nomask:");
+        off.BuildKey(input).ShouldStartWith("data-fn:v4-nomask:");
     }
 }

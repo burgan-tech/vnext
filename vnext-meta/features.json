@@ -1,5 +1,5 @@
 {
-  "runtimeVersion": "0.0.107",
+  "runtimeVersion": "0.0.108",
   "engine": {
     "historyMode": {
       "since": "0.0.100",
@@ -813,6 +813,17 @@
       "apiEndpoints": [
         "GET {domain}/workflows/{flow}/instances/{instance}/transitions"
       ]
+    },
+    "fieldProtectionInArrayItems": {
+      "since": "0.0.108",
+      "status": "stable",
+      "description": "x-roles, x-masking and x-encryption (hash, encrypt) declared on a property inside an array's items (at any depth: element objects, arrays inside elements, arrays of arrays, a scalar items schema) apply to every element on every guarded read surface (instance GET, list, data function, sync response, Get* tasks, transition history) and, for x-encryption, on write. The rule key is the array's path plus the field (documents.ssn), never an element position; grants are evaluated per path, so x-roles removes a field from every element and never drops elements. An encrypted element is its own AES-256-GCM token, keyed by its concrete path (documents[0].ssn, also the path context.Instance.DecryptAsync takes) and bound to documents[].ssn, so it survives a reorder within its array but never opens in another field. A Manual transition without a data mapping whose body writes an array whose element fields the caller cannot see or sees masked is refused before admission (400 Instance:100056), because a merge replaces an array whole."
+    },
+    "nativeRedisSystemCacheAndLock": {
+      "since": "0.0.108",
+      "status": "stable",
+      "description": "The platform's own cache (component cache, generation stamps, state/data/schema/human-task function caches, discovery, idempotency, file staging) and its own locks (status lock, transition lock scope, sub-item lock, discovery refresh, schema migration) use a direct StackExchange.Redis connection configured by the Redis section (Mode + Standalone/Cluster/Sentinel endpoints). DistributedCache:Provider and DistributedLock:Provider default to redis; dapr is the deprecated opt-out. ResourceLock:Provider accepts redis and, when unset, follows DistributedLock:Provider; the native resource lock supports a real Extend. A redis provider without a Redis endpoint, or an unknown provider value, fails startup. Domain-facing caches are unaffected: the State Store task, the CacheAside task and a function's cache block keep using the Dapr state store they name.",
+      "documentation": "docs/runtime/native-redis-providers.md"
     }
   }
 }
