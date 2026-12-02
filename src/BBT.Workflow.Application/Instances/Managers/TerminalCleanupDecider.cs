@@ -15,7 +15,8 @@ namespace BBT.Workflow.Instances;
 /// <item>Tracked resource locks (instance metadata) — the cleanup is their release backstop. On a
 /// completion they were already released in-request, best-effort; the event is the retry.</item>
 /// <item>A flow timeout in force (definition or parent override) — the start request arms its job only
-/// AFTER the start transition ran, so a start that runs straight to Finish (or faults) has no row yet.</item>
+/// AFTER the start transition ran, so a start that runs straight to Finish (or faults) has no row yet.
+/// Skipped when this instance's own flow-timeout job is the one executing: the arm is behind it.</item>
 /// <item>State notifications on the terminal state — the settlement arms them after this decision.</item>
 /// <item>One <c>EXISTS</c> on the active-job index, ignoring the job executing now
 /// (<see cref="RunningJobScope"/>), which its own handler closes.</item>
@@ -40,8 +41,11 @@ public sealed class TerminalCleanupDecider(
             return TerminalCleanupReason.ResourceLocks;
 
         // A malformed override arms nothing (the arm resolves through the same resolver), but it is not
-        // worth proving: keep the event.
-        if (instance.ResolveEffectiveTimeout(workflow, out var overrideMalformed) is not null || overrideMalformed)
+        // worth proving: keep the event. Exception: the flow-timeout job of THIS instance is the one
+        // executing — it exists only because the start request already armed it, and that arm runs
+        // once per instance, so no timeout job can follow this hop; the probe then decides.
+        if ((instance.ResolveEffectiveTimeout(workflow, out var overrideMalformed) is not null || overrideMalformed)
+            && !IsOwnFlowTimeoutJobRunning(instance.Id))
             return TerminalCleanupReason.FlowTimeout;
 
         if (terminalState?.HasStateNotifications == true)
@@ -62,4 +66,14 @@ public sealed class TerminalCleanupDecider(
         logger.TerminalCleanupEventNotNeeded(instance.Id, terminalState is null ? "faulted" : "completed");
         return TerminalCleanupReason.NotNeeded;
     }
+
+    /// <summary>
+    /// True when the job executing now (<see cref="RunningJobScope"/>) is this instance's flow-timeout
+    /// job. Decoded from the structured name, so another instance's timeout job (a parent's, a child's)
+    /// never matches.
+    /// </summary>
+    private static bool IsOwnFlowTimeoutJobRunning(Guid instanceId)
+        => JobName.TryParse(RunningJobScope.Current, out var running)
+           && running.Type == JobType.Timeout
+           && running.InstanceId == instanceId;
 }

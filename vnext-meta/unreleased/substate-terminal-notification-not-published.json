@@ -1,0 +1,20 @@
+{
+  "releaseNote": {
+    "summary": "A SubFlow child no longer publishes a sub:state-changed notification for its terminal Completed status; sub:completed / sub:canceled carry it, saving an outbox row and an Inbox round per child.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "substate-terminal-completed-not-published",
+      "type": "behavior",
+      "component": "event",
+      "path": "instance.sub.state.changed (InstanceSubStateChangedEvent)",
+      "since": "next",
+      "severity": "info",
+      "title": "No sub:state-changed for a SubFlow child's terminal Completed status",
+      "description": "When a SubFlow child reaches a finish state, is canceled or exits, the runtime no longer writes the sub:state-changed notification reporting its Completed status to the outbox. That notification was never applied: the post-commit relay declined it (terminal_superseded) and the parent's receiver dropped it, because the sub:completed or sub:canceled event raised in the same commit owns that transition. Non-terminal notifications, the creation-time notification and SubProcess children (which never published it) are unchanged; the child's NotificationSeq counter no longer advances for the dropped notification. The receivers still drop such a notification when an older runtime or an outbox row written before the upgrade delivers one.",
+      "action": "None required for the runtime. A subscriber of the instance.sub.state.changed topic outside the runtime that waited for the child's Completed status must use instance.sub.completed or instance.sub.canceled instead."
+    }
+  ]
+}

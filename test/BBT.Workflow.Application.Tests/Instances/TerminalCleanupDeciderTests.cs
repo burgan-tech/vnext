@@ -146,6 +146,106 @@ public class TerminalCleanupDeciderTests
         reason.ShouldBe(TerminalCleanupReason.FlowTimeout);
     }
 
+    // ── Flow timeout firing: the arm is already behind this hop ────────────────────────────────────
+
+    private static Definitions.Workflow WorkflowWithTimeout()
+    {
+        var workflow = Definitions.Workflow.Create();
+        workflow.SetTimeout(Timeout());
+        return workflow;
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("domain")]
+    public async Task The_instances_own_timeout_job_firing_lets_the_probe_decide(string? jobDomain)
+    {
+        var instance = InstanceFactory.CreateDefault();
+        var timeoutJob = JobName.ForTimeout(instance.Id, jobDomain).Value;
+        _jobs.AnyActiveExceptAsync(instance.Id, timeoutJob, Arg.Any<CancellationToken>()).Returns(false);
+
+        TerminalCleanupReason reason;
+        using (RunningJobScope.Set(timeoutJob))
+        {
+            reason = await _decider.DecideAsync(instance, WorkflowWithTimeout(), FinishState(), CancellationToken.None);
+        }
+
+        reason.ShouldBe(TerminalCleanupReason.NotNeeded);
+        await _jobs.Received(1).AnyActiveExceptAsync(instance.Id, timeoutJob, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task The_instances_own_timeout_job_firing_still_publishes_for_an_other_active_job()
+    {
+        var instance = InstanceFactory.CreateDefault();
+        var timeoutJob = JobName.ForTimeout(instance.Id).Value;
+        _jobs.AnyActiveExceptAsync(instance.Id, timeoutJob, Arg.Any<CancellationToken>()).Returns(true);
+
+        TerminalCleanupReason reason;
+        using (RunningJobScope.Set(timeoutJob))
+        {
+            reason = await _decider.DecideAsync(instance, WorkflowWithTimeout(), terminalState: null, CancellationToken.None);
+        }
+
+        reason.ShouldBe(TerminalCleanupReason.ActiveJobs);
+    }
+
+    [Fact]
+    public async Task The_instances_own_timeout_job_firing_still_publishes_for_a_parent_override()
+    {
+        var instance = InstanceFactory.CreateDefault();
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.TimeoutOverride] =
+            System.Text.Json.JsonSerializer.Serialize(Timeout(), JsonSerializerConstants.JsonOptions);
+        var timeoutJob = JobName.ForTimeout(instance.Id).Value;
+        _jobs.AnyActiveExceptAsync(instance.Id, timeoutJob, Arg.Any<CancellationToken>()).Returns(false);
+
+        TerminalCleanupReason reason;
+        using (RunningJobScope.Set(timeoutJob))
+        {
+            // The override is armed by the same single start-request arm: once its job fires, nothing follows.
+            reason = await _decider.DecideAsync(instance, Definitions.Workflow.Create(), FinishState(), CancellationToken.None);
+        }
+
+        reason.ShouldBe(TerminalCleanupReason.NotNeeded);
+    }
+
+    [Fact]
+    public async Task An_other_instances_timeout_job_firing_keeps_the_flow_timeout_rule()
+    {
+        // A parent's timeout job driving this child (or the reverse) must not count as this instance's arm.
+        var instance = InstanceFactory.CreateDefault();
+
+        TerminalCleanupReason reason;
+        using (RunningJobScope.Set(JobName.ForTimeout(Guid.NewGuid()).Value))
+        {
+            reason = await _decider.DecideAsync(instance, WorkflowWithTimeout(), FinishState(), CancellationToken.None);
+        }
+
+        reason.ShouldBe(TerminalCleanupReason.FlowTimeout);
+        await _jobs.DidNotReceiveWithAnyArgs().AnyActiveExceptAsync(default, default, default);
+    }
+
+    [Theory]
+    [InlineData("transition")]
+    [InlineData("not-a-structured-name")]
+    public async Task A_non_timeout_job_of_the_same_instance_keeps_the_flow_timeout_rule(string kind)
+    {
+        // The start-hop gap: the start job (or any other job) completes before the request tail arms
+        // the timeout, so no timeout row exists yet and only the cleanup event can cancel it later.
+        var instance = InstanceFactory.CreateDefault();
+        var running = kind == "transition"
+            ? JobName.ForAsyncTransition(instance.Id, "start", "go", Guid.NewGuid()).Value
+            : kind;
+
+        TerminalCleanupReason reason;
+        using (RunningJobScope.Set(running))
+        {
+            reason = await _decider.DecideAsync(instance, WorkflowWithTimeout(), FinishState(), CancellationToken.None);
+        }
+
+        reason.ShouldBe(TerminalCleanupReason.FlowTimeout);
+    }
+
     [Fact]
     public async Task A_terminal_state_notification_is_needed_because_the_settlement_arms_it_after_the_hop()
     {

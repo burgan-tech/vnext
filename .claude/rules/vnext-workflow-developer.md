@@ -340,9 +340,9 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 ### `sub:state-changed` and `SubflowStateService`
 
 - `Instance.ChangeState` only ARMS the event; `Instance.PublishPendingSubStateChange()` publishes it
-  once per episode at the rest point. Excluded: open SubFlow correlation, `Faulted`. A terminal
-  `Completed` notification is published but never applied — relay skips it, the receiver drops it
-  (`SubStateTerminalStatus`); the terminal event owns it
+  once per episode at the rest point. Excluded: open SubFlow correlation, `Faulted`, and a terminal
+  `Completed` one (finish/cancel/exit) — not raised; the terminal event owns it. Keep the receiver
+  guards (`SubStateTerminalStatus`: relay skips, receiver drops) for older publishers mid-deploy
   (`docs/runtime/event-publish-modes.md#substate-changed-is-emitted-once-per-activation-episode`).
 - Never remove the explicit flush at creation in `InstanceCommandAppService` — it is the parent's only
   notification when the start transition targets the initial state.

@@ -61,3 +61,28 @@ public static class TerminalCleanupReasonExtensions
     /// <summary>True for every reason except <see cref="TerminalCleanupReason.NotNeeded"/>.</summary>
     public static bool RequiresCleanup(this TerminalCleanupReason reason) => reason != TerminalCleanupReason.NotNeeded;
 }
+
+/// <summary>Helpers for the fault call sites of <see cref="ITerminalCleanupDecider"/>.</summary>
+public static class TerminalCleanupDeciderExtensions
+{
+    /// <summary>
+    /// Whether a fault about to be written must raise <c>InstanceFaultedCleanupEvent</c>. Fail-safe: no
+    /// decider (a caller built without one) answers <c>true</c>, the event as before.
+    /// </summary>
+    /// <param name="decider">The decider, or <c>null</c> when the caller has none.</param>
+    /// <param name="instance">The instance about to be faulted, loaded in the unit of work that writes the fault.</param>
+    /// <param name="workflow">The instance's definition.</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    public static async Task<bool> IsFaultCleanupNeededAsync(
+        this ITerminalCleanupDecider? decider,
+        Instance instance,
+        Definitions.Workflow workflow,
+        CancellationToken cancellationToken)
+    {
+        if (decider is null)
+            return true;
+
+        var reason = await decider.DecideAsync(instance, workflow, terminalState: null, cancellationToken);
+        return reason.RequiresCleanup();
+    }
+}
