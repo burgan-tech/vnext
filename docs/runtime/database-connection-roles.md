@@ -21,6 +21,7 @@ from the same secret.
 - No role key → behaviour is unchanged. The general case stays one user, one configuration.
 - `ConnectionStrings:Domains:<domain>` (co-hosted domain databases) is not affected by roles.
 - `Application Name` is still added when the chosen string has none; a name written in the role string wins.
+- `GSS Encryption Mode=Disable` is added the same way; see [below](#gss-encryption-is-off-unless-the-string-asks-for-it).
 - The key can come from any configuration source: the Vault secret (key `ConnectionStrings:Inbox`),
   appsettings, or an environment variable (`ConnectionStrings__Inbox`). The latest source wins, as usual.
 
@@ -52,3 +53,33 @@ Orchestration `vnext_app`.
 - **No secret isolation.** Every host loads the whole secret, so the Outbox password is present in the
   Orchestration process too (unused). If a credential must be invisible to other pods, give that host its
   own secret path and Dapr component and point `DAPR_SECRET_STORE_NAME` at it.
+
+## GSS encryption is off unless the string asks for it
+
+The same step adds `GSS Encryption Mode=Disable` to `ConnectionStrings:Default` (or the role string that
+replaces it) and to every `ConnectionStrings:Domains:<domain>` entry that does not state a mode.
+
+**Why.** Npgsql's default is `Prefer`: every new physical connection first asks GSSAPI for a Kerberos
+credential. On the Alpine images (Orchestration, Inbox, Outbox, DbMigrator) MIT krb5 then resolves the
+server name through musl's `gethostbyname2`, which is not thread-safe. Two connections that open at the
+same time can crash the process with SIGSEGV: exit code 139, `OOMKilled=false`, no exception in the log
+(vnext#1294). It needs a cold pool and parallel work, so it shows right after a restart, an upgrade or a
+publish, and not on every run. It became possible in 0.0.101, the release that added `krb5-libs` to the
+images; before that the library was missing and the probe ended before any Kerberos code ran.
+
+- **A mode written in the connection string wins.** A deployment that authenticates or encrypts through
+  Kerberos states `GSS Encryption Mode=Prefer` or `Require`; the runtime then leaves it alone.
+- **Second guard in the image.** The four Alpine images set `dns_canonicalize_hostname = false` in
+  `/etc/krb5.conf`, which keeps krb5 away from `gethostbyname2`. It covers connections the step above
+  does not see: a string that states a GSS mode, and a script plugin that opens its own connection.
+  A deployment that mounts its own `/etc/krb5.conf` must keep that line.
+- **Not covered:** a connection string a script reads itself and opens on an image without that
+  `krb5.conf` line (a custom base image, a replaced file).
+- **Older releases (0.0.101 up to the fix).** Add `GSS Encryption Mode=Disable` to
+  `ConnectionStrings:Default`, the role keys and `ConnectionStrings:Domains:*` by hand; no image change
+  is needed for that.
+
+A segfault and a fail-fast look the same from outside: the hosts run as PID 1 without an init process,
+and on musl an abort of PID 1 also ends with exit code 139. Start the container with an init
+(`docker run --init`, or `shareProcessNamespace` in Kubernetes) to tell them apart: an unhandled
+exception then exits with 134, a real segfault still with 139.
