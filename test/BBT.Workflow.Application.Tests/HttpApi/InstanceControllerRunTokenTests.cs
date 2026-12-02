@@ -89,6 +89,7 @@ public sealed class InstanceControllerRunTokenTests
             subflowCompletionService: _subflowCompletionService,
             subflowStateService: _subflowStateService,
             subflowFaultService: _subflowFaultService,
+            crossDomainFaultBackupService: Substitute.For<ICrossDomainFaultBackupService>(),
             subflowCancellationService: _subflowCancellationService,
             cancellationService: Substitute.For<IInstanceCancellationService>(),
             childSubflowCancellationService: _childSubflowCancellationService,

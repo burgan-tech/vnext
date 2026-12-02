@@ -839,6 +839,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
                     InstanceData = latestData is null ? null : subItemData ?? latestData.Data.JsonElement,
                     FaultedAt = CompletedAt.Value,
                     SubFlowName = Flow,
+                    SubDomain = domain,
                     IncidentMessage = activeIncident?.Message,
                     IncidentErrorCode = activeIncident?.ErrorCode,
                     IncidentErrorLayer = activeIncident?.ErrorLayer,

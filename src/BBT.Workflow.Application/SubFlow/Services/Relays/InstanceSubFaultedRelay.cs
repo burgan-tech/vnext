@@ -1,15 +1,18 @@
 using BBT.Aether.Results;
+using BBT.Workflow.BackgroundJobs.Options;
 using BBT.Workflow.Execution.PostCommit.Relay;
 using BBT.Workflow.Gateway;
 using BBT.Workflow.Instances.Events;
 using BBT.Workflow.Runtime;
+using Microsoft.Extensions.Options;
 
 namespace BBT.Workflow.SubFlow;
 
 /// <summary>
 /// Post-commit relay for <see cref="InstanceSubFaultedEvent"/>: faults a parent hosted in ANOTHER
-/// domain immediately through the routed gateway (vnext#1256). That parent has no other delivery:
-/// the child domain's Inbox drops a fault whose parent it does not host.
+/// domain immediately through the routed gateway (vnext#1256). When this call is lost, the fault's
+/// outbox row is its backup: the child domain's Inbox hands it to
+/// <see cref="ICrossDomainFaultBackupService"/>, which delivers it to the parent's domain again.
 /// <para>
 /// A parent hosted here is skipped on purpose and keeps the Inbox delivery it always had. Relaying
 /// it in-process would run the parent's whole error-boundary chain inside the child's request, on
@@ -23,7 +26,8 @@ namespace BBT.Workflow.SubFlow;
 /// </summary>
 public sealed class InstanceSubFaultedRelay(
     IInstanceCommandGateway instanceCommandGateway,
-    IRuntimeInfoProvider runtimeInfoProvider)
+    IRuntimeInfoProvider runtimeInfoProvider,
+    IOptions<WorkflowExecutionOptions>? executionOptions = null)
     : SubflowTerminalRelayBase<InstanceSubFaultedEvent>
 {
     /// <summary>Skip reason for a parent hosted by this runtime; its Inbox delivers the fault.</summary>
@@ -33,10 +37,18 @@ public sealed class InstanceSubFaultedRelay(
     public override PostCommitRelayTarget Describe(InstanceSubFaultedEvent @event)
     {
         var target = base.Describe(@event);
-        return runtimeInfoProvider.IsDomainMatch(@event.Domain)
-            ? target with { SkipReason = ParentHostedHereReason }
-            : target;
+        if (runtimeInfoProvider.IsDomainMatch(@event.Domain))
+            return target with { SkipReason = ParentHostedHereReason };
+
+        // A relay to another domain that fails is delivered again by this domain's Inbox through
+        // ICrossDomainFaultBackupService, unless that backup is switched off — then a failure is a
+        // loss again and the dispatcher must say so (40142).
+        return target with
+        {
+            HasCrossDomainBackup = executionOptions?.Value.CrossDomainFaultBackupEnabled ?? true
+        };
     }
+
     /// <inheritdoc />
     public override Task<Result> RelayAsync(
         InstanceSubFaultedEvent @event,

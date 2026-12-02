@@ -57,6 +57,20 @@ public sealed class FaultRelayRegistrationTests
             .ShouldContain(p => p.ParameterType == typeof(BBT.Workflow.Instances.IInstanceCorrelationRepository));
     }
 
+    /// <summary>
+    /// The Orchestration endpoint that backs the cross-domain fault relay resolves this service; a
+    /// missing registration would fail every backup delivery at activation.
+    /// </summary>
+    [Fact]
+    public void AddApplicationModule_Registers_The_Cross_Domain_Fault_Backup()
+    {
+        var services = new ServiceCollection();
+        services.AddApplicationModule();
+
+        services.Single(d => d.ServiceType == typeof(ICrossDomainFaultBackupService))
+            .ImplementationType.ShouldBe(typeof(CrossDomainFaultBackupService));
+    }
+
     [Fact]
     public void The_Fault_Writers_Are_Registered_By_AddApplicationModule()
     {

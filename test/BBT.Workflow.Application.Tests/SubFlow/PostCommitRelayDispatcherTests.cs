@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.Events;
 using BBT.Aether.Results;
+using BBT.Workflow.BackgroundJobs.Options;
 using BBT.Workflow.Application.Tests.Telemetry;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution.PostCommit.Relay;
@@ -18,6 +19,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using NSubstitute;
 using Shouldly;
 using Xunit;
@@ -445,19 +447,20 @@ public sealed class PostCommitRelayDispatcherTests : IDisposable
         await gateway.Received(1).CompleteAsync(Arg.Any<FlowCompletedInput>(), Arg.Any<CancellationToken>());
     }
 
-    // vnext#1256 — a terminal event that could not reach a parent in another domain has no backup:
-    // that is the alert signal for a stuck cross-domain parent (40142, Error). The relay-failure
-    // warnings now carry the ids and the route.
+    // vnext#1256 — a terminal event that could not reach a parent in another domain and has no backup
+    // is the alert signal for a stuck cross-domain parent (40142, Error). The relay-failure warnings
+    // carry the ids and the route. A FAULT has a backup across domains (its Inbox delivers it again
+    // through the cross-domain fault backup), so its failed relay is a delay, not a loss.
 
     [Fact]
-    public async Task A_Failed_Remote_Terminal_Relay_Logs_The_Lost_Delivery_As_An_Error_With_Its_Ids()
+    public async Task A_Failed_Remote_Terminal_Relay_Without_A_Backup_Logs_The_Lost_Delivery_As_An_Error_With_Its_Ids()
     {
         var gateway = Substitute.For<IInstanceCommandGateway>();
-        gateway.FaultAsync(Arg.Any<SubFlowFaultedInput>(), Arg.Any<CancellationToken>())
+        gateway.CompleteAsync(Arg.Any<FlowCompletedInput>(), Arg.Any<CancellationToken>())
             .Returns(Result.Fail(Error.Failure("Remote:Unavailable", "parent domain unreachable")));
         var runtime = RemoteRuntime();
         var logger = new RecordingLogger();
-        var evt = FaultedEvent();
+        var evt = CompletedEvent();
 
         await Dispatcher(Registrations(gateway, runtime: runtime), runtime, logger)
             .RelayAsync([Envelope(evt)], CancellationToken.None);
@@ -470,6 +473,76 @@ public sealed class PostCommitRelayDispatcherTests : IDisposable
         lost.Level.ShouldBe(LogLevel.Error);
         lost.Message.ShouldContain(evt.InstanceId.ToString());
         lost.Message.ShouldContain("orders");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_Failed_Remote_Fault_Relay_Is_Not_A_Lost_Delivery_While_Its_Backup_Is_On(bool gatewayThrows)
+    {
+        var gateway = Substitute.For<IInstanceCommandGateway>();
+        if (gatewayThrows)
+        {
+            gateway.FaultAsync(Arg.Any<SubFlowFaultedInput>(), Arg.Any<CancellationToken>())
+                .Returns<Task<Result>>(_ => throw new InvalidOperationException("boom"));
+        }
+        else
+        {
+            gateway.FaultAsync(Arg.Any<SubFlowFaultedInput>(), Arg.Any<CancellationToken>())
+                .Returns(Result.Fail(Error.Failure("Remote:Unavailable", "parent domain unreachable")));
+        }
+
+        var runtime = RemoteRuntime();
+        var logger = new RecordingLogger();
+
+        await Dispatcher(Registrations(gateway, runtime: runtime), runtime, logger)
+            .RelayAsync([Envelope(FaultedEvent())], CancellationToken.None);
+
+        // The failure itself is still logged, with the route; only the "nothing will deliver it" alert is not.
+        logger.Entries.Single(e => e.EventId is 40125 or 40126).Message.ShouldContain("route remote");
+        logger.Entries.ShouldNotContain(e => e.EventId == 40142);
+    }
+
+    [Fact]
+    public async Task A_Failed_Remote_Fault_Relay_Is_A_Lost_Delivery_Again_When_Its_Backup_Is_Switched_Off()
+    {
+        var gateway = Substitute.For<IInstanceCommandGateway>();
+        gateway.FaultAsync(Arg.Any<SubFlowFaultedInput>(), Arg.Any<CancellationToken>())
+            .Returns(Result.Fail(Error.Failure("Remote:Unavailable", "parent domain unreachable")));
+        var runtime = RemoteRuntime();
+        var logger = new RecordingLogger();
+        var evt = FaultedEvent();
+
+        await Dispatcher(
+                Registrations(gateway, runtime: runtime, extra: services => services.AddSingleton(
+                    Options.Create(new WorkflowExecutionOptions { CrossDomainFaultBackupEnabled = false }))),
+                runtime, logger)
+            .RelayAsync([Envelope(evt)], CancellationToken.None);
+
+        var lost = logger.Entries.Single(e => e.EventId == 40142);
+        lost.Level.ShouldBe(LogLevel.Error);
+        lost.Message.ShouldContain(evt.InstanceId.ToString());
+    }
+
+    [Fact]
+    public void The_Fault_Relay_Declares_Its_Cross_Domain_Backup_Only_For_A_Parent_In_Another_Domain()
+    {
+        var gateway = Substitute.For<IInstanceCommandGateway>();
+        var evt = FaultedEvent();
+
+        // No options registered (a host without the section): the backup is on by default.
+        new InstanceSubFaultedRelay(gateway, RemoteRuntime()).Describe(evt).HasCrossDomainBackup.ShouldBeTrue();
+        new InstanceSubFaultedRelay(gateway, RemoteRuntime(),
+                Options.Create(new WorkflowExecutionOptions { CrossDomainFaultBackupEnabled = false }))
+            .Describe(evt).HasCrossDomainBackup.ShouldBeFalse();
+
+        // A parent hosted here is skipped: its only delivery is the Inbox, no cross-domain leg exists.
+        var hosted = new InstanceSubFaultedRelay(gateway, MatchingRuntime()).Describe(evt);
+        hosted.SkipReason.ShouldBe(InstanceSubFaultedRelay.ParentHostedHereReason);
+        hosted.HasCrossDomainBackup.ShouldBeFalse();
+
+        // Completion and cancel have no cross-domain backup yet (vnext#1357).
+        new InstanceSubCompletedRelay(gateway).Describe(CompletedEvent()).HasCrossDomainBackup.ShouldBeFalse();
     }
 
     [Fact]

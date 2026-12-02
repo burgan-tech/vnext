@@ -279,6 +279,7 @@ public sealed class InstanceControllerChildCancelTests
         Substitute.For<ISubflowCompletionService>(),
         Substitute.For<ISubflowStateService>(),
         Substitute.For<ISubflowFaultService>(),
+        Substitute.For<ICrossDomainFaultBackupService>(),
         Substitute.For<ISubflowCancellationService>(),
         cancellationService ?? Substitute.For<IInstanceCancellationService>(),
         childService,

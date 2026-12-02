@@ -170,14 +170,15 @@ public sealed class PostCommitRelayDispatcher(
     }
 
     /// <summary>
-    /// A sub item's terminal event that failed on a REMOTE route has no backup: the child domain's
-    /// Inbox drops an event whose parent it does not host, so the parent stays Busy. That is the one
-    /// relay failure worth alerting on (vnext#1256). A state change is not terminal (the next one
-    /// corrects it), and a local route has the Inbox backup.
+    /// A sub item's terminal event that failed on a REMOTE route and has no backup: the child
+    /// domain's Inbox drops an event whose parent it does not host, so the parent stays Busy. That is
+    /// the one relay failure worth alerting on (vnext#1256). A state change is not terminal (the next
+    /// one corrects it), a local route has the Inbox backup, and so does a remote route whose relay
+    /// declares one (<see cref="PostCommitRelayTarget.HasCrossDomainBackup"/> — the fault relay).
     /// </summary>
     private void LogIfTerminalLostAcrossDomains(object @event, PostCommitRelayTarget target, bool isLocal, string outcome)
     {
-        if (isLocal || @event is not ISubflowTerminalEvent)
+        if (isLocal || target.HasCrossDomainBackup || @event is not ISubflowTerminalEvent)
             return;
 
         logger.PostCommitTerminalRelayLost(

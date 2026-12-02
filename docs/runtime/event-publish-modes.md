@@ -29,7 +29,7 @@ outbox; it no longer knows about hooks, `EventHookMode`, or per-event dispatch.
 
 | Event | Mode |
 |---|---|
-| `InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`, `InstanceSubCanceledEvent` | Outbox + PostCommitRelay (the three share terminal-settlement semantics; each has its own relay class over a common base). The fault relay serves a parent in **another domain** only; a parent hosted here keeps the Inbox delivery — see [below](#a-fault-is-relayed-to-a-parent-in-another-domain-by-the-code-that-commits-it). The Inbox backup exists only for a parent this runtime hosts: **across domains none of the three has a durable backup** ([Failure semantics](#relay-semantics)) |
+| `InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`, `InstanceSubCanceledEvent` | Outbox + PostCommitRelay (the three share terminal-settlement semantics; each has its own relay class over a common base). The fault relay serves a parent in **another domain** only; a parent hosted here keeps the Inbox delivery — see [below](#a-fault-is-relayed-to-a-parent-in-another-domain-by-the-code-that-commits-it). Across domains the **fault** is delivered again by the child domain's Inbox ([below](#a-lost-cross-domain-fault-relay-is-delivered-again-by-the-inbox)); the **completion** and **cancel** relays still have no durable backup there ([Failure semantics](#relay-semantics)) |
 | `InstanceSubStateChangedEvent` | Outbox + PostCommitRelay (receiver guard = the per-sub-item lock plus the monotonic `SubFlowStateChangedAt` stamp in `SubflowStateService`) |
 | `InstanceCanceledEvent`, `InstanceCompletedCleanupEvent`, `InstanceFaultedCleanupEvent`, `ChildSubflow*`, `TransitionContinuationRequested` | Pure Outbox |
 
@@ -43,14 +43,16 @@ Registration alone is not sufficient grounds. Per the standing Chair precedent, 
 also needs a durable backup, an idempotent order-safe receiver guard, measured latency evidence and
 a council row; the default for a new event stays Outbox-only.
 
-**Open deviation from that precedent: the cross-domain leg.** A terminal event relayed to a parent in
-another domain has no durable backup, because the child domain's Inbox drops an event whose parent it
-does not host. For the completion relay this is the recorded gap C3 of
-[Sub-Endpoint Gate § Failure modes](sub-endpoint-gate.md#failure-modes) (council condition C-5: a
-durable cross-domain retry is a separate issue). The fault relay added for vnext#1256 serves *only* that
-leg, so it has no backup at all; its council (`2026-11-23-sub-fault-relay-1256`) left this to the Chair
-as an explicit acceptance (condition M-3) until the durable cross-domain backup exists (vnext#1357). Until that
-acceptance is recorded, the fault relay does not meet the precedent — it is not a model for a new relay.
+**Open deviation from that precedent: the cross-domain leg of completion and cancel.** A completed or
+canceled event relayed to a parent in another domain has no durable backup, because the child domain's
+Inbox drops an event whose parent it does not host. For the completion relay this is the recorded gap
+C3 of [Sub-Endpoint Gate § Failure modes](sub-endpoint-gate.md#failure-modes) (council condition C-5);
+both are tracked in vnext#1357. The **fault** relay added for vnext#1256 serves only that leg and has a
+backup of its own: the child domain's Inbox delivers the fault again through the cross-domain fault
+backup, inside the Inbox retry budget
+([below](#a-lost-cross-domain-fault-relay-is-delivered-again-by-the-inbox); council
+`2026-12-02-sub-fault-cross-domain-backup`, awaiting the Chair's ruling on whether that bounded budget
+meets the precedent).
 
 ## Relay semantics
 
@@ -85,10 +87,11 @@ acceptance is recorded, the fault relay does not meet the precedent — it is no
   domain and a child domain's Inbox drops a terminal event whose parent is hosted elsewhere (the
   handlers' domain guard), so a failed **cross-domain** relay has no durable backup: the parent stays
   parked until the completion is re-driven ([Sub-Endpoint Gate § Failure modes](sub-endpoint-gate.md#failure-modes)).
-  The same holds for a fault; there the Inbox drop is logged as a warning
-  (`SubFlowFaultIgnoredDomainMismatch`, 40111), and a terminal relay that failed on a remote route
-  logs `PostCommitTerminalRelayLost` (40142, Error). Relay calls are bounded by the gateway's existing
-  invocation timeouts.
+  A terminal relay that failed on a remote route and has no backup logs
+  `PostCommitTerminalRelayLost` (40142, Error). A **fault** is the exception: the child domain's Inbox
+  hands it to the cross-domain fault backup instead of dropping it
+  ([below](#a-lost-cross-domain-fault-relay-is-delivered-again-by-the-inbox)), so its failed relay is a
+  delay and logs no 40142. Relay calls are bounded by the gateway's existing invocation timeouts.
 - Observability: each relay attempt opens a `PostCommit.EventRelay` activity (see
   [Observability contract](#observability-contract) below) and logs
   `PostCommitEventRelayed` (EventId 40124) on success, `PostCommitEventRelayFailed` (40125,
@@ -105,8 +108,9 @@ upward `InstanceSubFaultedEvent` where no runner sees it. A client-facing failur
 
 Until vnext#1256 that event therefore travelled the outbox alone. Within one domain the Inbox backup
 delivered it after the broker round trip, and still does. Across domains nothing delivered it: the
-child domain's Inbox drops a terminal event whose parent is hosted elsewhere, and the parent stayed
-Busy with no incident.
+child domain's Inbox dropped a terminal event whose parent is hosted elsewhere, and the parent stayed
+Busy with no incident. Two things changed: the code that commits the fault relays it at once (this
+section), and the Inbox no longer drops it but delivers it a second time (the next section).
 
 **Which parents are relayed to.** `InstanceSubFaultedRelay.Describe` declines (`SkipReason`
 `parent_hosted_here`, log 40138) a parent this runtime hosts (`IRuntimeInfoProvider.IsDomainMatch`), so
@@ -182,28 +186,124 @@ delivery that finishes first makes the compensation step aside by the same rule.
 therefore depends on topology and on timing: the same pair of flows can behave differently deployed apart
 and co-hosted. The race exists on master; the guard narrows it.
 
-**Failure has no backup across domains.** A cross-domain relay is attempted once. If it fails or times
-out, the parent stays Busy: log 40125/40126/40133 (with the sub and parent ids and the route) and,
-for a terminal event on a remote route, **`PostCommitTerminalRelayLost` (40142, Error)** — the alert
-signal for a stuck cross-domain parent. The child domain's Inbox logs 40111 for every such fault,
-whether or not the relay succeeded; a 40111 with no 40124 for the same sub id is a lost delivery (also
-after a process death between the fault commit and the relay, which logs nothing on the relay side).
-Recovery is manual: re-post the fault from the child domain's outbox row to the parent's
-`POST {domain}/workflows/{flow}/instances/{parentId}/sub/fault` endpoint; the receiver is idempotent
-(a second re-post is a no-op). The row is in the child domain's `sys_queues."OutboxMessages"`
-(`"EventName" = 'instance.sub.faulted'`, `"EventData"` is the CloudEvent as UTF-8 bytes). Its `data`
-object is the request body with two differences, the same mapping the Inbox handler applies: the
-three fields `terminationOrigin`, `initiatorInstanceId` and `cascadeId` move into one
-`termination: { origin, initiatorInstanceId, cascadeId }` object, and `sync` is set to `false`. A
-durable cross-domain backup is a follow-up (vnext#1357). Note also that the child's own sync request waits for the
-relay: a parent domain that does not answer holds it until the gateway's invocation timeout (60 s
-measured in the lab).
+### A lost cross-domain fault relay is delivered again by the Inbox
 
-**Not covered.** Three fault sites still publish their upward `InstanceSubFaultedEvent` to the outbox
-only: `SubflowFaultService` when the parent's definition cannot be loaded, and
+The relay above is attempted once. When it is lost — the call failed or timed out, or the process
+stopped between the fault commit and the relay — the fault's outbox row is still published, and the
+child domain's Inbox receives it. Until vnext#1256 the Inbox dropped it there (its parent is not hosted
+by that runtime) and the parent stayed Busy until an operator re-posted the event. The Inbox now
+delivers it a second time, across domains:
+
+1. `InstanceSubFaultedEventHandler` forwards the event to its **own** Orchestration, on
+   `POST {subDomain}/workflows/{subFlow}/instances/{subInstanceId}/internal/sub-relay/fault`. The route
+   addresses the faulted **sub item** (hosted here, so the domain scope and the flow schema open as for
+   any local request); the body is the fault as the parent's `sub/fault` takes it, with `sync: false`.
+   `subDomain` is the event's `subDomain` field, added for this; an event raised by an older runtime
+   has none and is addressed in the runtime's primary domain.
+2. `ICrossDomainFaultBackupService` reads the sub item and relays only a fault that is **still current**:
+   the sub item is Faulted, its `CompletedAt` is the event's `faultedAt` (the tolerance of the
+   fault-cleanup check, vnext#1252) and it names the body's parent. A fault is revocable — `retry` on the
+   parent takes the child out of it — and this delivery can be minutes late; relaying a stale one would
+   fault a parent whose child is alive. A sub item that cannot be found, or that names another parent,
+   is not relayed either: the body is caller-supplied, and this endpoint must not fault an arbitrary
+   instance in another domain on its word.
+   Before that read it gives the relay a **head start**: a fault younger than 2 s is held until it is
+   2 s old (measured from `faultedAt`, never longer than 2 s, so a burst of faults ages together and a
+   redelivery waits nothing). The outbox path is fast — see the measurement below — and without the
+   wait a pause on the relay's path would let this delivery settle the parent first.
+3. It calls `IInstanceCommandGateway.FaultAsync` — one hop to the parent domain's terminal `sub/fault`,
+   which never forwards — under a 15 s bound. The Inbox handles one event at a time, so a parent domain
+   that hangs must not hold a delivery for the Inbox's whole 60 s invocation timeout. The parent
+   finishes a settlement it has started on its own (its endpoint is detached from the caller), and the
+   next delivery reads "already settled".
+
+**Status contract.** The endpoint answers `200` for every outcome that ends the delivery — relayed
+(the parent's domain answered success: it settled the fault now, or had already), a stale fault that
+was not relayed, the backup switched off — and `503` for everything else: a failed result of any kind,
+an exception, the bound, a sub item that cannot be read or verified. It never answers a 4xx on purpose.
+The Inbox forwarder treats this route as never dropped (`redeliverOnAnyFailure`): a 404 from an
+Orchestration that does not serve the route yet (a rolling update) is delivered again too. There is no
+drop class, because the parent already answers success for every benign case (`parent_not_found`,
+`correlation_already_terminal`, `parent_already_terminal`).
+
+**Budget.** The Inbox's own retry is the retry: with the defaults (`Aether:Inbox:MaxRetryCount` 5,
+`RetryBaseDelay` 1 minute) that is five attempts at +0, +1, +3, +7 and +15 minutes, after which the row
+is dead-lettered and kept. A parent domain that is back within about 15 minutes is settled with no
+operator; a longer outage ends as a dead letter and needs the replay below. The receiver is idempotent
+(`ISubItemTerminalGuard`), so the normal case — the relay arrived first — costs one extra Inbox →
+Orchestration call and one cross-domain call that answers "already settled".
+
+**Switch.** `WorkflowExecution:CrossDomainFaultBackupEnabled` (optional, default `true`), read on
+Orchestration only. Off: the endpoint acknowledges without relaying (log 40145) and a failed relay is
+reported by 40142 again. The Inbox always forwards; one host decides, so the two cannot disagree.
+
+**Logs and alerting.**
+
+| Signal | Meaning |
+|---|---|
+| 40125 / 40126 / 40133 (Warning) | The post-commit relay failed, was rejected or timed out; they carry the sub and parent ids and the route. For a fault on a remote route this is now a delay, not a loss. |
+| 40143 (Warning) | One backup attempt did not reach the parent's domain or could not be verified (`Cause`: an error code, an exception type, `sub_item_not_found`, `sub_item_names_another_parent`). The Inbox delivers the event again. |
+| 40144 (Warning) | A stale fault was not relayed: the sub item no longer rests in it. |
+| 40145 (Warning) | The backup is switched off; the fault was not delivered again. |
+| 40146 (Debug) | The parent's domain acknowledged a backup delivery (it cannot be told from here whether it settled now or already had). |
+| 40147 (Warning) | The Inbox forward got a non-transient status on this never-dropped route; it is delivered again. |
+| 40142 (Error) | A terminal event lost across domains with no backup: completion and cancel, and a fault only while the switch is off. |
+| 40111 | Retired: the Inbox no longer drops a fault on a domain mismatch. The id stays reserved. |
+
+Aether logs nothing when it dead-letters, so the alert for a fault that outlived the budget is a row
+query in the **child** domain's database, not a log line:
+
+```sql
+SELECT "Id", "CreatedAt", "RetryCount" FROM sys_queues."InboxMessages"
+WHERE "EventName" = 'instance.sub.faulted' AND "Status" = 4;   -- 4 = DeadLetter
+```
+
+**Recovery after a dead letter.** Replay the row in the child domain's Inbox, once the parent domain is
+reachable; the staleness check then runs again, so a child that was retried in the meantime is left
+alone:
+
+```sql
+UPDATE sys_queues."InboxMessages"
+SET "Status" = 0, "RetryCount" = 0, "NextRetryTime" = NULL, "LockedBy" = NULL, "LockedUntil" = NULL
+WHERE "Status" = 4 AND "EventName" = 'instance.sub.faulted';   -- 0 = Pending
+```
+
+Posting the event straight to the parent's `sub/fault` still works (the body is the event's `data`
+object with `terminationOrigin`, `initiatorInstanceId` and `cascadeId` moved into one
+`termination: { origin, initiatorInstanceId, cascadeId }` object and `sync` set to `false`), but it
+**bypasses the staleness check**: confirm first that the child is still Faulted with that `faultedAt`.
+
+**Known limits.**
+
+- A row left in `Processing` by an Inbox worker that crashed mid-forward is not leased again by Aether
+  (read from the pinned package, not reproduced). It is neither retried nor dead-lettered; find it with
+  `"Status" = 1` and an expired `"LockedUntil"`, and reset it like a dead letter.
+- The head start bounds a race, it does not remove it. During a **synchronous** cross-domain start whose
+  child faults inside the start call, a relay delayed by more than 2 s that still succeeds lets the
+  backup settle the parent first with `sync: false`; the relay then finds the correlation closed and
+  returns at once, and the parent's start compensation can fault the parent while its boundary
+  transition is still running (one incident, retryable — the fail-safe outcome of the guard above).
+  This order has not been forced in the lab; its outcome is read from code.
+- The head start is paid by the child domain's Inbox, which handles one event at a time: its other
+  deliveries can lag up to 2 s behind a cross-domain fault.
+- Turning the switch off, or rolling the release back, does not deliver backups that are still pending
+  in the Inbox: after a rollback the old handler consumes them as a drop. Check for
+  `instance.sub.faulted` rows with `"Status" IN (0, 1, 4)` first.
+- Events dropped before the upgrade are already `Processed`; the upgrade does not heal those parents.
+- The child's own sync request still waits for the relay: a parent domain that does not answer holds it
+  until the gateway's invocation timeout (60 s measured in the lab with the parent paused, 35–50 s with
+  its sidecar gone).
+- The budget is nominal. The Inbox picks a retry up at its next poll after `NextRetryTime`, so the idle
+  polling interval (`Aether:Inbox:MaxPollingInterval`, 10 s as shipped) adds to every step; in the lab,
+  which polls once a minute, five attempts took 17 min 42 s.
+- Completion and cancel have no cross-domain backup yet (vnext#1357).
+
+**Not relayed at once.** Three fault sites still publish their upward `InstanceSubFaultedEvent` to the
+outbox only: `SubflowFaultService` when the parent's definition cannot be loaded, and
 `SubflowCompletionService` when the parent's definition cannot be loaded or its output mapping fails.
-In a chain whose upper two levels live in different domains, that grandparent is not told. They commit
-and return inside the per-sub-item lock and need their own restructuring.
+In a chain whose upper two levels live in different domains, that grandparent is told by the Inbox
+delivery above alone — after the broker round trip, not immediately. They commit and return inside the
+per-sub-item lock and need their own restructuring to relay at once.
 
 ### `sub:state-changed` is emitted once per activation episode
 
@@ -552,12 +652,15 @@ keep it from polluting a transition's trace:
   same reading applies to `SubFlowStateChangeOutOfOrder` (40131): a backup delivery that lands
   out-of-order is the guard absorbing the duplicate, which is the expected case.
 - **WorkflowLogs** (`src/BBT.Workflow.Domain/Logging/WorkflowLogs.cs`, 40xxx range):
-  `SubFlowFaultIgnoredDomainMismatch` (40111, Warning — the Inbox dropped a fault whose parent is
-  hosted in another domain; it was Debug before vnext#1256),
+  `SubFlowFaultIgnoredDomainMismatch` (40111, retired — the Inbox forwards a fault whose parent is
+  hosted in another domain to the cross-domain fault backup instead of dropping it),
   `PostCommitEventRelayed` (40124, Information), `PostCommitEventRelayFailed` (40125, Warning; 40125,
-  40126 and 40133 carry the sub and parent ids, and say the Inbox backup delivers on a local route
-  only), `PostCommitTerminalRelayLost` (40142, Error — a terminal event not delivered to a parent in
-  another domain), `PostCommitStartFaultSupersededByChildSettlement` (10268, Information),
+  40126 and 40133 carry the sub and parent ids and the route), `PostCommitTerminalRelayLost` (40142,
+  Error — a terminal event not delivered to a parent in another domain and with no backup there),
+  the cross-domain fault backup's `CrossDomainFaultBackupAttemptFailed` (40143, Warning),
+  `CrossDomainFaultBackupStale` (40144, Warning), `CrossDomainFaultBackupDisabled` (40145, Warning),
+  `CrossDomainFaultBackupAcknowledged` (40146, Debug) and `InboxForwardRedeliveredOnErrorStatus`
+  (40147, Warning), `PostCommitStartFaultSupersededByChildSettlement` (10268, Information),
   `PostCommitEventRelayRejected` (40126, Warning), `SubflowTerminalRearmed` (40127, Warning),
   `SubflowTerminalRearmExhausted` (40128, Error), `SubFlowStateChangeParentNotFound` (40129, Warning),
   `SubFlowStateChangeCorrelationNotFound` (40130, Warning), `SubFlowStateChangeOutOfOrder` (40131,
@@ -711,11 +814,37 @@ provider `dapr`, images built from the working tree, scenario `child-fault-xd` 1
 |---|---|
 | CF-01..04: child faults on a direct partner request, on a request proxied by the parent (sync and async), in its own start chain | 4/4 green: parent Active in its boundary target, one incident, correlation closed |
 | CF-06: core parent → partner middle (no error boundary) → partner leaf; the leaf faults | Green. Leaf → middle is in one domain: no relay, the partner Inbox delivered it. The middle faulted on the default path and its own upward fault was relayed to core (this is the `SubflowFaultService` call site) |
-| CF-07: core paused while the partner child faults | Parent stays Busy; partner logs 40125 (`route remote`, both ids) and 40142 at Error, the Inbox 40111. The child's sync request waited 60 s. After unpausing, a re-post of the outbox row (mapping above) settled the parent; a second re-post changed nothing |
+| CF-07 (before the backup existed): core paused while the partner child faults | Parent stays Busy; partner logs 40125 (`route remote`, both ids) and 40142 at Error, the Inbox 40111. The child's sync request waited 60 s. After unpausing, a re-post of the outbox row (mapping above) settled the parent; a second re-post changed nothing |
 | Whole `CrossDomainLab` suite | 51 passed, 4 failed, 2 skipped. The 4 failures are `FileOffloadCrossDomainTests` (the lab's partner sidecar has no `vnext-blob-local` binding, 503 — the same on master) |
 
 Logs of the CF-01..06 run: five `PostCommitEventRelayed` for `InstanceSubFaultedEvent`, all to a core
 parent; none for the leaf → middle fault; one Inbox `SubFlowFaultReceived` for the middle.
+
+**Cross-domain fault backup, 2026-12-02** (council `2026-12-02-sub-fault-cross-domain-backup`; same lab,
+images built from the working tree on `b5a32840` plus the uncommitted backup; core, partner, credit,
+discovery; the lab's Inbox polls at most once a minute when idle — `MaxPollingInterval` 1 min, where
+the shipped default is 10 s — so retries were picked up later than their schedule). Read from
+OpenObserve spans (`sub/fault` on core, `internal/sub-relay/fault` on partner) and the partner's
+`sys_queues."InboxMessages"` rows:
+
+| Case | Result |
+|---|---|
+| CF-01..04, CF-06 with the backup, **before the head start** (20 cross-domain faults) | 5/5 green in each of four runs. Order on core: relay then backup in 20 of 20. Backup arrival minus relay arrival: min 14 ms, p50 29 ms, max 58 ms. The backup arrived while the relay's request was still open in 11 of 20; every delivery answered 200, one incident per parent. This margin is why the head start exists |
+| The same **with the 2 s head start** (5 faults) | 5/5 green. Relay then backup in 5 of 5; backup arrival minus relay arrival 1959–2004 ms; none arrived inside an open relay request. Backup request on core 2 ms (answered by the pre-lock probe) |
+| CF-07a: core's Orchestration and sidecar stopped, the partner child faults, core is back within minutes | The parent left Busy **with no manual step**, one incident. Run 1: core unreachable for 5 min 26 s; attempts at +0, +2 min, +5 min failed (`remote_network_error`, log 40143, 503), the fourth at +9 min 38 s settled the parent. Run 2: core down 3 min 13 s; attempt 2 settled the parent 5 min 37 s after the fault. The first attempt took 17 s (2 s head start + the 15 s bound); later ones about 1 s |
+| CF-07b: core stays down until the Inbox gives up | Five attempts failed; the row was dead-lettered (`Status` 4, `RetryCount` 4) 17 min 42 s after the fault. With core back the parent stayed Busy; 25 s after the documented replay statement it rested in its boundary target with one incident |
+| Whole `CrossDomainLab` suite | 51 passed, 4 failed, 2 skipped — the same as before the backup. The 4 failures are `FileOffloadCrossDomainTests` (the lab's partner sidecar has no `vnext-blob-local` binding; 502 `remote_service_error`) |
+
+Not as predicted: the Inbox picked each retry up 38–58 s after its `NextRetryTime` in three attempts
+(explained by the lab's 1-minute idle poll) and 4 min 19 s after it in one, which that setting does not
+explain; the cause was not established. And the child's own sync request, which waits for the relay,
+took 35–50 s to answer with core's sidecar gone (60 s was measured with core paused). The scenario
+script is `labs/cross-domain/cf07-fault-backup.py` in vnext-example.
+
+**Not run:** a forced backup-first delivery in a synchronous cross-domain start (council condition
+P-8) — it needs a lab flow with a client-facing child start failure and a way to hold the relay; the
+stale-fault check end to end (retry the child while a backup is pending) — pinned at unit level; the
+switch turned off; a rolling update with an older Orchestration behind a new Inbox.
 
 **First version, 2026-11-20** (relay to every parent, no start-compensation guard, no
 `SubflowFaultService` site): CF-01..04 4/4 green; images built from master `e4faefa8` 4/4 red (parent

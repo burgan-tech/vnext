@@ -19,10 +19,11 @@ using Xunit;
 namespace BBT.Workflow.Infrastructure.Tests.Handlers;
 
 /// <summary>
-/// Pins the domain guard of the Inbox sub-fault backup (vnext#1256). The worker forwards only to its
-/// own Orchestration, so a fault whose parent lives in another domain has no backup here: the
-/// child's post-commit relay is its only delivery, and the drop is the one trace left when a parent
-/// never heard of the fault. It was logged at Debug.
+/// Pins the two routes of the Inbox sub-fault handler (vnext#1256). A parent hosted here gets the
+/// fault on its <c>sub/fault</c> endpoint. A parent in another domain used to be a drop — the
+/// worker reaches only its own Orchestration — which left a lost post-commit relay with no backup;
+/// the event now goes to the cross-domain fault backup of the SUB item, on a route that is never
+/// dropped.
 /// </summary>
 public sealed class InstanceSubFaultedEventHandlerTests
 {
@@ -33,18 +34,66 @@ public sealed class InstanceSubFaultedEventHandlerTests
     private readonly RecordingLogger _logger = new();
 
     [Fact]
-    public async Task HandleAsync_WhenTheParentDomainIsNotHostedHere_WarnsAndForwardsNothing()
+    public async Task HandleAsync_WhenTheParentDomainIsNotHostedHere_ForwardsToTheCrossDomainBackupOfTheSubItem()
     {
         _runtime.IsDomainMatch("parent-domain").Returns(false);
-        _runtime.Domain.Returns("child-domain");
+        _runtime.Domain.Returns("primary-domain");
+        var evt = FaultedEvent(subDomain: "child-domain");
 
-        await CreateHandler().HandleAsync(Envelope(FaultedEvent()), CancellationToken.None);
+        await CreateHandler().HandleAsync(Envelope(evt), CancellationToken.None);
 
-        var entry = _logger.Entries.ShouldHaveSingleItem();
-        entry.Level.ShouldBe(LogLevel.Warning);
-        entry.EventId.ShouldBe(DroppedEventId);
-        entry.Message.ShouldContain("parent-domain");
-        entry.Message.ShouldContain("child-domain");
+        // Addressed by the SUB item, which this runtime hosts; the body still names the parent. Sync is
+        // forced off and the route is never dropped: every non-2xx is delivered again.
+        await _forwarder.Received(1).ForwardAsync(
+            HttpMethod.Post,
+            $"api/v1/child-domain/workflows/child-flow/instances/{evt.SubInstanceId}/internal/sub-relay/fault",
+            Arg.Is<SubFlowFaultedInput>(body =>
+                body.InstanceId == evt.InstanceId && body.Domain == "parent-domain" &&
+                body.SubInstanceId == evt.SubInstanceId && body.FaultedAt == evt.FaultedAt && !body.Sync),
+            "child-domain",
+            "child-flow",
+            null,
+            evt.SubInstanceId,
+            Arg.Any<CancellationToken>(),
+            null,
+            true);
+        _logger.Entries.ShouldNotContain(entry => entry.EventId == DroppedEventId);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAnOlderRuntimeRaisedTheEvent_AddressesTheSubItemInThePrimaryDomain()
+    {
+        _runtime.IsDomainMatch("parent-domain").Returns(false);
+        _runtime.Domain.Returns("primary-domain");
+        var evt = FaultedEvent();
+        evt.SubDomain.ShouldBeNull();
+
+        await CreateHandler().HandleAsync(Envelope(evt), CancellationToken.None);
+
+        await _forwarder.Received(1).ForwardAsync(
+            HttpMethod.Post,
+            $"api/v1/primary-domain/workflows/child-flow/instances/{evt.SubInstanceId}/internal/sub-relay/fault",
+            Arg.Any<SubFlowFaultedInput>(),
+            "primary-domain",
+            "child-flow",
+            null,
+            evt.SubInstanceId,
+            Arg.Any<CancellationToken>(),
+            null,
+            true);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenTheEventNamesNoSubFlow_FailsTheDeliveryInsteadOfDroppingIt()
+    {
+        // The sub item cannot be addressed. A throw is re-delivered and ends as a dead letter an
+        // operator can see; a silent return would lose the fault's only backup.
+        _runtime.IsDomainMatch("parent-domain").Returns(false);
+        var evt = FaultedEvent(subFlowName: null);
+
+        await Should.ThrowAsync<InvalidOperationException>(() =>
+            CreateHandler().HandleAsync(Envelope(evt), CancellationToken.None));
+
         await _forwarder.DidNotReceiveWithAnyArgs().ForwardAsync<SubFlowFaultedInput>(
             default!, default!, default!, default!, default!, default, default, default);
     }
@@ -75,7 +124,7 @@ public sealed class InstanceSubFaultedEventHandlerTests
     private InstanceSubFaultedEventHandler CreateHandler() =>
         new(_runtime, _forwarder, Substitute.For<ICorrelationIdProvider>(), _logger);
 
-    private static InstanceSubFaultedEvent FaultedEvent() => new()
+    private static InstanceSubFaultedEvent FaultedEvent(string? subDomain = null, string? subFlowName = "child-flow") => new()
     {
         InstanceId = Guid.NewGuid(),
         SubInstanceId = Guid.NewGuid(),
@@ -84,7 +133,8 @@ public sealed class InstanceSubFaultedEventHandlerTests
         Version = "1.0.0",
         FaultedState = "failed",
         FaultedAt = DateTime.UtcNow,
-        SubFlowName = "child-flow",
+        SubFlowName = subFlowName,
+        SubDomain = subDomain,
         Sync = true
     };
 

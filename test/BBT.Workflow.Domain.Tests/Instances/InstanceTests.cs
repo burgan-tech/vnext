@@ -864,6 +864,9 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
 
         Assert.Equal(parentInstanceId, faultedEvent.InstanceId);
         Assert.Equal(instance.Id, faultedEvent.SubInstanceId);
+        // The sub item's OWN domain, beside the parent's: the cross-domain fault backup addresses the
+        // sub item with it when it delivers this event a second time (vnext#1256).
+        Assert.Equal("child-domain", faultedEvent.SubDomain);
         Assert.Equal("faulted-child-state", faultedEvent.FaultedState);
         Assert.Equal((int)StateType.Intermediate, faultedEvent.FaultedStateType);
         Assert.Equal((int)StateSubType.Error, faultedEvent.FaultedStateSubType);
