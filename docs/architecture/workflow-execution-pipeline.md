@@ -297,6 +297,34 @@ the earlier attempt left on the record (`InstanceTaskJournal.ReplaceRowsOf`, `De
 same transaction) before inserting its own. Task idempotency belongs to the services the tasks call. A task-level
 error-boundary `Retry` is unrelated: it re-invokes one task inside the running hop.
 
+#### What a fault leaves — observable consequences
+
+Accepted as the model's behaviour (decision 2026-12-03). Each item: what changed, before → after.
+
+1. **The instance rests at the SOURCE state, with the pre-hop data.** Before: a failure in OnEntry left the instance
+   Faulted in the hop's TARGET state, and the data of the hop's tasks that had succeeded stayed on it. After: the
+   instance is Faulted in the state the failed hop started from, with the data it had before the hop. The
+   incident's `state` still names the state where the failure happened (the target, for an OnEntry failure), and
+   each task's own output stays on its task row (`functions/tasks`, `InstanceTasks.Response`).
+2. **Only abort and unhandled failures discard the hop.** A failure an error boundary handles — `ignore`, `log`, a
+   task-level `retry` that succeeds, a boundary `transition` (reroute) — does not: the hop completes and its flush
+   writes its data, its state and any incident it recorded. Before → after: unchanged for handled failures;
+   an `abort` (including the one a boundary falls back to when retries run out) and an unhandled failure used to
+   commit the succeeded tasks' data and, in OnEntry, the target state; now they commit neither.
+3. **A `history: none` flow that faults in its start hop keeps no start-body data.** Before: the failed hop's flush
+   wrote the stage's buffered data, the start body included. After: the start body is that hop's own append and is
+   discarded; a `none` instance writes no initial row at creation, so the Faulted instance has no data. A fault in a
+   later inline hop keeps the data of the stage's completed hops.
+4. **Reads of a faulted instance are authorized under the source state's rules.** `queryRoles`
+   (`authorize?queryRoles=true`) and every other state-scoped rule read the instance's current state. Before: an
+   instance that faulted entering a `queryRoles`-protected state was read under that state's grants. After: it
+   rests in the source state and is read under the source state's grants — which may be open.
+5. **A flow that needs a failed task's result on the instance must handle the failure.** Before: a task output a
+   failing task wrote (for example a 404 answer recorded by its output mapping) reached the instance data together
+   with the fault. After: it does not; declare the outcome as handled — an error boundary rule (`ignore`, `log`,
+   a reroute `transition`) or the task's accepted status codes — so the hop completes and writes it, or read the
+   output from `functions/tasks`.
+
 Still committed **mid-hop**, deliberately, until later phases of the single-commit-hop plan move them
 into the flush — a failed hop's discard cannot undo them:
 

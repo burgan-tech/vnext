@@ -114,6 +114,10 @@ and attribute filters (inner join on `InstancesData`) do not find it.
 
 - Post-commit faults, job timeouts and process crashes run in a fresh scope after the in-memory data
   is gone: the instance faults with an incident but without the data since the last flush.
+- A fault in the **start hop** keeps no data: the start body is that hop's own append and is discarded, and a
+  `none` instance writes no initial row at creation. Before (up to the single-commit hop), the failed hop's flush
+  wrote it, so the Faulted instance carried the start body. A fault in a later inline hop keeps the data of the
+  stage's completed hops. See [What a fault leaves](../architecture/workflow-execution-pipeline.md#what-a-fault-leaves--observable-consequences).
 - Retry is not available (`409`): the flow writes no transition record, and retry re-runs the open record of
   the faulted hop.
 - `$PreviousUser` / `$PreviousBehalfOfUser` grants never resolve (no transition history).

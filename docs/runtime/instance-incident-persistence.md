@@ -56,7 +56,11 @@ the one-line imperatives.
   so the fault's reload saw the committed flag; recording after that save once produced two rows for one
   failure (the boundary's verdict plus a bare `ErrorBoundaryAbort` row). The unhandled path does not call
   `ApplyScriptContextChanges`: nothing of a failed hop is kept. An OnEntry failure's incident names the
-  state whose task failed (the target), while the instance rests in the source state.
+  state whose task failed (the target), while the instance rests in the source state — before, it rested Faulted in
+  the target state. Only an abort or an unhandled failure discards the hop; a failure a boundary handles (ignore,
+  log, successful retry, reroute) completes it. Retry then re-runs every task of the hop from the source state.
+  The full list of consequences, each with before/after (authorization under the source state, `history: none`
+  start data, failed task output): [What a fault leaves](../architecture/workflow-execution-pipeline.md#what-a-fault-leaves--observable-consequences).
   A task that fails with **no boundary at any level** takes the unhandled path above: the engine
   returns it with its `TaskError` and no `BoundaryAction`, so the step records the incident and the
   instance faults (vnext#1257; before, it came back error-less and the step read it as success).

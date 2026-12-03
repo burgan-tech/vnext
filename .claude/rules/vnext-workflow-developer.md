@@ -324,6 +324,11 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   `RequestNextTransition(key, ErrorBoundary)` + `SkipToFinalize()`; abort without transition → Fail → fault.
 - A task-level `Retry` re-invokes the task inside the hop (engine retry policy); the instance-level
   `POST …/retry` of a Faulted instance re-runs the WHOLE faulted hop, every task, from the last committed state.
+- Only `abort` and unhandled failures discard the hop; `ignore` / `log` / a successful task `retry` / a reroute
+  complete it. A faulted instance rests at the SOURCE state with the pre-hop data (an OnEntry failure no longer
+  leaves it in the target); reads are then authorized by the source state's `queryRoles`; a `history: none` start-hop
+  fault keeps no start body; a flow needing a failed task's output must handle the failure. Before/after for each:
+  `docs/architecture/workflow-execution-pipeline.md` § What a fault leaves.
 - Error-boundary transitions set `IsErrorBoundaryTransition = true`. Profile exclusions: see the table above.
 
 ## SubFlow Lifecycle

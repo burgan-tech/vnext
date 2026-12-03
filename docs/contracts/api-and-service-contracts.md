@@ -471,7 +471,9 @@ instance — and nothing is capped inline any more, because no surface embeds th
   writes nothing of its own work (no data, no state change), so nothing of it is skipped. Earlier builds
   skipped the tasks that had succeeded before the failure and kept their data. The tasks' services see the
   call again and own their idempotency. `functions/tasks` lists the faulted attempt's rows (the failing
-  task's included) until the retry's own rows replace them.
+  task's included) until the retry's own rows replace them. The faulted instance rests at the source state of
+  the failed hop with its pre-hop data; before, an OnEntry failure left it in the target state. Consequences, each
+  with before/after: [What a fault leaves](../architecture/workflow-execution-pipeline.md#what-a-fault-leaves--observable-consequences).
 - The re-run hop gets the **retry's** body, never the failed request's: a mapping runs on what the
   retry sends. The failed request's body stays on its record (`GET …/transitions`) for a client that
   wants to send it again.
