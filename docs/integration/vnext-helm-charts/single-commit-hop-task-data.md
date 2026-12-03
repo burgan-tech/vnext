@@ -8,7 +8,7 @@ status: pending
 
 ## Context
 
-- vNext PR: the single-commit hop phase 2 PR of milestone v0.0.109 (no PR URL yet)
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1395
 - Milestone: v0.0.109
 - Supersedes item 4 of [write-path-perf-dials](write-path-perf-dials.md) (milestone v0.0.102)
 

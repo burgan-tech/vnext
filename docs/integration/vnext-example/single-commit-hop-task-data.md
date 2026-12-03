@@ -8,10 +8,11 @@ status: pending
 
 ## Context
 
-- vNext PR: the single-commit hop phase 2 PR of milestone v0.0.109 (no PR URL yet)
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1395
 - Milestone: v0.0.109
-- vnext-example branch: `test/single-commit-hop-phase2-expectations` (commit `ac7ee13`) — **no PR URL
-  yet**; it needs this runtime and merges **after** this PR.
+- vnext-example PR: https://github.com/burgan-tech/vnext-example/pull/90 (branch
+  `test/single-commit-hop-phase2-expectations`, stacked on vnext-example#89); it needs this runtime and
+  merges **after** this PR.
 
 ## What changed in the runtime
 

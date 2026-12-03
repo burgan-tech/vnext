@@ -129,8 +129,19 @@ public sealed class HopCommitter(
         bool continuesInline,
         CancellationToken cancellationToken)
     {
-        using var activity = PipelineStepActivityHelper.StartOperationActivity(FlushActivityName);
+        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
+        {
+            await FlushInSpanAsync(instance, workflow, restWrites, continuesInline, cancellationToken);
+        }
+    }
 
+    private async Task FlushInSpanAsync(
+        Instance instance,
+        Definitions.Workflow workflow,
+        Func<CancellationToken, Task>? restWrites,
+        bool continuesInline,
+        CancellationToken cancellationToken)
+    {
         var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
 
         // A history: none stage writes its data once, at the end of the stage — not between its inline hops.
