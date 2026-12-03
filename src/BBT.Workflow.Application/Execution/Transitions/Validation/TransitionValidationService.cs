@@ -30,7 +30,7 @@ public class TransitionValidationService(
     /// <inheritdoc />
     /// <summary>
     /// Validates a transition execution context.
-    /// Railway chain: Transition Schema → State Machine Policy → Master Schema Preview
+    /// Railway chain: Body Shape → Transition Schema → State Machine Policy → Protected Array Write → Master Schema Preview
     /// </summary>
     public async Task<Result> ValidateAsync(
         TransitionExecutionContext context,
@@ -39,8 +39,13 @@ public class TransitionValidationService(
         using var activity = PipelineStepActivityHelper.StartTransitionActivity(
             "Transition.Validate", context.TransitionKey);
 
+        // 0. The body is merged into the instance data (a JSON object) key by key: it must be an object itself
+        // unless the transition's mapping builds the object it writes.
+        var result = ValidateBodyShape(context);
+
         // 1. Transition schema over the body as sent
-        var result = await ValidateSchemaAsync(context, cancellationToken);
+        if (result.IsSuccess)
+            result = await ValidateSchemaAsync(context, cancellationToken);
 
         // 2. State Machine Validation using Specification Pattern
         // Includes: Actor authorization, state transition rules, SubFlow bypass, etc.
@@ -75,12 +80,54 @@ public class TransitionValidationService(
     {
         using var activity = PipelineStepActivityHelper.StartTransitionActivity(
             "Transition.ValidatePolicy", context.TransitionKey);
-        var result = transitionExecutionPolicy.Validate(context);
+        // A job re-entry validates the policy only (its accept checked the body); the body shape is checked again here
+        // so a job accepted by an older runtime, which never checked it, fails as a Result instead of at the data write.
+        var result = ValidateBodyShape(context);
+        if (result.IsSuccess)
+            result = transitionExecutionPolicy.Validate(context);
         if (!result.IsSuccess)
             activity?.SetStatus(ActivityStatusCode.Error, result.Error.Message);
 
         return Task.FromResult(result);
     }
+
+    /// <summary>
+    /// Instance data is a JSON object a request body is merged into key by key. A body that is an array, a string, a
+    /// number or a boolean has no keys to merge: the write funnel would store it as the WHOLE document — every field the
+    /// instance had is gone — or, under a master schema, fault the instance. Refused here with a 400, before the schema,
+    /// the policy and admission, so nothing is touched.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>A JSON null (or no body) carries nothing to merge and passes.</item>
+    /// <item>A transition (or start) with a mapping — a script or a declarative <c>output</c> block — passes: the
+    /// mapping reads the body and returns the object that is written; the write funnel refuses a mapping output that
+    /// is not an object.</item>
+    /// <item>A Manual request the parent relays to its active SubFlow passes: the leaf validates it against its own
+    /// transition. Only the Manual profile runs the forward step (<c>ForwardToActiveSubflowStep</c>, excluded from the
+    /// AutoChain, Scheduled, Event and ErrorBoundary profiles), so any other hop's body is checked here — it would be
+    /// written on this instance.</item>
+    /// <item>Every trigger and both modes: start (<see cref="ValidateStartTransitionAsync"/>), a transition's sync run
+    /// and its async accept all validate here; an async job re-entry carries a body its accept already checked.</item>
+    /// </list>
+    /// </remarks>
+    private static Result ValidateBodyShape(TransitionExecutionContext context)
+    {
+        if (context.Transition?.HasDataMapping == true
+            || IsRelayedToActiveSubflow(context)
+            || InstanceDataShape.NonObjectKind(context.DataElement) is not { } kind)
+        {
+            return Result.Ok();
+        }
+
+        return Result.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
+    }
+
+    /// <summary>The parent relays this request to its active SubFlow: a Manual, non-boundary hop the forward step runs for.</summary>
+    private static bool IsRelayedToActiveSubflow(TransitionExecutionContext context)
+        => context.Trigger == TriggerType.Manual
+           && !context.IsErrorBoundaryTransition
+           && SubflowForwardRule.WillForward(context);
 
     /// <summary>
     /// Master-schema preview (vnext#1255): the write funnel validates the merged document inside the
@@ -234,7 +281,7 @@ public class TransitionValidationService(
             && !string.IsNullOrWhiteSpace(context.Instance?.Key))
         {
             var guardResult = await versionRegistryWriteGuard.ValidateAsync(
-                context.Domain, context.Instance!.Key!, context.DataElement, cancellationToken);
+                context.Domain, context.Instance.Key, context.DataElement, cancellationToken);
             if (!guardResult.IsSuccess)
                 return guardResult;
         }

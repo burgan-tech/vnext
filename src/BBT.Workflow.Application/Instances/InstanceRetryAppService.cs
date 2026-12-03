@@ -224,7 +224,8 @@ public sealed class InstanceRetryAppService(
             RouteValues = input.RouteValues
         };
 
-        logger.InstanceRetryRequested(subflowCorrelation.SubFlowInstanceId.ToString(), subflowCorrelation.SubFlowName);
+        var childId = subflowInput.Instance;
+        logger.InstanceRetryRequested(childId, subflowCorrelation.SubFlowName);
 
         return await instanceRetryGateway.RetryAsync(subflowInput, cancellationToken);
     }
@@ -271,9 +272,10 @@ public sealed class InstanceRetryAppService(
             return await RetryFaultedInstanceWithActiveSubFlowAsync(instance, instance.Subflow!, input, cancellationToken);
         }
 
-        // Standard path: Load workflow -> Find incomplete transition -> Unfault -> Execute
+        // Standard path: Load workflow -> Find incomplete transition -> Refuse a body that cannot be merged -> Unfault -> Execute
         return await LoadWorkflowAsync(input, instance, cancellationToken)
             .BindAsync(data => FindIncompleteTransitionAsync(data.Instance, data.Workflow, cancellationToken))
+            .BindAsync(data => Task.FromResult(RefuseNonObjectRetryBody(data, input)))
             .BindAsync(data => UnfaultAndPersistAsync(data, cancellationToken))
             .BindAsync(data => ExecuteRetryAsync(data, input, cancellationToken));
     }
@@ -329,6 +331,12 @@ public sealed class InstanceRetryAppService(
                 $"Instance {input.Instance} is not in faulted state. Current status: {instance.Status.Code}",
                 input.Instance));
         }
+
+        // A non-object body would be refused by the child's own retry — after the parent below is already unfaulted with
+        // its incident resolved. The parent cannot see whether the child's failed transition maps its body, so it refuses
+        // any non-object body here, before touching anything; a mapped child takes such a body by its own retry endpoint.
+        if (InstanceDataShape.NonObjectKind(input.Data?.Attributes) is { } kind)
+            return Result<RetryInstanceOutput>.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
 
         // Child exists and is Faulted: unfault the parent — committed before the child retry runs,
         // exactly as before — then delegate exactly as the always-had-a-child path does.
@@ -519,7 +527,7 @@ public sealed class InstanceRetryAppService(
 
     /// <summary>
     /// Builds the restart's execution context and invokes the subflow-start handler, both resolved
-    /// from a FRESH DI scope/unit of work (<see cref="IServiceScopeFactory.ExecuteWithWorkflowAsync"/>)
+    /// from a FRESH DI scope/unit of work (<c>IServiceScopeFactory.ExecuteWithWorkflowAsync</c>)
     /// rather than this app service's own ambient one.
     /// <para>
     /// <c>TransitionContextFactory.CreateAsync</c> and <c>StartSubflowJobHandler.HandleAsync</c>
@@ -728,6 +736,27 @@ public sealed class InstanceRetryAppService(
         }
 
         return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Ok((instance, workflow, transition));
+    }
+
+    /// <summary>
+    /// A retry body is merged into the instance data like any other hop's (the pipeline validates it, after the
+    /// unfault): a body that is not a JSON object, for a transition without a mapping, is refused HERE — before the
+    /// unfault commits and resolves the incidents — so the refusal leaves the instance Faulted and retryable instead of
+    /// unfaulted with nothing run (same rule and code as intake, <c>Instance:100058</c>).
+    /// </summary>
+    internal static Result<(Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition)> RefuseNonObjectRetryBody(
+        (Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition) data,
+        RetryInstanceInput input)
+    {
+        // Only a resolved transition WITHOUT a mapping is refused here. One the definition no longer resolves (or a
+        // mapped one) is left to the pipeline, which validates the body against the transition it actually runs.
+        if (InstanceDataShape.NonObjectKind(input.Data?.Attributes) is not { } kind
+            || data.Workflow.FindTransitionInState(data.Transition.TransitionId, data.Transition.FromState) is not { HasDataMapping: false })
+        {
+            return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Ok(data);
+        }
+
+        return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
     }
 
     /// <summary>

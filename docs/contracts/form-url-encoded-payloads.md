@@ -142,6 +142,12 @@ Because auto-detection reserves those four names at the top level, a *raw* paylo
 fields are named exactly `key`, `tags` and/or `stage` and nothing else is indistinguishable from an
 envelope. Send `x-vnext-payload-mode: raw` for that case.
 
+A JSON body that is not an object (an array, a string, a number, a boolean) is read as standard and
+cannot be bound to the envelope: without `x-vnext-payload-mode: raw` it is refused with **400
+`Instance:100058`**. With the header it goes on as raw data, which only a transition with a mapping
+accepts — instance data is a JSON object, and a non-object body would replace it whole
+([instance data merge](../domain/instance-data-merge-concept.md#merge-semantics--the-sharp-edges-client-facing)).
+
 > Getting the mode wrong is not cosmetic: a raw classification wraps the whole body under
 > `attributes`, so a transition or start schema is evaluated against `key`/`tags` instead of the
 > business payload and rejects an otherwise valid request.

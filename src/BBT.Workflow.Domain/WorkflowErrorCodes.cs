@@ -174,6 +174,15 @@ public static class WorkflowErrorCodes
     /// </summary>
     public const string ProtectedArrayWriteRefused = "Instance:100056";
 
+    /// <summary>
+    /// A write that is not a JSON object: a request body (array, string, number, boolean) for a transition or start
+    /// without a mapping, or a mapping / task output. Instance data is a JSON object a body is merged into key by key;
+    /// a non-object would have replaced the whole document. HTTP 400 at intake and for a start; inside a pipeline step
+    /// it fails the step (a task's error boundary decides, an unhandled one faults the instance). Instance:100057 is
+    /// left to another change that claimed it first.
+    /// </summary>
+    public const string InstanceDataNotAnObject = "Instance:100058";
+
     #endregion
 
     #region AI Agent Errors (issue #1105)

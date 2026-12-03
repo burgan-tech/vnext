@@ -1,4 +1,6 @@
 using BBT.Aether;
+using BBT.Aether.ExceptionHandling;
+using BBT.Workflow.Logging;
 
 namespace BBT.Workflow.ExceptionHandling;
 
@@ -31,6 +33,27 @@ public class EncryptionKeyUnavailableException(Guid instanceId, string path) : U
 {
     /// <summary>The first undecryptable path.</summary>
     public string Path { get; } = path;
+}
+
+/// <summary>
+/// A write handed the InstanceData funnel a JSON value that is not an object — a mapping output that returned an array,
+/// a string, a number or a boolean. Instance data is a JSON object that every write is merged into key by key; a
+/// non-object would have replaced the whole document, so the write is refused and nothing is stored. The funnel's
+/// backstop: client bodies are refused earlier at intake, transition and start mapping outputs in the transition data
+/// mapper, task outputs in the task engine — all with the same code, as Results. What still reaches this exception (a
+/// SubFlow output mapping, reported as <c>SubFlowOutputMappingFailed</c>) fails that write. The value is never echoed.
+/// Carries its own HTTP 400 — the status the same code has as a Result — so it needs no entry in the error-code map.
+/// </summary>
+public class InstanceDataNotAnObjectException(Guid instanceId, System.Text.Json.JsonValueKind kind) : UserFriendlyException(
+    code: WorkflowErrorCodes.InstanceDataNotAnObject,
+    message: $"Instance data of \"{instanceId}\" must stay a JSON object; this write carried a JSON " +
+             $"{WorkflowErrors.DescribeKind(kind)} (a mapping or task output must return an object)"), IHasHttpStatusCode
+{
+    /// <summary>The JSON kind the write carried.</summary>
+    public System.Text.Json.JsonValueKind Kind { get; } = kind;
+
+    /// <inheritdoc />
+    public int HttpStatusCode => (int)System.Net.HttpStatusCode.BadRequest;
 }
 
 /// <summary>

@@ -90,7 +90,7 @@ public sealed class InstanceDataWriteService(
         CancellationToken cancellationToken = default,
         Definitions.Workflow? workflow = null,
         bool touchInstance = false) =>
-        AppendCoreWithAsync(instance, delta, versionStrategy, null, cancellationToken, workflow, touchInstance);
+        AppendCoreWithAsync(instance, delta, versionStrategy, null, workflow, touchInstance, cancellationToken);
 
     /// <inheritdoc />
     public Task<InstanceData?> AppendWithAsync(
@@ -101,17 +101,24 @@ public sealed class InstanceDataWriteService(
         CancellationToken cancellationToken = default,
         Definitions.Workflow? workflow = null,
         bool touchInstance = false) =>
-        AppendCoreWithAsync(instance, delta, versionStrategy, inSameTransaction, cancellationToken, workflow, touchInstance);
+        AppendCoreWithAsync(instance, delta, versionStrategy, inSameTransaction, workflow, touchInstance, cancellationToken);
 
     private async Task<InstanceData?> AppendCoreWithAsync(
         Instance instance,
         JsonData delta,
         VersionStrategy? versionStrategy,
         Func<CancellationToken, Task>? inSameTransaction,
-        CancellationToken cancellationToken,
         Definitions.Workflow? workflow,
-        bool touchInstance)
+        bool touchInstance,
+        CancellationToken cancellationToken)
     {
+        // Instance data is a JSON object every write is merged into key by key. A non-object delta (a mapping or task
+        // output that returned an array, a string, a number or a boolean) would be written as the whole document
+        // (JsonCanonicalizer's non-object branch, and the raw first row): refused before anything is read or locked.
+        // A JSON null carries nothing to merge — it is the empty object, the same as no output at all (a null never
+        // clears a key). Client bodies never get here: intake refuses them with the same code (TransitionValidationService).
+        delta = RequireObjectDelta(instance.Id, delta);
+
         // Before the gate: the master schema is loaded once (validation, x-encryption and x-storage all read it), and
         // the x-storage offload runs here — no binding I/O under the instance gate or the row lock, and the buffered
         // (history: none) path below never sees the bytes either.
@@ -124,7 +131,7 @@ public sealed class InstanceDataWriteService(
         // Finish, SubFlow handoff or fault, whose own outcome stamps it.
         if (instance.DataBuffer is { } buffer)
         {
-            var buffered = await AppendBufferedAsync(instance, buffer, delta, versionStrategy, schema, cancellationToken);
+            var buffered = await AppendBufferedAsync(instance, buffer, delta, versionStrategy, schema);
             if (inSameTransaction is not null)
                 await inSameTransaction(cancellationToken);
             return buffered;
@@ -133,6 +140,19 @@ public sealed class InstanceDataWriteService(
         return await AppendCoreAsync(
             instance, delta, versionStrategy, schema, cancellationToken,
             afterPersist: inSameTransaction, touchInstance: touchInstance);
+    }
+
+    /// <summary>
+    /// The delta as an object: itself when it is one, the empty object for a JSON null, otherwise
+    /// <see cref="InstanceDataNotAnObjectException"/> (nothing is read, locked or written).
+    /// </summary>
+    internal static JsonData RequireObjectDelta(Guid instanceId, JsonData delta)
+    {
+        var kind = delta.JsonElement.ValueKind;
+        if (InstanceDataShape.NonObjectKind(kind) is { } refused)
+            throw new InstanceDataNotAnObjectException(instanceId, refused);
+
+        return kind == System.Text.Json.JsonValueKind.Object ? delta : JsonData.Empty;
     }
 
     /// <inheritdoc />
@@ -266,8 +286,7 @@ public sealed class InstanceDataWriteService(
         InstanceDataBuffer buffer,
         JsonData delta,
         VersionStrategy? versionStrategy,
-        SchemaLoad schemaLoad,
-        CancellationToken cancellationToken)
+        SchemaLoad schemaLoad)
     {
         var headRow = buffer.Head;
         var head = headRow is null
@@ -286,11 +305,10 @@ public sealed class InstanceDataWriteService(
         if (!EncryptedValueFormat.MayContainReserved(plan.Content.Json))
             await ValidateAgainstSchemaAsync(schema, plan.Content);
 
+        var numberPolicy = writeOptions.PreserveNumericPrecision ? JsonNumberPolicy.PreservePrecision : JsonNumberPolicy.Legacy;
         var accumulated = buffer.AccumulatedDelta is { } previous
             ? JsonData.FromNormalized(JsonCanonicalizer.MergeAndCanonicalize(
-                previous.JsonElement,
-                delta.JsonElement,
-                writeOptions.PreserveNumericPrecision ? JsonNumberPolicy.PreservePrecision : JsonNumberPolicy.Legacy).NormalizedJson)
+                previous.JsonElement, delta.JsonElement, numberPolicy).NormalizedJson)
             : delta;
 
         var row = buffer.Accept(
@@ -309,9 +327,9 @@ public sealed class InstanceDataWriteService(
         Func<CancellationToken, Task>? afterPersist = null,
         bool touchInstance = false)
     {
-        var context = await dbContextProvider.GetDbContextAsync();
+        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
 
-        return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
+        return await RunLockedAsync(context, instance.Id, async head =>
         {
             var row = await AppendLockedAsync(
                 context, instance, head, delta, versionStrategy, schemaLoad, versionResolver, touchInstance, cancellationToken);
@@ -321,7 +339,7 @@ public sealed class InstanceDataWriteService(
                 await afterPersist(cancellationToken);
 
             return row;
-        });
+        }, cancellationToken);
     }
 
     private async Task<InstanceData?> AppendLockedAsync(
@@ -419,9 +437,9 @@ public sealed class InstanceDataWriteService(
         // needed to know what is being written.
         using var activity = StartAppendActivity(version, Encoding.UTF8.GetByteCount(data.NormalizedJson));
 
-        var context = await dbContextProvider.GetDbContextAsync();
+        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
 
-        var result = await RunLockedAsync<InstanceData>(context, instance.Id, cancellationToken, async head =>
+        var result = await RunLockedAsync<InstanceData>(context, instance.Id, async head =>
         {
             // Publish-path dedup: the same explicit version is written once, ever.
             var existing = await context.InstancesData
@@ -465,7 +483,7 @@ public sealed class InstanceDataWriteService(
             await PersistAsync(
                 context, instance, row, demoteStaleLatest: takesLatest && head is not null, touchInstance: false, cancellationToken);
             return row;
-        });
+        }, cancellationToken);
 
         return result!;
     }
@@ -566,14 +584,14 @@ public sealed class InstanceDataWriteService(
     private async Task<T?> RunLockedAsync<T>(
         WorkflowDbContext context,
         Guid instanceId,
-        CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, Task<T?>> body) where T : class
+        Func<InstanceDataHeadRow?, Task<T?>> body,
+        CancellationToken cancellationToken) where T : class
     {
         var gate = ContextGates.GetValue(context, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            return await RunLockedCoreAsync(context, instanceId, cancellationToken, body);
+            return await RunLockedCoreAsync(context, instanceId, body, cancellationToken);
         }
         finally
         {
@@ -584,8 +602,8 @@ public sealed class InstanceDataWriteService(
     private async Task<T?> RunLockedCoreAsync<T>(
         WorkflowDbContext context,
         Guid instanceId,
-        CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, Task<T?>> body) where T : class
+        Func<InstanceDataHeadRow?, Task<T?>> body,
+        CancellationToken cancellationToken) where T : class
     {
         var options = executionOptions.Value.InstanceDataWrite;
         var schema = SanitizeIdentifier(context.CurrentSchemaName ?? "public");
@@ -705,18 +723,21 @@ public sealed class InstanceDataWriteService(
     /// instance-global sequence. Strategy appends whose planned version differs from the head
     /// start directly at 1; only same-version appends reach this query.
     /// </summary>
-    private async Task<long> ReadLineMaxAsync(
+    private static async Task<long> ReadLineMaxAsync(
         WorkflowDbContext context,
         Guid instanceId,
         string version,
         CancellationToken cancellationToken)
     {
         var schema = SanitizeIdentifier(context.CurrentSchemaName ?? "public");
+        // The schema is an identifier (sanitized, it cannot be a parameter); the values are parameters.
+#pragma warning disable EF1003
         return await context.Database.SqlQueryRaw<long>(
                 $"SELECT COALESCE(MAX(\"VersionNo\"), 0) AS \"Value\" " +
                 $"FROM \"{schema}\".\"InstancesData\" WHERE \"InstanceId\" = {{0}} AND \"Version\" = {{1}}",
                 instanceId, version)
             .FirstAsync(cancellationToken);
+#pragma warning restore EF1003
     }
 
     /// <summary>

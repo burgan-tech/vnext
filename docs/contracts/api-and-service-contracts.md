@@ -64,6 +64,17 @@ route ([File Storage](../runtime/file-storage.md)):
 | `Instance:100052` `FlowDefaultVersionInvalid` | `409` | The flow's registered `defaultVersion` does not resolve to a published version |
 | `Instance:100053` `VersionRegistryUnavailable` | `503` | The version registry could not be read (transient); resolution fails instead of falling back to latest |
 
+### Request body shape (`Instance:100058`)
+
+Instance data is a JSON object that every body is merged into key by key
+([instance data merge](../domain/instance-data-merge-concept.md#merge-semantics--the-sharp-edges-client-facing)):
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `Instance:100058` `InstanceDataNotAnObject` | `400` | The body (`attributes`, or a raw-mode body) is an array, a string, a number or a boolean, on a transition, start or retry **without a mapping** — refused before admission, nothing is touched (`target: attributes`). Also a top-level non-object body sent without `x-vnext-payload-mode: raw`, which cannot be bound to the envelope (`target: body`; it answered 500 before). A transition with a mapping takes any JSON body |
+| `Instance:100058` (task / mapping output) | — | A task output (or its output mapping) that is not an object fails that task (`target`: the task key): its error boundary decides, an unhandled one faults the instance. A failed task response keeps its own failure (its error body is not written). A transition mapping that returns one fails the step and faults the instance; a start mapping fails the start with `400` (with `history: none` the start mapping runs in the start hop, so the instance faults instead). A JSON `null` output writes nothing |
+| `Instance:100058` (retry) | `400` | A retry body that is not an object for an unmapped failed transition, refused before the instance is unfaulted (it stays Faulted). On a parent whose failure sits in a SubFlow child the parent refuses any non-object body, since it cannot see the child's mapping; retry the child itself |
+
 ### Custom function verbs and payload validation
 
 A custom function may declare `verbs[]` and an `inputSchema`. Both are opt-in — a function that

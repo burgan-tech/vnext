@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Shared;
@@ -404,6 +405,66 @@ public static class WorkflowErrors
             "replaced whole when it is written, so this would overwrite them. Change it through a transition with a mapping, " +
             "or as a caller that sees every element field.",
             target: path);
+
+    /// <summary>
+    /// The request body is a JSON <paramref name="kind"/>, not an object, and the transition has no mapping that turns
+    /// it into one. Instance data is a JSON object a body is merged into key by key; a non-object body would replace the
+    /// whole document. The message names the JSON kind only, never the value.
+    /// </summary>
+    public static Error InstanceDataNotAnObject(JsonValueKind kind)
+        => Error.Validation(
+            WorkflowErrorCodes.InstanceDataNotAnObject,
+            $"The request body is a JSON {DescribeKind(kind)}, but instance data is a JSON object that a body is merged " +
+            "into key by key. Send the values inside an object, or use a transition with a mapping that builds the object it writes.",
+            target: "attributes");
+
+    /// <summary>
+    /// The request body itself (not its <c>attributes</c>) is a JSON <paramref name="kind"/> and no
+    /// <c>x-vnext-payload-mode: raw</c> header says it is a free-form body. It is neither a standard payload
+    /// (<c>{ "attributes": … }</c>) nor a business object, so it cannot be bound.
+    /// </summary>
+    public static Error RequestBodyNotAnObject(JsonValueKind kind)
+        => Error.Validation(
+            WorkflowErrorCodes.InstanceDataNotAnObject,
+            $"The request body is a JSON {DescribeKind(kind)}. Send a JSON object (the data itself, or a standard payload " +
+            "{ \"attributes\": { … } }); a transition with a mapping takes a non-object body with the header " +
+            "'x-vnext-payload-mode: raw'.",
+            target: "body");
+
+    /// <summary>
+    /// Task <paramref name="taskKey"/> returned a JSON <paramref name="kind"/> as the data to write. Instance data is a JSON
+    /// object every write is merged into; a non-object output would have replaced the whole document. The task fails
+    /// (its error boundary decides what happens next); the value is never echoed.
+    /// </summary>
+    public static Error TaskOutputNotAnObject(string taskKey, JsonValueKind kind)
+        => Error.Validation(
+            WorkflowErrorCodes.InstanceDataNotAnObject,
+            $"Task \"{taskKey}\" returned a JSON {DescribeKind(kind)} as its data output, but instance data is a JSON object " +
+            "that every write is merged into key by key. The task's output (or its mapping's) must be an object.",
+            target: taskKey);
+
+    /// <summary>
+    /// The mapping of transition <paramref name="transitionKey"/> returned a JSON <paramref name="kind"/> as the data to
+    /// write. Instance data is a JSON object every write is merged into; a non-object would have replaced the whole
+    /// document. The mapping fails (a start answers 400, a transition hop fails its step); the value is never echoed.
+    /// </summary>
+    public static Error MappingOutputNotAnObject(string transitionKey, JsonValueKind kind)
+        => Error.Validation(
+            WorkflowErrorCodes.InstanceDataNotAnObject,
+            $"The mapping of transition \"{transitionKey}\" returned a JSON {DescribeKind(kind)}, but instance data is a JSON " +
+            "object that every write is merged into key by key. The mapping must return an object.",
+            target: transitionKey);
+
+    /// <summary>"array", "string", "number", "boolean", "null" — the JSON name of <paramref name="kind"/>.</summary>
+    internal static string DescribeKind(JsonValueKind kind) => kind switch
+    {
+        JsonValueKind.Array => "array",
+        JsonValueKind.String => "string",
+        JsonValueKind.Number => "number",
+        JsonValueKind.True or JsonValueKind.False => "boolean",
+        JsonValueKind.Object => "object",
+        _ => "null"
+    };
 
     /// <summary>
     /// A request introduced a value carrying the reserved <c>ENCRYPTED:AES256:</c> prefix at <paramref name="path"/>

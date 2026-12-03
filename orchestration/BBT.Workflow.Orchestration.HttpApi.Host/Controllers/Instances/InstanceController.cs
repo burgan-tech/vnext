@@ -162,6 +162,9 @@ public sealed class InstanceController(
         var httpContext = httpContextAccessor.HttpContext;
         var headers = httpContext?.Request.Headers ?? new HeaderDictionary();
 
+        if (UnbindableBody(headers, body) is { } refusedBody)
+            return InstanceResponseActionResultMapper.ToActionResult(Result<StartInstanceOutput>.Fail(refusedBody), HttpContext);
+
         CreateInstanceDto request;
         if (PayloadModeDetector.IsStandard(headers, body))
         {
@@ -192,7 +195,11 @@ public sealed class InstanceController(
 
         var result = await RunDetachedFromClientAsync(
             ct => commandAppService.StartAsync(input, ct),
-            r => Logger.InstanceStartContinuedAfterClientDisconnect(workflow, StartedInstanceId(r)),
+            r =>
+            {
+                var startedId = StartedInstanceId(r);
+                Logger.InstanceStartContinuedAfterClientDisconnect(workflow, startedId);
+            },
             cancellationToken);
         // Shape 200 vs 202 by the EFFECTIVE mode (#1003): a flow/transition executionType definition may
         // have overridden the caller's sync query parameter. When the execution path did not determine it
@@ -200,6 +207,17 @@ public sealed class InstanceController(
         return InstanceResponseActionResultMapper.ToActionResult(
             result, HttpContext, async: (result.IsSuccess ? result.Value?.ExecutedAsync : null) ?? !sync);
     }
+
+    /// <summary>
+    /// A body that is not a JSON object and is read as a standard payload — no <c>x-vnext-payload-mode: raw</c> header
+    /// says it is free-form — cannot be bound to the envelope: an array or a scalar is neither <c>{ "attributes": … }</c>
+    /// nor business data. Answered as a 400 here instead of failing in the binder as a 500. A raw-mode non-object body
+    /// goes on to intake, where a transition without a mapping refuses it (it would replace the whole instance data).
+    /// </summary>
+    internal static Error? UnbindableBody(IHeaderDictionary headers, JsonElement? body)
+        => InstanceDataShape.NonObjectKind(body) is { } kind && PayloadModeDetector.IsStandard(headers, body)
+            ? WorkflowErrors.RequestBodyNotAnObject(kind)
+            : null;
 
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/sub/instances/start")]
@@ -563,7 +581,11 @@ public sealed class InstanceController(
         var result = await RunDetachedFromClientAsync(
             ct => childSubflowCancellationService.CancelChildSubflowAsync(
                 instance, domain, workflow, request.Version, request.Termination, ct),
-            _ => Logger.RunContinuedAfterClientDisconnect("Child cancel", workflow, instance.ToString()),
+            _ =>
+            {
+                var childId = instance.ToString();
+                Logger.RunContinuedAfterClientDisconnect("Child cancel", workflow, childId);
+            },
             cancellationToken);
         return FromResult(result);
     }
@@ -844,6 +866,9 @@ public sealed class InstanceController(
         var httpContext = httpContextAccessor.HttpContext;
         var headers = httpContext?.Request.Headers ?? new HeaderDictionary();
 
+        if (UnbindableBody(headers, body) is { } refusedBody)
+            return InstanceResponseActionResultMapper.ToActionResult(Result<TransitionOutput>.Fail(refusedBody), HttpContext);
+
         TransitionDataInput? data;
         if (body is null)
         {
@@ -867,7 +892,11 @@ public sealed class InstanceController(
 
         var result = await RunDetachedFromClientAsync(
             ct => commandAppService.TransitionAsync(instance, transitionKey, input, ct),
-            r => Logger.TransitionContinuedAfterClientDisconnect(TransitionedInstanceId(r, instance), transitionKey),
+            r =>
+            {
+                var transitionedId = TransitionedInstanceId(r, instance);
+                Logger.TransitionContinuedAfterClientDisconnect(transitionedId, transitionKey);
+            },
             cancellationToken);
 
         // Shape 200 vs 202 by the EFFECTIVE mode (#1003): a flow/transition executionType definition may

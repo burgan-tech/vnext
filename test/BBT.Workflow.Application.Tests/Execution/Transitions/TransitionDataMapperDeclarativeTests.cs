@@ -187,7 +187,7 @@ public sealed class TransitionDataMapperDeclarativeTests
     {
         var caller = Substitute.For<ICallerAccessor>();
         caller.IsAvailable.Returns(true);
-        caller.RolesAsync().Returns(Task.FromResult<IReadOnlyList<string>>(new[] { "approver" }));
+        caller.RolesAsync().Returns(Task.FromResult<IReadOnlyList<string>>(ApproverRoles));
         caller.HasRoleAsync(Arg.Any<string>()).Returns(call => Task.FromResult(call.Arg<string>() == "approver"));
         _callerFactory.ForHop(ExecutionActor.User, Arg.Any<IReadOnlyDictionary<string, string?>?>(), Arg.Any<CancellationToken>())
             .Returns(caller);
@@ -247,6 +247,78 @@ public sealed class TransitionDataMapperDeclarativeTests
         span.Status.ShouldBe(System.Diagnostics.ActivityStatusCode.Error);
     }
 
+    // ── a mapping script's output must be an object (instance data stays a JSON object) ───────────────────
+
+    // Keyed by name so every theory row is serializable (and shown) by the test runner.
+    private static readonly Dictionary<string, Func<object?>> ScriptOutputs = new()
+    {
+        ["list"] = () => new List<int> { 1, 2, 3 },
+        ["object-array"] = () => new object[] { new { a = 1 } },
+        ["json-element-array"] = () => JsonDocument.Parse("[1]").RootElement.Clone(),
+        ["json-node-array"] = () => new System.Text.Json.Nodes.JsonArray(1, 2),
+        ["string"] = () => "text",
+        ["int"] = () => 42,
+        ["decimal"] = () => 1.5m,
+        ["bool"] = () => true,
+        ["null"] = () => null,
+        ["anonymous"] = () => new { a = 1 },
+        ["dictionary"] = () => new Dictionary<string, object?> { ["a"] = 1 },
+        ["expando"] = () => new System.Dynamic.ExpandoObject(),
+        ["json-element-object"] = () => JsonDocument.Parse("""{"a":1}""").RootElement.Clone(),
+        ["json-element-null"] = () => JsonDocument.Parse("null").RootElement.Clone(),
+        ["json-node-object"] = () => new System.Text.Json.Nodes.JsonObject(),
+    };
+
+    public static TheoryData<string, string> NonObjectOutputs => new()
+    {
+        { "list", "array" },
+        { "object-array", "array" },
+        { "json-element-array", "array" },
+        { "json-node-array", "array" },
+        { "string", "string" },
+        { "int", "number" },
+        { "decimal", "number" },
+        { "bool", "boolean" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NonObjectOutputs))]
+    public async Task AScriptReturningANonObject_FailsWithInstance100058_NamingTheKindOnly(string output, string kind)
+    {
+        ArrangeScriptReturning(ScriptOutputs[output]());
+        var (workflow, transition) = WorkflowWithTransition(output: Block(set: [("$.x", "1")]), withScript: true);
+
+        var result = await Map(workflow, transition);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.InstanceDataNotAnObject);
+        result.Error.Message!.ShouldContain($"returned a JSON {kind}");
+        result.Error.Message!.ShouldNotContain("text");
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("anonymous")]
+    [InlineData("dictionary")]
+    [InlineData("expando")]
+    [InlineData("json-element-object")]
+    [InlineData("json-element-null")]
+    [InlineData("json-node-object")]
+    public async Task AScriptReturningAnObjectOrNothing_Passes(string output)
+    {
+        ArrangeScriptReturning(ScriptOutputs[output]());
+        var (workflow, transition) = WorkflowWithTransition(output: Block(set: [("$.x", "1")]), withScript: true);
+
+        (await Map(workflow, transition)).IsSuccess.ShouldBeTrue();
+    }
+
+    private void ArrangeScriptReturning(object? output)
+    {
+        var mapping = Substitute.For<ITransitionMapping>();
+        mapping.Handler(Arg.Any<ScriptContext>()).ReturnsForAnyArgs(Task.FromResult<dynamic>(output!));
+        _scriptEngine.CompileToInstanceAsync<ITransitionMapping>(Arg.Any<ScriptCode>()).ReturnsForAnyArgs(Task.FromResult(mapping));
+    }
+
     private Task<BBT.Aether.Results.Result<object?>> Map(
         Definitions.Workflow workflow, Transition transition, ExecutionActor? actor = null) =>
         CreateMapper().MapTransitionDataAsync(
@@ -268,6 +340,14 @@ public sealed class TransitionDataMapperDeclarativeTests
     internal static void SetOutput(Transition transition, MappingBlock block) =>
         typeof(Transition).GetProperty(nameof(Transition.Output))!.SetValue(transition, block);
 
+    private static readonly string[] ApproverRoles = ["approver"];
+
+    private static readonly JsonSerializerOptions DefinitionOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    };
+
     private static (Definitions.Workflow Workflow, Transition Transition) WorkflowWithTransition(
         MappingBlock output, bool withScript = false)
     {
@@ -283,11 +363,7 @@ public sealed class TransitionDataMapperDeclarativeTests
             "startTransition": {"key": "start", "from": null, "target": "state1", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null}
         }
         """;
-        var workflow = JsonSerializer.Deserialize<Definitions.Workflow>(json, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-        })!;
+        var workflow = JsonSerializer.Deserialize<Definitions.Workflow>(json, DefinitionOptions)!;
         workflow.SetReference(new Reference("mapping-flow", "test-domain", "sys-flows", "1.0.0"));
         var transition = workflow.GetState("state1").Value!.Transitions.First(t => t.Key == "tr1");
         SetOutput(transition, output);
