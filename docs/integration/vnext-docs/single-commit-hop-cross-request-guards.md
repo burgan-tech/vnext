@@ -8,7 +8,7 @@ status: pending
 
 ## Context
 
-- vNext PR: not opened yet (single-commit hop Phase 4, stacked on https://github.com/burgan-tech/vnext/pull/1396)
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1397 (stacked on https://github.com/burgan-tech/vnext/pull/1396)
 - Milestone: v0.0.109
 - Follows [single-commit-hop-failure-retry](single-commit-hop-failure-retry.md). Its list "what a failed hop can still
   have written" loses two bullets with this change (the scheduled-transition job row and the SubProcess correlation);
