@@ -44,20 +44,19 @@ the one-line imperatives.
   `IInstanceIncidentRepository.ResolveAllAsync`, unconditionally — the retry path now loads
   no-tracking, so there is never a graph to save. Pipeline-created incidents are tracked and still
   save through the graph. Pinned by `InstanceIncidentPersistenceTests`.
-- **A task step records the incident BEFORE its own save; nothing records one after a save.** The
-  three task steps (`RunOn{Execute,Entry,Exit}TasksStep`) call `BoundaryOutcomeHandler` and *then*
-  `UpdateAsync(instance, autoSave: true)`, so the row and the `HasActiveIncident` flag commit
-  together. Both step UoWs are non-transactional, which is what makes that save immediately visible.
-  It has to be, because an abort returns `Fail` and `TransitionPipeline.MarkInstanceFaultedAsync`
-  reloads the aggregate in its OWN `RequiresNew` UoW; it skips its fallback incident only when the
-  **committed** flag already says one exists. Recording after the save produced two rows for one
-  failure — the boundary's verdict plus a bare `ErrorBoundaryAbort` pipeline row that was the newer
-  of the two, so `incident.active` on a faulted instance carried no boundary verdict at all. The
-  unhandled path deliberately does NOT call `ApplyScriptContextChanges` (its only payload is a
-  script's `Stage` mutation, which a faulting run should not persist) and wraps the save in
-  try/catch so the step still fails with the original task error. The fallback branch stays: it is
-  the only recorder for pipeline errors with no task error (`ResourceLockConflict`,
-  `TransitionChainDepthExceeded`, policy/schema failures) and for the low-probability failed-save path.
+- **One failure, one incident — with no save in between** (single-commit hop). The three task steps
+  (`RunOn{Execute,Entry,Exit}TasksStep`) only record the incident on the aggregate
+  (`BoundaryOutcomeHandler`); they never save. A continue-style or rerouting outcome keeps the hop going and
+  its flush commits the incident. An abort or an unhandled failure fails the hop, which is discarded
+  (`IHopCommitter.DiscardAsync` hands back the incidents it recorded), and `TransitionPipeline.PersistFaultAsync`
+  moves exactly those incidents onto the reload it faults, in the fault's own transaction. The fallback
+  pipeline incident is written only when the failed hop recorded none and none is active on the reload — the
+  only recorder for pipeline errors with no task error (`ResourceLockConflict`, `TransitionChainDepthExceeded`,
+  policy/schema failures, a failed flush). Before, the step had to save the incident before returning `Fail`
+  so the fault's reload saw the committed flag; recording after that save once produced two rows for one
+  failure (the boundary's verdict plus a bare `ErrorBoundaryAbort` row). The unhandled path does not call
+  `ApplyScriptContextChanges`: nothing of a failed hop is kept. An OnEntry failure's incident names the
+  state whose task failed (the target), while the instance rests in the source state.
   A task that fails with **no boundary at any level** takes the unhandled path above: the engine
   returns it with its `TaskError` and no `BoundaryAction`, so the step records the incident and the
   instance faults (vnext#1257; before, it came back error-less and the step read it as success).
@@ -88,24 +87,24 @@ the one-line imperatives.
   **commit before** `ExecuteRetryAsync`, because the pipeline's `GetActiveAsync` rejects a faulted
   instance. Pinned by
   `InstanceIncidentPersistenceTests.TryUnfaultAsync_FlipsFaultedToActiveAndLeavesNothingForAnAmbientCommitToOverwrite`.
-- **A fault written on a reload is mirrored onto the run's own copy** (vnext#1252). The pipeline
-  faults a reload in a `RequiresNew` unit of work, so the aggregate the run returns still said Busy — or
-  Active for an `updateData` or a `cancel`, which flip nothing in memory — and the sync response, built
-  from it, answered `"status": "A"` for a Faulted instance. `MarkInstanceFaultedAsync` now copies the
-  persisted status columns onto it (`Instance.MirrorPersistedFault`, no events) and aligns its change
-  tracker (`IInstanceRepository.AcceptPersistedStatusAsync`), so the run's commit cannot write a stale
-  status over the fault. The same alignment follows the reserved cancel's takeover of a Faulted instance
-  ([Well-Known Transitions](../domain/well-known-transitions.md#cancel-on-a-faulted-instance)). Pinned by
-  `InstanceIncidentPersistenceTests.MirroringThePersistedFault_LeavesTheCopyNothingToWrite` and
-  `…ACancelTakeoverAlignedOnTheCopy_IsNotWrittenOverAFaultThatFollows`.
+- **The run carries the faulted reload** (vnext#1252). The pipeline faults a reload in a `RequiresNew` unit of
+  work; the aggregate the run held still said Busy — or Active for an `updateData` or a `cancel` — and the sync
+  response, built from it, once answered `"status": "A"` for a Faulted instance. That aggregate also holds the
+  failed hop's discarded work, so `MarkInstanceFaultedAsync` replaces `TransitionExecutionContext.Instance` with
+  the faulted reload, and the discard has cleared the flow unit of work's change tracker, so the run's commit
+  writes nothing over the fault. The reserved cancel's takeover of a Faulted instance still aligns the copy's
+  baseline (`IInstanceRepository.AcceptPersistedStatusAsync`,
+  [Well-Known Transitions](../domain/well-known-transitions.md#cancel-on-a-faulted-instance)). Pinned by
+  `TransitionPipelineTests.RunAsync_WhenAHopFaults_TheRunCarriesTheFaultedReload`,
+  `HopCommitterTests.A_discarded_hop_leaves_its_unit_of_work_nothing_to_write` and
+  `InstanceIncidentPersistenceTests.ACancelTakeoverAlignedOnTheCopy_IsNotWrittenOverAFaultThatFollows`.
 - **A hop that fails before its record is saved still leaves a record for retry** (vnext#1252).
   `CreateTransitionRecordStep` runs the mapping, the key check and the data write (with the
-  master-schema check) before it saves the transition record. When one of them fails, it saves the
-  record unfinished first, then lets the failure travel on to the fault, so `retry` finds the hop
-  instead of answering `Instance:100028`. Only for hops retry can re-run: manual by definition, not an
+  master-schema check) before it stages the transition record. When one of them fails, it stages the
+  record anyway, then lets the failure travel on; the hop is discarded and the fault writes the record
+  unfinished, so `retry` finds the hop instead of answering `Instance:100028`. Only for hops retry can re-run: manual by definition, not an
   error-boundary hop, not a retry's own re-run (its original record is still open), not `history: none`.
-  The save is best effort: when it fails, `FailedTransitionRecordNotSaved` (10272) is logged, retry still
-  answers `Instance:100028`, and the reserved cancel is the way out.
+  The record is part of the fault's single transaction: written with the Faulted instance, or not at all.
 
 ## Stack traces
 

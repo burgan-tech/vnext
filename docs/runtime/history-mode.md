@@ -62,7 +62,7 @@ SubProcess (`P`) children are exempt, and a `none` child under a `full` parent i
 ## Persistence
 
 **`InstanceTransitions` / `InstanceTasks` are never written.** `CreateTransitionRecordStep` keeps the
-record in memory (scripts still read `CurrentTransition`; marked fresh so no task-journal probe runs)
+record in memory (scripts still read `CurrentTransition`)
 and only saves the instance's own fields; `FinalizeTransitionStep` skips the record update (incidents
 are still resolved); `TaskExecutionEngine` uses no persistence strategy.
 
@@ -85,7 +85,7 @@ Write points — each is the hop flush that ends the stage, in the same transact
 | Finish | rest (`CommitAtRestAsync`) | Completed never commits without its data |
 | SubFlow handoff | handoff (`CommitAsync`) | Written with the correlation, before `StartSubflowJob`: the child's input mapping, the output mapping and the resume read the parent from the database |
 | Rest with an open SubFlow / under a non-owner | rest (`CommitAtRestAsync`) | |
-| In-pipeline fault | the failed hop's flush (`CommitAsync`) | Best effort; a failed write is logged (`FailedHopFlushFailed`) and the fault proceeds |
+| In-pipeline fault | the fault's own transaction (`CommitFaultAsync`) | The failed hop is discarded: the fault writes the data of the stage's **completed** hops (each inline hop checkpoints the buffer), never the failed hop's own appends, together with the Faulted instance. A non-Finish rest is a completed hop: it is flushed first, then faulted |
 
 Row count: one per instance without SubFlow; with N SubFlow states visited, at most `1 + 2·N` (the
 handoff write plus the SubFlow output-mapping append, which runs on a reloaded parent and stays a
@@ -114,8 +114,8 @@ and attribute filters (inner join on `InstancesData`) do not find it.
 
 - Post-commit faults, job timeouts and process crashes run in a fresh scope after the in-memory data
   is gone: the instance faults with an incident but without the data since the last flush.
-- Retry is not available (`409`): the flow writes neither the open transition record nor the task
-  journal retry relies on.
+- Retry is not available (`409`): the flow writes no transition record, and retry re-runs the open record of
+  the faulted hop.
 - `$PreviousUser` / `$PreviousBehalfOfUser` grants never resolve (no transition history).
 - `x-encryption` fields are sealed at flush; during the run scripts see newly written values in
   plaintext, and `DecryptAsync` returns null for them (true of every hop's buffered data).
