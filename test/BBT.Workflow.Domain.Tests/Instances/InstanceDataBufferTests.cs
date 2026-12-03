@@ -175,6 +175,20 @@ public class InstanceDataBufferTests
     }
 
     [Fact]
+    public void Rollback_ResetsTheMovedHeadVerdict_AsAFlushDoes()
+    {
+        // A parked-gate recheck reads FlushedOntoMovedHead; a discarded hop wrote nothing, so it must not inherit an
+        // earlier hop's verdict.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        instance.DataBuffer!.RecordFlushHead(true);
+
+        instance.DataBuffer.Rollback();
+
+        instance.DataBuffer.FlushedOntoMovedHead.ShouldBeFalse();
+    }
+
+    [Fact]
     public void MarkFlushed_ClearsTheCheckpoint()
     {
         var instance = InstanceFactory.CreateDefault();

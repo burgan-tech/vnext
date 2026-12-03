@@ -1254,6 +1254,65 @@ public class TransitionPipelineTests
     }
 
     [Fact]
+    public async Task RunAsync_AHopThatFailsWhileParkedInAGate_IsDiscarded_AndAsksForNoRecheck()
+    {
+        // A discarded hop never reaches its rest point: no recheck, and a moved-head verdict from an earlier flush is
+        // reset by the discard, so nothing of the failed hop reaches TransitionRunner's recheck.
+        var context = CreateGateContext("to-gate", currentState: "gate");
+        context.Instance.Busy();
+        context.Instance.EnableDataBuffering();
+        context.Instance.DataBuffer!.RecordFlushHead(true);
+        var buffer = context.Instance.DataBuffer;
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Auto)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("rule.failed", "the gate's rule threw")));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        context.GateRecheck.ShouldBeNull();
+        buffer.FlushedOntoMovedHead.ShouldBeFalse();
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default!, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_AGateWinnerThatFaults_GoesThroughTheFaultWrite_ThenReleasesTheClaim()
+    {
+        // The recheck's takeover stage is a hop like any other: its failure is discarded and written by the fault, and
+        // the claim it arrived with is released after that write (the fault reload neither reads nor writes the claim).
+        var context = CreateGateContext("go", currentState: "gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        workflowContext.IsPreReserved = true;
+        workflowContext.HoldsContinuationClaim = true;
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.OwnerReentry);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnEntry)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom")));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        context.GateRecheck.ShouldBeNull();
+        Received.InOrder(() =>
+        {
+            _hopCommitter.CommitFaultAsync(
+                Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+                Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
+            _mockInstanceRepository.ReleaseContinuationClaimAsync(context.InstanceId, Arg.Any<CancellationToken>());
+        });
+    }
+
+    [Fact]
     public async Task RunAsync_UpdateData_ReservedFromActive_NeedsNoClaim()
     {
         // An Active instance is reserved by the Busy CAS itself, which is already exclusive.

@@ -228,5 +228,9 @@ public sealed class InstanceDataBuffer
             _strategies.Clear();
             _strategies.AddRange(_checkpointStrategies);
         }
+
+        // The discarded hop wrote nothing, so no flush merged onto a moved head for it: a verdict left by an earlier
+        // hop must not reach a gate recheck (as every flush resets it, so does a discard).
+        FlushedOntoMovedHead = false;
     }
 }

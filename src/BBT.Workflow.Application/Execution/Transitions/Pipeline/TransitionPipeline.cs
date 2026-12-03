@@ -1031,6 +1031,8 @@ public class TransitionPipeline
         context.Directives.ConsumeDeferredEvents();
         context.Directives.ConsumePostCommitJobs();
         context.Directives.ConsumeNextTransition();
+        // A faulted instance has no parked gate: nothing for TransitionRunner to recheck after the fault.
+        context.GateRecheck = null;
 
         var (instance, commitContext) = await PersistFaultAsync(context, error, discarded, publishCleanup, cancellationToken);
 
