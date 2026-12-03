@@ -1111,6 +1111,20 @@ public static partial class WorkflowLogs
         Guid instanceId,
         string transitionKey);
 
+    /// <summary>
+    /// Logs when a job a hop armed could not be enqueued after the hop's flush committed. The hop is written and its
+    /// job row stays; the scheduler never received the job, so it does not fire.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10288,
+        Level = LogLevel.Error,
+        Message = "Enqueue of a job armed by transition {TransitionKey} failed after its hop was written. InstanceId={InstanceId}")]
+    public static partial void FlushedJobArmFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
 
     /// <summary>
     /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent

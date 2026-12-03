@@ -495,12 +495,6 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     Task AcceptPersistedStatusAsync(Instance instance, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Writes the long-poll acknowledge token as one set-based UPDATE — the arm is a single
-    /// column, so saving the whole aggregate for it was pure overhead. Raises no events.
-    /// </summary>
-    Task ArmLongPollAckAsync(Guid instanceId, Guid token, CancellationToken cancellationToken = default);
-
-    /// <summary>
     /// Checks if an active instance exists with the specified key, excluding the given instance ID.
     /// </summary>
     /// <param name="key">The key to check for duplicates.</param>

@@ -850,17 +850,6 @@ public sealed class EfCoreInstanceRepository(
         }
     }
 
-    /// <inheritdoc />
-    public async Task ArmLongPollAckAsync(Guid instanceId, Guid token, CancellationToken cancellationToken = default)
-    {
-        await (await GetDbSetAsync())
-            .Where(i => i.Id == instanceId)
-            .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(i => i.LongPollAckToken, token)
-                    .SetProperty(i => i.ModifiedAt, DateTime.UtcNow),
-                cancellationToken);
-    }
-
     /// <summary>
     /// Awaits the detailed (DataList + open-correlation) query inside an
     /// <c>Instance.Query.Prepare</c> span.

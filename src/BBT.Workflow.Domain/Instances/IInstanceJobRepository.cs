@@ -20,7 +20,8 @@ public interface IInstanceJobRepository : IRepository<InstanceJob, Guid>
     /// Whether the instance has any active job other than <paramref name="exceptJobName"/> — a single
     /// <c>EXISTS</c> on the partial active-job index. Used to decide whether a terminal cleanup event has
     /// anything to cancel; the job that is executing right now is excluded because its own handler closes
-    /// its row after the run.
+    /// its row after the run. A row staged on this unit of work and not yet written (a job the running hop armed,
+    /// written by its flush) counts as well.
     /// </summary>
     /// <param name="instanceId">The owning instance.</param>
     /// <param name="exceptJobName">The job name to ignore; <c>null</c> counts every active job.</param>

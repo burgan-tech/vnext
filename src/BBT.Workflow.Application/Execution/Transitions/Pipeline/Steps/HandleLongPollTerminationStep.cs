@@ -24,7 +24,6 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 /// <see cref="ILongPollAckResumeService"/>.
 /// </summary>
 public sealed class HandleLongPollTerminationStep(
-    IInstanceRepository instanceRepository,
     IInstanceJobRepository jobRepository,
     IBackgroundJobService backgroundJobService,
     IGuidGenerator guidGenerator,
@@ -59,14 +58,11 @@ public sealed class HandleLongPollTerminationStep(
         }
 
         var token = guidGenerator.Create();
-        // In-memory arm keeps the pipeline's aggregate consistent; the persistence is ONE
-        // set-based UPDATE of the token column instead of saving the whole aggregate. The full
-        // save's incidental flush of other pending changes is covered by the job insert below
-        // (autoSave: true).
+        // The marker is armed on the hop's aggregate only: the hop's flush writes it together with the state it
+        // belongs to, and a discarded hop leaves no marker behind.
         context.Instance.ArmLongPollAck(token);
-        await instanceRepository.ArmLongPollAckAsync(context.InstanceId, token, cancellationToken);
 
-        await ScheduleFallbackAsync(context, token, resolution.LongPoll!.FallbackTimeoutSeconds, cancellationToken);
+        await StageFallbackAsync(context, token, resolution.LongPoll!.FallbackTimeoutSeconds, cancellationToken);
 
         logger.LongPollTerminationArmed(
             context.InstanceId,
@@ -81,8 +77,8 @@ public sealed class HandleLongPollTerminationStep(
             {
                 d.RequestEpilogue(EpilogueMode.Skip);
                 d.MarkTerminal();
-                // The arm's set-based UPDATE above stamped Instances.ModifiedAt: it is the write that
-                // closes this hop, so a same-state hop's pending stamp is not applied again at settlement.
+                // The marker changes the instance row, so the hop's flush stamps Instances.ModifiedAt for it:
+                // a same-state hop's pending stamp is not applied again at settlement.
                 d.CloseModifiedAtStamp();
             },
             SkipToOrder = LifecycleOrder.Finalize
@@ -134,11 +130,11 @@ public sealed class HandleLongPollTerminationStep(
     }
 
     /// <summary>
-    /// Schedules the one-shot fallback resume job and tracks it so acknowledge can cancel it.
-    /// The job name carries the well-known key suffix so the existing transition-key cancellation
-    /// path can target it.
+    /// Stages the one-shot fallback resume job's tracking row (so acknowledge can cancel it) on the hop's change set
+    /// and defers its scheduler enqueue until the hop's flush has committed — a discarded hop arms nothing. The job
+    /// name carries the well-known key suffix so the existing transition-key cancellation path can target it.
     /// </summary>
-    private async Task ScheduleFallbackAsync(
+    private async Task StageFallbackAsync(
         TransitionExecutionContext context,
         Guid token,
         int fallbackSeconds,
@@ -173,14 +169,7 @@ public sealed class HandleLongPollTerminationStep(
             ["instanceId"] = context.InstanceId.ToString()
         };
 
-        var jobId = await backgroundJobService.EnqueueAsync(
-            LongPollAckTimeoutJobHandler.HandlerName,
-            jobName.Value,
-            payload,
-            schedule,
-            metadata,
-            directly: true,
-            cancellationToken: cancellationToken);
+        var jobId = guidGenerator.Create();
 
         await jobRepository.InsertAsync(
             InstanceJob.Create(
@@ -191,8 +180,18 @@ public sealed class HandleLongPollTerminationStep(
                 context.WorkflowKey,
                 context.InstanceId,
                 executeAt),
-            true,
+            false,
             cancellationToken);
+
+        context.Directives.DeferJobArmUntilFlushed(ct => backgroundJobService.EnqueueAsync(
+            LongPollAckTimeoutJobHandler.HandlerName,
+            jobName.Value,
+            payload,
+            schedule,
+            metadata,
+            directly: true,
+            jobId: jobId,
+            cancellationToken: ct));
     }
 
     /// <summary>

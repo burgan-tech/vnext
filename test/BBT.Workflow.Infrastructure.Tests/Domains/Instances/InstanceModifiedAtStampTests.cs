@@ -306,25 +306,6 @@ public sealed class InstanceModifiedAtStampTests(InstanceModifiedAtStampTests.Po
         (await ReadRowAsync(seeded.Id)).ModifiedAt.ShouldBeGreaterThan(before.ModifiedAt);
     }
 
-    /// <summary>
-    /// The long-poll arm closes a same-state hop that pauses there (<c>HandleLongPollTerminationStep</c> closes
-    /// the pending stamp), so the arm must stamp ModifiedAt itself.
-    /// </summary>
-    [Fact]
-    public async Task The_long_poll_arm_stamps_ModifiedAt()
-    {
-        var seeded = await CreateInstanceAsync("draft");
-        var before = await ReadRowAsync(seeded.Id);
-        await Task.Delay(ClockStepMs);
-
-        await using (var ctx = CreateContext())
-        {
-            await CreateRepository(ctx).ArmLongPollAckAsync(seeded.Id, Guid.NewGuid());
-        }
-
-        (await ReadRowAsync(seeded.Id)).ModifiedAt.ShouldBeGreaterThan(before.ModifiedAt);
-    }
-
     /// <summary>A detached aggregate saved through Update() carries the stamp the domain method set.</summary>
     [Fact]
     public async Task Detached_terminal_update_stamps_ModifiedAt()

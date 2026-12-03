@@ -8,6 +8,8 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.BackgroundJob;
+using BBT.Aether.Guids;
+using BBT.Aether.Domain.Entities;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution;
 using BBT.Workflow.Execution.Pipeline;
@@ -41,12 +43,14 @@ public class ScheduleTransitionsStepTests
     private readonly IInstanceJobRepository _jobRepository = Substitute.For<IInstanceJobRepository>();
     private readonly IInstanceRepository _instanceRepository = Substitute.For<IInstanceRepository>();
     private readonly IRuntimeInfoProvider _runtimeInfoProvider = Substitute.For<IRuntimeInfoProvider>();
+    private readonly IGuidGenerator _guidGenerator = Substitute.For<IGuidGenerator>();
 
     private ScheduleTransitionsStep CreateStep() => new(
         _backgroundJobService,
         new CallerScopedTimerEvaluator(_taskTimerService),
         _scriptContextFactory,
         _jobRepository,
+        _guidGenerator,
         _instanceRepository,
         NullLogger<ScheduleTransitionsStep>.Instance,
         _runtimeInfoProvider);
@@ -116,6 +120,44 @@ public class ScheduleTransitionsStepTests
         _backgroundJobService.ReceivedCalls().ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task ArmedTimer_StagesItsRowUnsaved_AndEnqueuesOnlyWhenTheHopFlushRunsTheDeferredArm()
+    {
+        // Single-commit hop: the row joins the hop's flush (no autoSave) and the scheduler is reached only after it.
+        var jobId = Guid.NewGuid();
+        _guidGenerator.Create().Returns(jobId);
+        SetupRealScriptContext();
+        _taskTimerService.ExecuteTimerAsync(Arg.Any<ScriptCode>(), Arg.Any<ScriptContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<TimerSchedule>.Ok(TimerSchedule.FromDuration(TimeSpan.FromMinutes(5))));
+        var context = CreateContextWithScheduledTarget();
+
+        var result = await CreateStep().ExecuteAsync(context, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        await _jobRepository.Received(1).InsertAsync(
+            Arg.Is<InstanceJob>(j => j.Id == jobId && j.JobId == jobId && j.InstanceId == context.InstanceId),
+            false,
+            Arg.Any<CancellationToken>());
+        await _jobRepository.DidNotReceive().InsertAsync(Arg.Any<InstanceJob>(), true, Arg.Any<CancellationToken>());
+        _backgroundJobService.ReceivedCalls().ShouldBeEmpty();
+
+        var arms = context.Directives.ConsumeJobArms();
+        arms.Count.ShouldBe(1);
+        await arms[0](CancellationToken.None);
+
+        await _backgroundJobService.Received(1).EnqueueAsync(
+            Arg.Any<string>(),
+            Arg.Any<string>(),
+            Arg.Any<BBT.Workflow.BackgroundJobs.Payloads.TransitionTimerPayload>(),
+            Arg.Any<string>(),
+            Arg.Any<Dictionary<string, object>?>(),
+            Arg.Any<JobScheduleFailurePolicy?>(),
+            true,
+            jobId,
+            Arg.Any<JobKind?>(),
+            Arg.Any<CancellationToken>());
+    }
+
     // ── caller roles in timer scripts (council 2026-11-12-script-caller-roles-background, Chair override) ──
 
     [Fact]
@@ -168,6 +210,7 @@ public class ScheduleTransitionsStepTests
             _taskTimerService, new CallerAccessorFactory(resolver, NullLogger<CallerAccessorFactory>.Instance)),
         _scriptContextFactory,
         _jobRepository,
+        _guidGenerator,
         _instanceRepository,
         NullLogger<ScheduleTransitionsStep>.Instance,
         _runtimeInfoProvider);

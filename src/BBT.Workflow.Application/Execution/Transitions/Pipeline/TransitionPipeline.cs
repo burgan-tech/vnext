@@ -720,13 +720,36 @@ public class TransitionPipeline
         try
         {
             await commit(cancellationToken);
-            return Result.Ok();
         }
         catch (Exception ex)
         {
             _logger.HopCommitFailed(ex, context.InstanceId, context.TransitionKey);
             context.FailureCause = ex;
             return Result.Fail(Error.Failure("HopCommitFailed", ex.Message));
+        }
+
+        await ArmFlushedJobsAsync(context, cancellationToken);
+        return Result.Ok();
+    }
+
+    /// <summary>
+    /// Enqueues the jobs the hop armed (<see cref="PipelineDirectives.DeferJobArmUntilFlushed"/>) now that their
+    /// tracking rows are committed. The scheduler itself is called after the unit of work completes, as for every
+    /// enqueue. The hop is written by then, so a failed enqueue cannot undo it: it is logged, and the job's row stays
+    /// for the state function and the cancellation paths, as an arm that the scheduler never accepted.
+    /// </summary>
+    private async Task ArmFlushedJobsAsync(TransitionExecutionContext context, CancellationToken cancellationToken)
+    {
+        foreach (var arm in context.Directives.ConsumeJobArms())
+        {
+            try
+            {
+                await arm(cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                _logger.FlushedJobArmFailed(ex, context.InstanceId, context.TransitionKey);
+            }
         }
     }
 
@@ -1018,11 +1041,6 @@ public class TransitionPipeline
 
         await using var statusScope = await _statusLock.AcquireAsync(context.LockKey, cancellationToken);
 
-        // Decided HERE, on the failed hop's own unit of work, not inside PersistFaultAsync's RequiresNew
-        // scope: a job row this hop inserted is still uncommitted (the outer unit of work commits after
-        // the fault) and only this scope can see it. A probe the failed transaction can no longer run
-        // throws, and that answers "raise the event".
-        var publishCleanup = await IsFaultCleanupNeededAsync(context, cancellationToken);
 
         // The failed hop is discarded: its tracked changes leave this unit of work (which commits after the fault),
         // its data appends, journal, incidents and events leave the aggregate, and the work it queued for after the
@@ -1030,7 +1048,16 @@ public class TransitionPipeline
         var discarded = await _hopCommitter.DiscardAsync(context.Instance, UnwrittenRecordOf(context), cancellationToken);
         context.Directives.ConsumeDeferredEvents();
         context.Directives.ConsumePostCommitJobs();
+        context.Directives.ConsumeJobArms();
         context.Directives.ConsumeNextTransition();
+
+        // Decided HERE, on the failed hop's own unit of work, not inside PersistFaultAsync's RequiresNew scope: a job
+        // row an earlier hop of this unit of work wrote may still be uncommitted (a transactional unit of work commits
+        // after the fault) and only this scope can see it. After the discard, so the jobs the failed hop only staged
+        // (gone with it) are not counted. A probe the failed transaction can no longer run throws, and that answers
+        // "raise the event".
+        var publishCleanup = await IsFaultCleanupNeededAsync(context, cancellationToken);
+
         // A faulted instance has no parked gate: nothing for TransitionRunner to recheck after the fault.
         context.GateRecheck = null;
 
