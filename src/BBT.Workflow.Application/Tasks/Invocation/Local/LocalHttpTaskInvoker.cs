@@ -83,9 +83,9 @@ public sealed class LocalHttpTaskInvoker(
         if (!binding.ValidateSSL)
         {
             if (isExternalHttpLabel)
-                logger.ExternalHttpTaskSslValidationDisabled(taskKey, binding.Url);
+                logger.ExternalHttpTaskSslValidationDisabled(taskKey, TransientInputDiagnostics.Url(binding.Url));
             else
-                logger.LocalTaskInvocationSslValidationDisabled(taskKey, taskTypeLabel, binding.Url);
+                logger.LocalTaskInvocationSslValidationDisabled(taskKey, taskTypeLabel, TransientInputDiagnostics.Url(binding.Url));
         }
 
         var result = await HttpTaskInvocation.SendAsync(
@@ -101,17 +101,17 @@ public sealed class LocalHttpTaskInvoker(
         if (!result.IsSuccess && HttpTaskInvocation.WasCancelled(result))
         {
             if (isExternalHttpLabel)
-                logger.ExternalHttpTaskRequestCancelled(taskKey, binding.Url);
+                logger.ExternalHttpTaskRequestCancelled(taskKey, TransientInputDiagnostics.Url(binding.Url));
             else
                 logger.LocalTaskInvocationCancelled(taskKey, taskTypeLabel);
         }
         else if (!result.IsSuccess && result.StatusCode is null)
         {
             if (isExternalHttpLabel)
-                logger.ExternalHttpTaskRequestFailed(taskKey, binding.Url, result.ErrorMessage ?? "Unknown error");
+                logger.ExternalHttpTaskRequestFailed(taskKey, TransientInputDiagnostics.Url(binding.Url), TransientInputDiagnostics.Text(result.ErrorMessage) ?? "Unknown error");
             else
                 logger.LocalTaskInvocationFailed(
-                    taskKey, taskTypeLabel, result.ErrorMessage ?? "Unknown error",
+                    taskKey, taskTypeLabel, TransientInputDiagnostics.Text(result.ErrorMessage) ?? "Unknown error",
                     LocalInvocationResultMapper.HasExceptionType(result, out var exceptionType)
                         ? exceptionType
                         : null);

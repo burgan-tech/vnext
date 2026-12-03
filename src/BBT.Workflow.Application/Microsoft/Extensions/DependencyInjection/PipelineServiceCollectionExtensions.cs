@@ -137,6 +137,8 @@ public static class PipelineServiceCollectionExtensions
         services.AddScoped<TransitionPipeline>();
         // x-storage swap at sync and async transition admission (spec §3).
         services.AddScoped<BBT.Workflow.Files.IFileAdmission, BBT.Workflow.Files.FileAdmission>();
+        // transientInput (vnext#1237): the declared fields are taken out of the request at intake.
+        services.AddScoped<ITransientInputAdmission, TransientInputAdmission>();
 
         // Error Boundary Services (used by TaskCoordinator for task-level error handling)
         services.AddScoped<IErrorNormalizer, ErrorNormalizer>();

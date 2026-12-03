@@ -31,7 +31,8 @@ public sealed class ExecutionErrorFactory : IExecutionErrorFactory
             Layer = ErrorLayer.Task,
             ExceptionType = normalized.ExceptionType,
             StatusCode = normalized.StatusCode,
-            Message = normalized.Message,
+            // transientInput (vnext#1237): inside a hop that admitted transient values the text is withheld at its origin.
+            Message = TransientInputDiagnostics.Text(normalized.Message) ?? string.Empty,
             Source = normalized.Source,
             IsTransient = normalized.IsTransient,
             OriginalCode = normalized.OriginalCode
@@ -42,10 +43,10 @@ public sealed class ExecutionErrorFactory : IExecutionErrorFactory
             TaskKey = taskKey,
             TaskType = taskType,
             StatusCode = normalized.StatusCode,
-            ErrorMessage = exception.Message,
+            ErrorMessage = TransientInputDiagnostics.Text(exception.Message),
             // The whole rendering — type, message and inner exceptions with their frames — not the
             // outer frames alone: the cause of a wrapped failure is the inner exception (vnext#1268).
-            StackTrace = exception.ToString(),
+            StackTrace = TransientInputDiagnostics.StackTrace(exception.ToString()),
             NormalizedError = taskNormalizedError,
             ExecutionDurationMs = executionDurationMs,
             Metadata = new Dictionary<string, object>
@@ -73,7 +74,7 @@ public sealed class ExecutionErrorFactory : IExecutionErrorFactory
             Layer = ErrorLayer.Task,
             ExceptionType = normalized.ExceptionType,
             StatusCode = normalized.StatusCode,
-            Message = normalized.Message,
+            Message = TransientInputDiagnostics.Text(normalized.Message) ?? string.Empty,
             Source = normalized.Source,
             IsTransient = normalized.IsTransient,
             OriginalCode = normalized.OriginalCode
@@ -84,7 +85,7 @@ public sealed class ExecutionErrorFactory : IExecutionErrorFactory
             TaskKey = taskKey,
             TaskType = taskType,
             StatusCode = normalized.StatusCode,
-            ErrorMessage = error.Message,
+            ErrorMessage = TransientInputDiagnostics.Text(error.Message),
             NormalizedError = taskNormalizedError,
             ExecutionDurationMs = executionDurationMs
         };
@@ -111,13 +112,27 @@ public sealed class ExecutionErrorFactory : IExecutionErrorFactory
     public ExecutionError CreateFromResponse(StandardTaskResponse response, string taskKey, string taskType, long executionDurationMs)
     {
         var normalizedError = _errorNormalizer.NormalizeTaskResponse(response, taskKey, taskType);
-         
+        if (TransientInputDiagnostics.IsWithholding)
+        {
+            normalizedError = new NormalizedError
+            {
+                Code = normalizedError.Code,
+                Layer = normalizedError.Layer,
+                ExceptionType = normalizedError.ExceptionType,
+                StatusCode = normalizedError.StatusCode,
+                Message = TransientInputDiagnostics.WithheldText,
+                Source = normalizedError.Source,
+                IsTransient = normalizedError.IsTransient,
+                OriginalCode = normalizedError.OriginalCode
+            };
+        }
+
         return new ExecutionError
         {
             TaskKey = taskKey,
             TaskType = taskType,
             StatusCode = response.StatusCode,
-            ErrorMessage = response.ErrorMessage,
+            ErrorMessage = TransientInputDiagnostics.Text(response.ErrorMessage),
             NormalizedError = normalizedError,
             ExecutionDurationMs = executionDurationMs,
             Metadata = response.Metadata

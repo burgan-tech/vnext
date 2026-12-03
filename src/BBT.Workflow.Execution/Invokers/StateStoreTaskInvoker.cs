@@ -100,7 +100,7 @@ public sealed class StateStoreTaskInvoker : ITaskInvoker<StateStoreBinding>
         {
             _logger.LogError(
                 "State store operation failed: {StoreName}/{Command}, Error: {Error}, ExceptionType: {ExceptionType}",
-                storeName, command, result.ErrorMessage, exceptionType);
+                storeName, command, TaskInvocationWithholding.Text(result.ErrorMessage), exceptionType);
         }
 
         return result;

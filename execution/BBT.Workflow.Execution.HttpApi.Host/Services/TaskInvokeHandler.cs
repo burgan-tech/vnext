@@ -31,6 +31,8 @@ public sealed class TaskInvokeHandler(
         TaskInvokeRequest request,
         CancellationToken cancellationToken)
     {
+        // transientInput (vnext#1237): a task of a hop that admitted transient values — withhold its URL and error text here.
+        using var withholding = TaskInvocationWithholding.BeginIf(request.WithholdDiagnostics);
         var envelope = request.Envelope;
         var traceContext = request.TraceContext;
         var subject = TelemetryConstants.TryNormalizeIdentityClaim(traceContext?.Sub, out var normalizedSubject)
@@ -133,8 +135,8 @@ public sealed class TaskInvokeHandler(
             // never counted it.
             if (!result.IsSuccess)
             {
-                handleActivity.SetResultError(result.StatusCode?.ToString(), result.ErrorMessage);
-                activity.SetResultError(result.StatusCode?.ToString(), result.ErrorMessage);
+                handleActivity.SetResultError(result.StatusCode?.ToString(), TaskInvocationWithholding.Text(result.ErrorMessage));
+                activity.SetResultError(result.StatusCode?.ToString(), TaskInvocationWithholding.Text(result.ErrorMessage));
             }
 
             return new TaskInvokeResponse

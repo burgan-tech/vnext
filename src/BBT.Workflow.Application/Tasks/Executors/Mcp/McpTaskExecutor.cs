@@ -51,7 +51,7 @@ public sealed class McpTaskExecutor(
         var call = await CallAsync(task, cancellationToken);
         if (!call.IsSuccess)
         {
-            Logger.McpCallFailed(task.Operation, task.Key, call.Error ?? "unknown");
+            Logger.McpCallFailed(task.Operation, task.Key, TransientInputDiagnostics.Text(call.Error ?? "unknown"));
         }
 
         return Result<TaskInvocationResult>.Ok(ToInvocationResult(call.Result, call.Error, call.StatusCode, call.ElapsedMs));

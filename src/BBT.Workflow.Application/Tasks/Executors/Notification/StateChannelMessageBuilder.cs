@@ -1,4 +1,5 @@
 using BBT.Aether.Results;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Scripting;
 using Microsoft.Extensions.Logging;
@@ -38,7 +39,7 @@ internal sealed class StateChannelMessageBuilder(
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex,
+                logger.LogWarning(TransientInputDiagnostics.Exception(ex),
                     "IStateNotificationMapping.EnrichAsync failed for instance {InstanceId}. Using default metadata.",
                     instance?.Id);
             }

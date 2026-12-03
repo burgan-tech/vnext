@@ -46,6 +46,14 @@ such span without `vnext.execution.overridden`, unless a definition had already 
 anyway (`Instance:100018`, it faulted after the snapshot). See
 [Well-Known Transitions](../domain/well-known-transitions.md#cancel-on-a-faulted-instance).
 
+A transition (or start transition) that declares `transientInput` also outranks every level (vnext#1237): a queued
+request is stored with its body, so it always runs sync — whatever the caller's `sync`, the flow's `executionType`, a
+parent's relay to its active SubFlow (the runtime-internal rule below does not apply to it), a retry, or a definition
+published before publish started requiring `executionType: "S"` on such a transition. The declaration is looked up the
+way the pipeline resolves the transition (current state first). `CallerMode` still records the caller's ask, and the
+asynchronous accept refuses such a transition as a backstop (`Transition:100028`). See
+[Transient Input § Never asynchronous](transient-input.md#never-asynchronous).
+
 ### Worked example
 
 Flow `A`, transition `S`, caller sends `?sync=false` (async):

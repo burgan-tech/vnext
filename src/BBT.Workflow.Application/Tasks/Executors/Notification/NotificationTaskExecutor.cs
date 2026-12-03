@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Notification;
@@ -187,7 +188,7 @@ public sealed class NotificationTaskExecutor(
         catch (Exception ex)
         {
             Logger.NotificationChannelFailed(task.Key, channel,
-                context.ScriptContext.Instance?.Id ?? Guid.Empty, ex.Message);
+                context.ScriptContext.Instance?.Id ?? Guid.Empty, TransientInputDiagnostics.Text(ex.Message));
             return ChannelDispatchResult.Fail(ex.Message);
         }
     }

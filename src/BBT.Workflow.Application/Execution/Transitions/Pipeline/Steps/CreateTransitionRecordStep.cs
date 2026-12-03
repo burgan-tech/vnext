@@ -274,7 +274,8 @@ public sealed class CreateTransitionRecordStep(
             context.Headers,
             onScriptFailure: ex => context.FailureCause = ex,
             actor: context.Actor,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            transientInput: context.TransientInput);
     }
 
     /// <summary>

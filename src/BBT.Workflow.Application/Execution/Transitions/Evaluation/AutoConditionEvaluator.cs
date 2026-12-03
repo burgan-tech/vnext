@@ -170,7 +170,7 @@ public sealed class AutoConditionEvaluator(
         if (ex is CallerRolesUnavailableForAutoRuleException)
             return WorkflowErrors.CallerRolesUnavailable();
 
-        logger.TransitionRuleFailed(transition.Key, context.InstanceId, ex.Message);
+        logger.TransitionRuleFailed(transition.Key, context.InstanceId, TransientInputDiagnostics.Text(ex.Message));
         if (ex is not OperationCanceledException)
             context.FailureCause = ex;
 

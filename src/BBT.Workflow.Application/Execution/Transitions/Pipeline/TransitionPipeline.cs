@@ -12,6 +12,7 @@ using BBT.Workflow.Execution.Validation;
 using BBT.Workflow.Files;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
+using BBT.Workflow.Scripting;
 using BBT.Workflow.SubFlow.Headers;
 using BBT.Workflow.Telemetry;
 using Microsoft.Extensions.Logging;
@@ -47,6 +48,7 @@ public class TransitionPipeline
     private readonly ILogger<TransitionPipeline> _logger;
     private readonly IInstanceDataWriteService? _instanceDataWriteService;
     private readonly IFileAdmission _fileAdmission;
+    private readonly ITransientInputAdmission _transientInputAdmission;
     private readonly IClock _clock;
 
     /// <summary>
@@ -116,6 +118,11 @@ public class TransitionPipeline
     /// Initializes a new instance of the TransitionPipeline.
     /// </summary>
     /// <param name="carriedHeaderPolicy">Filters the request headers that ride the terminal event to the parent; null disables header capture, production DI always supplies it.</param>
+    /// <param name="cleanupDecider">Decides whether a terminal instance raises its cleanup event; null always raises it.</param>
+    /// <param name="transientInputAdmission">
+    /// Takes a transition's declared <c>transientInput</c> out of the request (vnext#1237); null falls back to a real admission
+    /// with no raw-body rewrite, never to none.
+    /// </param>
     public TransitionPipeline(
         TransitionExecutor executor,
         ContinuationDispatcher continuationDispatcher,
@@ -136,8 +143,12 @@ public class TransitionPipeline
         IInstanceDataWriteService? instanceDataWriteService = null,
         IErrorBoundaryResolver? errorBoundaryResolver = null,
         ICarriedHeaderPolicy? carriedHeaderPolicy = null,
-        ITerminalCleanupDecider? cleanupDecider = null)
+        ITerminalCleanupDecider? cleanupDecider = null,
+        ITransientInputAdmission? transientInputAdmission = null)
     {
+        // Never optional in effect (vnext#1237): without the service a declared field would be stored, so a missing
+        // registration still extracts (with the default raw-body provider, which has no request body to rewrite).
+        _transientInputAdmission = transientInputAdmission ?? new TransientInputAdmission(new AmbientRequestRawBodyProvider());
         _errorBoundaryResolver = errorBoundaryResolver;
         _carriedHeaderPolicy = carriedHeaderPolicy;
         _cleanupDecider = cleanupDecider;
@@ -175,7 +186,11 @@ public class TransitionPipeline
         //    Busy instance is rejected before any validation work.
         var contextResult = await _contextFactory.CreateAsync(workflowContext, cancellationToken);
         if (!contextResult.IsSuccess)
+        {
+            // A start hands its admitted transient values in on the workflow context (vnext#1237); no hop will drop them.
+            workflowContext.TransientInput?.Clear();
             return Result<TransitionExecutionContext>.Fail(contextResult.Error);
+        }
 
         var context = contextResult.Value!;
         context.Profile = _profileResolver.Resolve(workflowContext, context);
@@ -197,7 +212,7 @@ public class TransitionPipeline
         {
             var admission = _admissionService.CheckAdmission(context);
             if (!admission.IsSuccess)
-                return Result<TransitionExecutionContext>.Fail(admission.Error);
+                return Refuse(context, admission.Error);
         }
 
         // 3) Validation. Policy always: state-machine specifications read the CURRENT state, which
@@ -212,7 +227,7 @@ public class TransitionPipeline
             ? await _validationService.ValidatePolicyAsync(context, cancellationToken)
             : await _validationService.ValidateAsync(context, cancellationToken);
         if (!validationResult.IsSuccess)
-            return Result<TransitionExecutionContext>.Fail(validationResult.Error);
+            return Refuse(context, validationResult.Error);
 
         // x-storage: swap file content for handles before anything is recorded (transition body,
         // data, job payload). Only at the request's single validation point — a job re-entry and the
@@ -222,9 +237,18 @@ public class TransitionPipeline
         // nowhere, so it is swapped here even though IsPreReserved skips the schema.
         if (!payloadAlreadyValidated || workflowContext.ChainReservedRelay)
         {
+            // transientInput (vnext#1237): validation already took the declared fields out; an older parent's relay skipped
+            // validation, so it is admitted here (idempotent otherwise). Before the x-storage swap and the record.
+            var transient = _transientInputAdmission.Admit(context);
+            if (!transient.IsSuccess)
+                return Refuse(context, transient.Error);
+            // The sync response's `input` (a workflow output block) reads the request payload of the workflow context.
+            if (context.TransientInput is not null && workflowContext.Data is not null)
+                workflowContext.Data.Attributes = context.DataElement;
+
             var files = await _fileAdmission.ApplyAsync(context, workflowContext, cancellationToken);
             if (!files.IsSuccess)
-                return Result<TransitionExecutionContext>.Fail(files.Error);
+                return Refuse(context, files.Error);
         }
 
         if (context.SkipImmediateExecution)
@@ -252,7 +276,7 @@ public class TransitionPipeline
             {
                 var takeover = await TakeOverBypassingBusyAsync(context, cancellationToken);
                 if (!takeover.IsSuccess)
-                    return Result<TransitionExecutionContext>.Fail(takeover.Error);
+                    return Refuse(context, takeover.Error);
 
                 context.OwnsStatus = true;
                 return await RunChainAsync(context, cancellationToken);
@@ -281,7 +305,7 @@ public class TransitionPipeline
                 {
                     var takeover = await _admissionService.TakeOverAsync(context, cancellationToken);
                     if (!takeover.IsSuccess)
-                        return Result<TransitionExecutionContext>.Fail(takeover.Error);
+                        return Refuse(context, takeover.Error);
 
                     context.OwnsStatus = true;
                     _logger.ScheduledTransitionTookOverInteractionWait(
@@ -303,7 +327,7 @@ public class TransitionPipeline
 
                 var reserve = await _admissionService.ReserveAsync(context, cancellationToken);
                 if (!reserve.IsSuccess)
-                    return Result<TransitionExecutionContext>.Fail(reserve.Error);
+                    return Refuse(context, reserve.Error);
 
                 // The reserve's CAS committed Busy in its own unit of work, after this aggregate was
                 // loaded Active. Mirror it here with the tracker's baseline aligned: left to
@@ -315,6 +339,16 @@ public class TransitionPipeline
                 return await RunChainAsync(context, cancellationToken);
             }
         }
+    }
+
+    /// <summary>
+    /// A request refused before its hop ran. The transient values it admitted (vnext#1237) are dropped here — the hop's
+    /// scope, which drops them otherwise, never opened.
+    /// </summary>
+    private static Result<TransitionExecutionContext> Refuse(TransitionExecutionContext context, Error error)
+    {
+        context.TransientInput?.Clear();
+        return Result<TransitionExecutionContext>.Fail(error);
     }
 
     /// <summary>
@@ -387,6 +421,11 @@ public class TransitionPipeline
             using var hopActivity = hop == 1
                 ? null
                 : PipelineStepActivityHelper.StartOperationActivity($"Transition.{context.TransitionKey}");
+
+            // transientInput (vnext#1237): the hop that admitted transient values withholds the free text of every failure it
+            // produces (incidents, span status and events, error logs) and drops the values when it ends. A chained hop gets a
+            // new context without them, so its own text is kept.
+            using var transientHop = TransientInputDiagnostics.EnterHop(context.TransientInput);
 
             // Guard: Prevent infinite chain loops
             if (context.ChainDepth > MaxChainDepth)
@@ -869,7 +908,8 @@ public class TransitionPipeline
         using var compensation = CompensationCancellation.Create();
         var cancellationToken = compensation.Token;
 
-        _logger.InstanceFaultedDueToPipelineError(context.InstanceId, error.Code, error.Message, context.FailureCause);
+        _logger.InstanceFaultedDueToPipelineError(context.InstanceId, error.Code,
+            TransientInputDiagnostics.Text(error.Message), TransientInputDiagnostics.Exception(context.FailureCause));
 
         // The failure path's own rest point: a status lock, a fresh unit of work, a reload and a
         // commit that used to run unnamed after the failing step's span had already closed.

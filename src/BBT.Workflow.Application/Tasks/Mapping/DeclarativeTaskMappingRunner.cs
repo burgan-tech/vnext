@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Scripting.Declarative;
@@ -244,7 +245,7 @@ public sealed class DeclarativeTaskMappingRunner(
             site.TaskTypeName,
             phase,
             ctx.ScriptContext.Instance?.Id ?? Guid.Empty,
-            error.Message ?? error.Code);
+            TransientInputDiagnostics.Text(error.Message ?? error.Code));
 }
 
 /// <summary>Keys the per-execution plan memo by the binding's block instance (reference identity) and phase.</summary>

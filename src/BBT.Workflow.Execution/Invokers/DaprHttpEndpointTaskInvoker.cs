@@ -91,7 +91,7 @@ public sealed class DaprHttpEndpointTaskInvoker(
             // Record metrics based on success/failure
             _metrics.RecordDaprServiceInvocation(
                 binding.EndpointName,
-                binding.Path,
+                TaskInvocationWithholding.Url(binding.Path),
                 response.IsSuccessStatusCode ? "success" : "failure");
 
             // Always return result with full response details - let output mapping handle error scenarios
@@ -118,9 +118,9 @@ public sealed class DaprHttpEndpointTaskInvoker(
         catch (TaskCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
             prepareActivity?.Dispose();
-            _metrics.RecordDaprServiceInvocation(binding.EndpointName, binding.Path, "cancelled");
+            _metrics.RecordDaprServiceInvocation(binding.EndpointName, TaskInvocationWithholding.Url(binding.Path), "cancelled");
             logger.LogWarning("Dapr HTTP endpoint invocation was cancelled: {EndpointName}/{Path}",
-                binding.EndpointName, binding.Path);
+                binding.EndpointName, TaskInvocationWithholding.Url(binding.Path));
 
             return TaskInvocationResult.Failure(
                 error: "Dapr HTTP endpoint invocation was cancelled",
@@ -137,12 +137,12 @@ public sealed class DaprHttpEndpointTaskInvoker(
         catch (Exception ex)
         {
             prepareActivity?.Dispose();
-            _metrics.RecordDaprServiceInvocation(binding.EndpointName, binding.Path, "failure");
-            logger.LogError(ex, "Dapr HTTP endpoint invocation failed: {EndpointName}/{Path}",
-                binding.EndpointName, binding.Path);
+            _metrics.RecordDaprServiceInvocation(binding.EndpointName, TaskInvocationWithholding.Url(binding.Path), "failure");
+            logger.LogError(TaskInvocationWithholding.Exception(ex), "Dapr HTTP endpoint invocation failed: {EndpointName}/{Path}",
+                binding.EndpointName, TaskInvocationWithholding.Url(binding.Path));
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: new Dictionary<string, object>

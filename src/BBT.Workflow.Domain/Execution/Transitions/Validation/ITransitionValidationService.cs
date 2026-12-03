@@ -83,6 +83,17 @@ public interface ITransitionValidationService
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// <see cref="ValidateStartTransitionAsync"/>, returning the start payload as the validation admitted it: without the
+    /// start transition's <c>transientInput</c> fields (vnext#1237), which come back separately. The start path continues
+    /// with this payload — the x-storage swap, the instance row, the start mapping and the start hop never see the fields.
+    /// </summary>
+    /// <param name="request">The start to validate.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task<Result<StartPayloadAdmission>> ValidateStartTransitionPayloadAsync(
+        StartPayloadValidation request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Validates trigger type rules and execution context.
     /// Checks actor permissions, chain depth, and scheduled transition behavior.
     /// </summary>
@@ -100,3 +111,28 @@ public interface ITransitionValidationService
         TransitionExecutionContext context,
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>A start payload to validate and admit (vnext#1237).</summary>
+/// <param name="Workflow">The workflow definition.</param>
+/// <param name="Instance">The instance being created.</param>
+/// <param name="Transition">The start transition.</param>
+/// <param name="Data">The start payload as sent.</param>
+/// <param name="RuntimeInfoProvider">Runtime information for the validation context.</param>
+/// <param name="Headers">The request headers.</param>
+/// <param name="TrustedPayload">
+/// The runtime produced the payload (a sub-instance start, a trigger task): the raw body in scope is an outer request's and
+/// is left as it is.
+/// </param>
+public sealed record StartPayloadValidation(
+    Definitions.Workflow Workflow,
+    Instance Instance,
+    Transition Transition,
+    object? Data,
+    IRuntimeInfoProvider RuntimeInfoProvider,
+    IReadOnlyDictionary<string, string?>? Headers = null,
+    bool TrustedPayload = false);
+
+/// <summary>The start payload as validation admitted it (vnext#1237).</summary>
+/// <param name="Data">The payload the start continues with — the transient fields removed when the start transition declares them.</param>
+/// <param name="TransientInput">The extracted values; null when the start transition declares none.</param>
+public sealed record StartPayloadAdmission(object? Data, TransientInputValues? TransientInput);

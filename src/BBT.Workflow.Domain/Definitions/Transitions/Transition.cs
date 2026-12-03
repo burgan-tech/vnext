@@ -117,6 +117,22 @@ public sealed class Transition : IHasKey
     [JsonPropertyName("executionType")]
     public ExecutionType? ExecutionType { get; private set; }
 
+    /// <summary>
+    /// Request-body paths this transition uses once and never stores (vnext#1237), e.g. <c>["password", "card.cvv"]</c>.
+    /// After the transition schema validated the body, the runtime takes these string values out of the request: the
+    /// transition record, instance data, job and event payloads, caches and the raw request body never hold them. They are
+    /// readable through <c>context.TransientInput</c> in this transition's data mapping and in the input mappings of its
+    /// onExecute tasks, for this hop only. Allowed on manual and start transitions that declare a schema and
+    /// <c>executionType: "S"</c> (<c>WorkflowValidator</c>); such a transition never runs asynchronously.
+    /// </summary>
+    [JsonInclude]
+    [JsonPropertyName("transientInput")]
+    public List<string>? TransientInput { get; private set; }
+
+    /// <summary>True when the transition declares <see cref="TransientInput"/>.</summary>
+    [JsonIgnore]
+    public bool HasTransientInput => TransientInput is { Count: > 0 };
+
     [JsonInclude] public ScriptCode? Timer { get; private set; }
     [JsonInclude] public ScriptCode? Rule { get; private set; }
     [JsonInclude] public Reference? Schema { get; private set; }
@@ -363,6 +379,12 @@ public sealed class Transition : IHasKey
     public void SetMapping(ScriptCode code)
     {
         Mapping = code;
+    }
+
+    /// <summary>Sets the <see cref="TransientInput"/> paths (null or empty clears them).</summary>
+    public void SetTransientInput(IEnumerable<string>? paths)
+    {
+        TransientInput = paths?.ToList();
     }
 
     public static Transition Create(

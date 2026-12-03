@@ -615,6 +615,14 @@ public sealed class Workflow : IDomainEntity, IReference, IReferenceSetter, IHas
         return declared ?? FindTransitionInContext(key);
     }
 
+    /// <summary>
+    /// True when the transition a caller in <paramref name="stateKey"/> reaches with <paramref name="key"/> declares
+    /// <c>transientInput</c> (vnext#1237) — resolved like the pipeline resolves it, the state's own declaration first (a key
+    /// may be declared on several states, #1334). Such a request always runs synchronously.
+    /// </summary>
+    public bool DeclaresTransientInput(string key, string? stateKey)
+        => FindTransitionInState(key, stateKey)?.HasTransientInput == true;
+
     public List<string> GetSharedTransitionKeys(string state)
     {
         return SharedTransitions.Where(s => s.Key == state).Select(s => s.Key).ToList();

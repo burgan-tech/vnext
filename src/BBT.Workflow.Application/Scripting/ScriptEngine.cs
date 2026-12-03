@@ -1,6 +1,7 @@
 using BBT.Aether.MultiSchema;
 using BBT.Workflow.Caching;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Scripting.Evaluators;
@@ -702,7 +703,7 @@ public sealed class ScriptEngine(
             // The code is FORBIDDEN, not broken — a distinct label so a sandbox-policy problem is
             // never diagnosed as an authoring error (or vice versa).
             ScriptCompileTelemetry.Record(cacheMiss: true, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, "sandbox_violation");
-            _logger.ScriptSandboxViolation(ex.Message);
+            _logger.ScriptSandboxViolation(TransientInputDiagnostics.Text(ex.Message));
 
             throw;
         }

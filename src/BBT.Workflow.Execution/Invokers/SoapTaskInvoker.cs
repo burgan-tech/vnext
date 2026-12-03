@@ -56,7 +56,7 @@ public sealed class SoapTaskInvoker(
         if (!binding.ValidateSSL)
         {
             logger.LogDebug("SSL certificate validation is disabled for SOAP task {TaskKey} - URL: {Url}",
-                taskKey, binding.Url);
+                taskKey, TaskInvocationWithholding.Url(binding.Url));
         }
 
         var result = await SoapInvocation.SendAsync(
@@ -71,13 +71,13 @@ public sealed class SoapTaskInvoker(
         if (!result.IsSuccess && HttpTaskInvocation.WasCancelled(result))
         {
             _metrics.RecordTaskExecution(TaskType, "cancelled");
-            logger.LogWarning("SOAP request was cancelled for task {TaskKey} - URL: {Url}", taskKey, binding.Url);
+            logger.LogWarning("SOAP request was cancelled for task {TaskKey} - URL: {Url}", taskKey, TaskInvocationWithholding.Url(binding.Url));
         }
         else if (!result.IsSuccess && result.StatusCode is null)
         {
             _metrics.RecordTaskExecution(TaskType, "failure");
             logger.LogError("SOAP task invocation failed for {TaskKey} - URL: {Url}, Error: {Error}, ExceptionType: {ExceptionType}",
-                taskKey, binding.Url, result.ErrorMessage, ExceptionTypeOf(result));
+                taskKey, TaskInvocationWithholding.Url(binding.Url), TaskInvocationWithholding.Text(result.ErrorMessage), ExceptionTypeOf(result));
         }
 
         return result;

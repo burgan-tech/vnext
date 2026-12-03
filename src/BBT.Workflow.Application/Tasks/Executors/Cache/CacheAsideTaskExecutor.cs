@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Functions;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
@@ -189,7 +190,7 @@ public sealed class CacheAsideTaskExecutor : TaskExecutorBase<CacheAsideTask>
                         error: $"CacheAside read failed: {read.Error}", executionDurationMs: Elapsed(), taskType: taskType));
                 }
 
-                Logger.CacheAsideBypassedCacheError(task.Key, "read", read.Error);
+                Logger.CacheAsideBypassedCacheError(task.Key, "read", TransientInputDiagnostics.Text(read.Error));
             }
         }
 
@@ -236,7 +237,7 @@ public sealed class CacheAsideTaskExecutor : TaskExecutorBase<CacheAsideTask>
                     error: $"CacheAside write failed: {write.Error}", executionDurationMs: Elapsed(), taskType: taskType));
             }
 
-            Logger.CacheAsideBypassedCacheError(task.Key, "write", write.Error);
+            Logger.CacheAsideBypassedCacheError(task.Key, "write", TransientInputDiagnostics.Text(write.Error));
         }
 
         return Result<TaskInvocationResult>.Ok(TaskInvocationResult.Success(

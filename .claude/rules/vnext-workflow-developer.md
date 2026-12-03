@@ -160,6 +160,13 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
   A sub item hands its parent PLAINTEXT (`ISubItemEventDataResolver`).
 - Full guide: `docs/domain/field-masking.md`.
 
+## Transient input (`transientInput`)
+
+- Declared fields leave the request at intake, after the schema (`TransientInputAdmission`); only the transition mapping
+  and onExecute INPUT mappings read them (`context.TransientInput`), for that hop. Never add another carrier or reader.
+- Always sync (`TransitionRequestMode`, retry, start; backstop `Transition:100028`). In the declaring hop, wrap any new
+  error log/span text with `TransientInputDiagnostics` (Execution host: `TaskInvocationWithholding`). Full guide: `docs/runtime/transient-input.md`.
+
 ## File storage (`x-storage`)
 
 - A master-schema property (or one array level's `items`) with `x-storage: { binding }` keeps file bytes in a

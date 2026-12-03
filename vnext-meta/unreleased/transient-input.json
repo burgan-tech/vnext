@@ -1,0 +1,40 @@
+{
+  "releaseNote": {
+    "summary": "Transitions can declare transientInput: request fields (password, OTP, PIN) a mapping or task uses once and the runtime never stores, journals, queues or writes into error text.",
+    "breaking": false,
+    "docs": []
+  },
+  "features": {
+    "engine": {
+      "transientInput": {
+        "since": "next",
+        "status": "stable",
+        "schemaPath": "transition.transientInput",
+        "documentation": "docs/runtime/transient-input.md",
+        "description": "A manual transition or the start transition may list transientInput: object paths (dot-separated, no array positions) of string fields in the request attributes that are used once and never stored. Publish requires executionType \"S\" on the transition itself and a schema, and refuses the declaration on cancel/updateData/exit and on automatic, scheduled or event transitions. Intake: each declared member must be a string, sent once, spelled as declared and not inside an array (else 400 Transition:100026 / Transition:100027, before the schema runs); the transition schema then validates the whole body, and the values move into an in-memory, non-serializable holder and leave the payload, the expression variable input, the sync response's input block and a client request's raw body. Only the transition's data mapping and the input mappings of its onExecutionTasks read them, through context.TransientInput (GetString/TryGetString/Has/Paths/Count), for that hop; they are dropped when the hop ends and a chained automatic hop never sees them. The record body omits the fields; the declaring hop's onExecute journal rows keep metadata and store {\"withheld\":\"transientInput\"} for the request mapping result, invocation result and response; a task without an output mapping does not merge its response into instance data. Such a transition always runs synchronously (whatever sync, the flow, a parent's SubFlow relay or a retry asks) — a caller that sent sync=false gets 200 with the full instance, not 202 — with the asynchronous accept refusing it as a backstop (400 Transition:100028). Error text produced in the declaring hop is withheld at its origin ([withheld: transient input hop]; exceptions keep types and frames) in incidents, the task journal, spans and the runtime's logs, and in the Execution host through TaskInvokeRequest.WithholdDiagnostics. Not covered: request headers, what a mapping or task does with a value, downstream and transport systems, Aether HTTP body logging when enabled (startup warning EventId 10284), and runtimes that predate the field."
+      }
+    }
+  },
+  "knownIssues": [
+    {
+      "id": "transient-input-ignored-by-older-runtime",
+      "affectedVersions": "<next",
+      "severity": "high",
+      "component": "runtime",
+      "path": "Transition.transientInput",
+      "title": "A runtime that predates transientInput publishes a definition that declares it and ignores it: the declared fields are validated, recorded, journaled and stored like any other request field",
+      "workaround": "Upgrade every host of a domain before clients send transient values — the Execution host first (an older one logs a declaring hop's task URL and error text in full), then orchestration and the workers — and do not roll a domain that uses transientInput back below the version that introduced it; on a rollback, stop sending the fields first. Values already stored by an older runtime stay where it wrote them.",
+      "fixedIn": null
+    },
+    {
+      "id": "transient-input-declarative-mappings",
+      "affectedVersions": ">=next",
+      "severity": "low",
+      "component": "runtime",
+      "path": "Transition.transientInput",
+      "title": "Declarative mappings have no transientInput variable: only script (C#) transition mappings and onExecute input mappings can read transient values",
+      "workaround": "Use a script mapping for the transition mapping or the onExecute task input mapping that needs the value.",
+      "fixedIn": null
+    }
+  ]
+}

@@ -1069,6 +1069,20 @@ public static partial class WorkflowLogs
         string reason);
 
     /// <summary>
+    /// transientInput (vnext#1237): Aether's HTTP body logging is on for this host. It logs the request body before the
+    /// pipeline takes a transition's <c>transientInput</c> fields out, so the runtime's guarantee does not cover this host's
+    /// request log. Logged once at startup.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10284,
+        Level = LogLevel.Warning,
+        Message = "HTTP body logging is enabled (Telemetry:Logging:Body:EnableRequestBody={RequestBody}, EnableResponseBody={ResponseBody}): this host logs request bodies before transientInput fields are taken out, so the transientInput guarantee does not cover its request log.")]
+    public static partial void TransientInputNotCoveredByBodyLogging(
+        this ILogger logger,
+        bool requestBody,
+        bool responseBody);
+
+    /// <summary>
     /// Logs when a resource-lock key labelled <c>dynamicExpresso</c> did not evaluate as an expression but ran as a
     /// C# script — the meaning such a key had before the label was honoured. Kept for compatibility; relabel the
     /// script with a file location, or rewrite it as an expression.

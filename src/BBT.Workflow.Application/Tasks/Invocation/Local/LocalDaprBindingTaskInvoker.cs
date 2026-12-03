@@ -42,7 +42,7 @@ public sealed class LocalDaprBindingTaskInvoker(
         if (!result.IsSuccess && result.Metadata?.ContainsKey("Cancelled") == true)
             logger.LocalTaskInvocationCancelled(taskKey, TaskTypes.DaprBinding);
         else if (!result.IsSuccess && LocalInvocationResultMapper.HasExceptionType(result, out var exceptionType))
-            logger.LocalTaskInvocationFailed(taskKey, TaskTypes.DaprBinding, result.ErrorMessage ?? "Unknown error", exceptionType);
+            logger.LocalTaskInvocationFailed(taskKey, TaskTypes.DaprBinding, TransientInputDiagnostics.Text(result.ErrorMessage) ?? "Unknown error", exceptionType);
 
         return LocalInvocationResultMapper.ToOrchestratorResult(result);
     }

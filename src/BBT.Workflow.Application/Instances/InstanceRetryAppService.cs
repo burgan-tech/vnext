@@ -776,6 +776,20 @@ public sealed class InstanceRetryAppService(
     }
 
     /// <summary>
+    /// The mode a retry runs in: the caller's, except that a retry of a transition declaring <c>transientInput</c>
+    /// (vnext#1237) always runs synchronously — a queued retry would store the values a client re-supplies with its body.
+    /// Decided from the definition the retry already loaded, never by a refusal: that would come after the unfault and
+    /// leave the instance neither Faulted nor run.
+    /// </summary>
+    /// <param name="workflow">The instance's definition.</param>
+    /// <param name="failed">The failed hop's record: its key, resolved in the state it started from.</param>
+    /// <param name="callerSync">The caller's <c>sync</c> flag.</param>
+    internal static ExecMode ResolveRetryMode(WorkflowDefinition workflow, InstanceTransition failed, bool callerSync)
+        => callerSync || workflow.DeclaresTransientInput(failed.TransitionId, failed.FromState)
+            ? ExecMode.Sync
+            : ExecMode.Async;
+
+    /// <summary>
     /// Execute the transition retry using the workflow execution service.
     /// </summary>
     private async Task<Result<RetryInstanceOutput>> ExecuteRetryAsync(
@@ -791,7 +805,7 @@ public sealed class InstanceRetryAppService(
             WorkflowVersion = data.Instance.FlowVersion,
             TransitionKey = data.Transition.TransitionId,
             TriggerType = TriggerType.Manual, // Retry is always manual
-            Mode = input.Sync ? ExecMode.Sync : ExecMode.Async,
+            Mode = ResolveRetryMode(data.Workflow, data.Transition, input.Sync),
             CallerMode = input.Sync ? ExecMode.Sync : ExecMode.Async,
             Actor = Shared.ExecutionActor.User,
             CorrelationId = Guid.NewGuid().ToString("N"),

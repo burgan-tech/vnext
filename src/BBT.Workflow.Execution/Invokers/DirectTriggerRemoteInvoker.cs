@@ -171,12 +171,12 @@ public sealed class DirectTriggerRemoteInvoker : ITaskInvoker<DirectTriggerBindi
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex,
+            _logger.LogError(TaskInvocationWithholding.Exception(ex),
                 "DirectTrigger Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}/{InstanceId}/{TransitionKey}",
                 taskKey, binding.Domain, binding.Workflow, binding.Identifier, binding.TransitionName);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -223,12 +223,12 @@ public sealed class DirectTriggerRemoteInvoker : ITaskInvoker<DirectTriggerBindi
         catch (HttpRequestException ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex,
+            _logger.LogError(TaskInvocationWithholding.Exception(ex),
                 "DirectTrigger HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}/{InstanceId}/{TransitionKey}",
                 taskKey, binding.Domain, binding.Workflow, binding.Identifier, binding.TransitionName);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -236,12 +236,12 @@ public sealed class DirectTriggerRemoteInvoker : ITaskInvoker<DirectTriggerBindi
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex,
+            _logger.LogError(TaskInvocationWithholding.Exception(ex),
                 "DirectTrigger HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}/{InstanceId}/{TransitionKey}",
                 taskKey, binding.Domain, binding.Workflow, binding.Identifier, binding.TransitionName);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));

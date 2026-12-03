@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
 using Microsoft.Extensions.Logging;
@@ -182,7 +183,7 @@ public sealed class RelatedInstanceAccessor : IRelatedInstanceAccessor
         {
             var reason = result.Error.Message ?? "unknown";
             _logger.RelatedInstanceResolutionFailed(
-                _instance.Id, direction, reference.InstanceId, reference.Domain, reference.Flow, reason);
+                _instance.Id, direction, reference.InstanceId, reference.Domain, reference.Flow, TransientInputDiagnostics.Text(reason));
             throw new RelatedInstanceAccessException(
                 $"Failed to read related instance {reference.InstanceId} ({direction}): {reason}");
         }
@@ -236,7 +237,7 @@ public sealed class RelatedInstanceAccessor : IRelatedInstanceAccessor
                 var domains = string.Join(
                     ", ",
                     pending.Select(correlation => correlation.SubFlowDomain).Distinct(StringComparer.Ordinal));
-                _logger.RelatedInstanceBatchResolutionFailed(_instance.Id, pending.Count, domains, reason);
+                _logger.RelatedInstanceBatchResolutionFailed(_instance.Id, pending.Count, domains, TransientInputDiagnostics.Text(reason));
                 throw new RelatedInstanceAccessException(
                     $"Failed to read {pending.Count} related instance(s) of {_instance.Id} " +
                     $"in domain(s) {domains}: {reason}");

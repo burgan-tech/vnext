@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using BBT.Workflow.Execution;
 
 namespace BBT.Workflow.Logging;
 
@@ -29,8 +30,11 @@ public static class ActivityExtensions
     {
         if (activity != null)
         {
-            activity.AddException(exception);
-            activity.SetStatus(ActivityStatusCode.Error, description ?? exception.Message);
+            // transientInput (vnext#1237): inside a hop that admitted transient values the recorded exception keeps its
+            // types and frames only, and the status text is withheld.
+            var recorded = TransientInputDiagnostics.Exception(exception)!;
+            activity.AddException(recorded);
+            activity.SetStatus(ActivityStatusCode.Error, TransientInputDiagnostics.Text(description ?? exception.Message));
             activity.SetTag(TelemetryConstants.TagNames.ErrorType, exception.GetType().FullName ?? exception.GetType().Name);
         }
         return activity;
@@ -43,7 +47,7 @@ public static class ActivityExtensions
     {
         if (activity != null)
         {
-            activity.SetStatus(ActivityStatusCode.Error, errorMessage);
+            activity.SetStatus(ActivityStatusCode.Error, TransientInputDiagnostics.Text(errorMessage));
             if (!string.IsNullOrEmpty(errorType))
                 activity.SetTag(TelemetryConstants.TagNames.ErrorType, errorType);
             if (!string.IsNullOrEmpty(errorCode))
@@ -61,7 +65,7 @@ public static class ActivityExtensions
     {
         if (activity != null)
         {
-            activity.SetStatus(ActivityStatusCode.Error, errorMessage);
+            activity.SetStatus(ActivityStatusCode.Error, TransientInputDiagnostics.Text(errorMessage));
             if (!string.IsNullOrEmpty(errorCode))
                 activity.SetTag(TelemetryConstants.TagNames.ErrorCode, errorCode);
             if (!string.IsNullOrEmpty(errorType))

@@ -75,7 +75,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                instanceIdResult.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(instanceIdResult.Error.Message ?? "Unknown error"));
             return Result<TaskInvocationResult>.Fail(instanceIdResult.Error);
         }
 
@@ -127,7 +127,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id.ToString() ?? string.Empty,
-                instanceIdResult.Error.Message ?? "DirectTrigger instance resolution failed");
+                TransientInputDiagnostics.Text(instanceIdResult.Error.Message ?? "DirectTrigger instance resolution failed"));
 
             return Result<TaskInvocationResult>.Ok(TaskInvocationResult.Failure(
                 error: instanceIdResult.Error.Message ?? "DirectTrigger instance resolution failed",
@@ -168,7 +168,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id.ToString() ?? string.Empty,
-                result.Error.Message ?? "DirectTrigger transition failed");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "DirectTrigger transition failed"));
 
             return Result<TaskInvocationResult>.Ok(TaskInvocationResult.Failure(
                 error: result.Error.Message ?? "DirectTrigger transition failed",
@@ -210,7 +210,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                     task.Key,
                     TaskType.ToString(),
                     instanceId.ToString(),
-                    result.Error.Message ?? "DirectTrigger transition failed");
+                    TransientInputDiagnostics.Text(result.Error.Message ?? "DirectTrigger transition failed"));
                 return Result<TransitionOutput>.Fail(result.Error);
             }
 
@@ -222,7 +222,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 instanceId.ToString(),
-                ex.Message);
+                TransientInputDiagnostics.Text(ex.Message));
             
             return Result<TransitionOutput>.Fail(
                 Error.Failure(
@@ -271,7 +271,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                envelopeResult.Error.Message ?? "Failed to create envelope");
+                TransientInputDiagnostics.Text(envelopeResult.Error.Message ?? "Failed to create envelope"));
             return Result<TaskInvocationResult>.Fail(envelopeResult.Error);
         }
 
@@ -289,7 +289,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                enrichResult.Error.Message ?? "Failed to resolve endpoint");
+                TransientInputDiagnostics.Text(enrichResult.Error.Message ?? "Failed to resolve endpoint"));
             return Result<TaskInvocationResult>.Fail(enrichResult.Error);
         }
 
@@ -307,7 +307,7 @@ public sealed class DirectTriggerTaskExecutor : TriggerTaskExecutorBase<DirectTr
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
 
         return result;

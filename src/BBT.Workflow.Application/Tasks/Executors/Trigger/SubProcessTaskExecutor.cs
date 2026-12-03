@@ -156,7 +156,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                     task.Key,
                     TaskType.ToString(),
                     context.ScriptContext?.Instance?.Id.ToString() ?? string.Empty,
-                    result.Error.Message ?? "SubProcess start failed");
+                    TransientInputDiagnostics.Text(result.Error.Message ?? "SubProcess start failed"));
                 return TaskInvocationResult.Failure(
                     error: result.Error.Message ?? "SubProcess start failed",
                     statusCode: MapErrorToStatusCode(result.Error),
@@ -185,7 +185,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id.ToString() ?? string.Empty,
-                ex.Message);
+                TransientInputDiagnostics.Text(ex.Message));
 
             return TaskInvocationResult.Failure(
                 error: $"SubProcess execution failed: {ex.Message}",
@@ -217,7 +217,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                envelopeResult.Error.Message ?? "Failed to create envelope");
+                TransientInputDiagnostics.Text(envelopeResult.Error.Message ?? "Failed to create envelope"));
             return TaskInvocationResult.Failure(
                 error: envelopeResult.Error.Message ?? "Failed to create envelope",
                 statusCode: 500,
@@ -243,7 +243,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                enrichResult.Error.Message ?? "Failed to resolve endpoint");
+                TransientInputDiagnostics.Text(enrichResult.Error.Message ?? "Failed to resolve endpoint"));
             return TaskInvocationResult.Failure(
                 error: enrichResult.Error.Message ?? "Failed to resolve endpoint",
                 statusCode: 500,
@@ -269,7 +269,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Remote SubProcess execution failed");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Remote SubProcess execution failed"));
             return TaskInvocationResult.Failure(
                 error: result.Error.Message ?? "Remote SubProcess execution failed",
                 statusCode: 500,
@@ -450,7 +450,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
 
         return result;

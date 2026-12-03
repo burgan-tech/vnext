@@ -27,4 +27,15 @@ public interface IRequestRawBodyProvider
     void ReplaceRawBodyAttributes(JsonElement? attributes)
     {
     }
+
+    /// <summary>
+    /// Removes the members at <paramref name="paths"/> (a transition's <c>transientInput</c>, vnext#1237) from the raw body
+    /// seen by the rest of the current request: inside the <c>attributes</c> of a standard envelope, or from the root of a
+    /// free-form body. By name, never by replacing the whole payload: a request the runtime relays in-process (a SubFlow
+    /// proxy) shares the outer client request's raw body. A body that cannot be parsed is dropped. Only the live request
+    /// is affected; hosts without a request body keep the default no-op.
+    /// </summary>
+    void RemoveRawBodyAttributePaths(IReadOnlyList<string> paths)
+    {
+    }
 }

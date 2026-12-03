@@ -346,6 +346,21 @@ Only `InstancesData` rows written after a field became `hash`/`encrypt` are prot
 | History rows written before the field became protected (no backfill) | 2 |
 | Anything the engine copies (a script writing the value elsewhere) | author's responsibility |
 
+### Transient input is not stored
+
+A request field that is needed for one call only (a password, an OTP, a PIN) does not belong in instance data at all —
+not even encrypted. Declare it on the transition as `transientInput` ([Transient Input](../runtime/transient-input.md),
+vnext#1237) instead of protecting it with a schema keyword:
+
+| | `x-encryption: encrypt` | `transientInput` |
+|---|---|---|
+| Declared on | a data-schema property | a manual or start transition (`executionType: "S"`, a `schema`) |
+| Stored in `InstancesData` | yes, as an AES-256-GCM token | no |
+| Transition record body, task journal, incidents, jobs, outbox | plaintext copies (table above) | no copy: taken out at intake; the declaring hop's journal payloads and error text withheld |
+| Readable by | allow-listed callers; scripts via `DecryptAsync` | the transition's mapping and its onExecute tasks' input mappings, for that hop only |
+| Survives the hop | yes (it is instance data) | no — a retry runs without it unless the client sends it again |
+| Request headers | not covered | not covered (use `Workflow:HeaderExposure:Deny`) |
+
 ## Cost (measured 2026-09-30, E3)
 
 Rows without protected values pay only a prefix scan (≈ 0.2–2.4 µs per row). A row with protected fields pays one

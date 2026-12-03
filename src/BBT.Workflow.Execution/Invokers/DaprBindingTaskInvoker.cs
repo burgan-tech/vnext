@@ -72,8 +72,8 @@ public sealed class DaprBindingTaskInvoker(
         else
         {
             _metrics.RecordDaprBindingInvocation(binding.BindingName, operation, "failure");
-            logger.LogError(failure, "Dapr binding invocation failed: {BindingName}, Operation: {Operation}, Reason: {Reason}",
-                binding.BindingName, operation, result.ErrorMessage);
+            logger.LogError(TaskInvocationWithholding.Exception(failure), "Dapr binding invocation failed: {BindingName}, Operation: {Operation}, Reason: {Reason}",
+                binding.BindingName, operation, TaskInvocationWithholding.Text(result.ErrorMessage));
         }
 
         return result;

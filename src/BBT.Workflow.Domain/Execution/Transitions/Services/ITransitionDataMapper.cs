@@ -32,6 +32,10 @@ public interface ITransitionDataMapper
     /// Null (or no caller factory) means no caller: <c>user.available</c> is false and a role read fails.
     /// </param>
     /// <param name="cancellationToken">Cancellation token</param>
+    /// <param name="transientInput">
+    /// The transition's <c>transientInput</c> values (vnext#1237): readable by the mapping script as
+    /// <c>context.TransientInput</c>; while it runs, its failure text is withheld (<see cref="TransientInputDiagnostics"/>).
+    /// </param>
     /// <returns>Result containing the mapped JsonData or an error if mapping execution fails</returns>
     Task<Result<object?>> MapTransitionDataAsync(
         object? payload,
@@ -41,5 +45,6 @@ public interface ITransitionDataMapper
         IReadOnlyDictionary<string, string?>? headers = null,
         Action<Exception>? onScriptFailure = null,
         ExecutionActor? actor = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        TransientInputValues? transientInput = null);
 }

@@ -66,7 +66,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                instanceIdResult.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(instanceIdResult.Error.Message ?? "Unknown error"));
             return Result<TaskInvocationResult>.Fail(instanceIdResult.Error);
         }
 
@@ -134,7 +134,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                     task.Key,
                     TaskType.ToString(),
                     instanceIdentifier,
-                    result.Result.Error.Message ?? "GetInstance failed");
+                    TransientInputDiagnostics.Text(result.Result.Error.Message ?? "GetInstance failed"));
                 return Result<TaskInvocationResult>.Ok(TaskInvocationResult.Failure(
                     error: result.Result.Error.Message ?? "GetInstance failed",
                     statusCode: MapErrorToStatusCode(result.Result.Error),
@@ -165,7 +165,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                 task.Key,
                 TaskType.ToString(),
                 instanceIdentifier,
-                ex.Message);
+                TransientInputDiagnostics.Text(ex.Message));
 
             return Result<TaskInvocationResult>.Fail(
                 Error.Failure(
@@ -192,7 +192,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                     task.Key,
                     TaskType.ToString(),
                     context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                    envelopeResult.Error.Message ?? "Failed to create envelope");
+                    TransientInputDiagnostics.Text(envelopeResult.Error.Message ?? "Failed to create envelope"));
                 return Result<TaskInvocationResult>.Fail(envelopeResult.Error);
             }
 
@@ -211,7 +211,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                     task.Key,
                     TaskType.ToString(),
                     context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                    enrichResult.Error.Message ?? "Failed to resolve endpoint");
+                    TransientInputDiagnostics.Text(enrichResult.Error.Message ?? "Failed to resolve endpoint"));
                 return Result<TaskInvocationResult>.Fail(enrichResult.Error);
             }
 
@@ -229,7 +229,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                     task.Key,
                     TaskType.ToString(),
                     context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                    result.Error.Message ?? "Unknown error");
+                    TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
             }
 
             return result;
@@ -240,7 +240,7 @@ public sealed class GetInstanceTaskExecutor : TriggerTaskExecutorBase<GetInstanc
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                ex.Message);
+                TransientInputDiagnostics.Text(ex.Message));
 
             return Result<TaskInvocationResult>.Fail(
                 Error.Failure(

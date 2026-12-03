@@ -22,19 +22,37 @@ internal static class TransitionRequestMode
     /// </para>
     /// Records requested vs effective on the current span when the definition is consulted.
     /// </summary>
+    /// <param name="workflow">The definition of the instance the request is for.</param>
+    /// <param name="transitionKey">The requested key.</param>
+    /// <param name="input">The request.</param>
+    /// <param name="currentState">The instance's current state: a <c>transientInput</c> declaration is looked up there first.</param>
     public static (ExecMode Caller, ExecMode Effective) Resolve(
         Definitions.Workflow workflow,
         string transitionKey,
-        TransitionInput input)
+        TransitionInput input,
+        string? currentState)
     {
         var callerMode = input.Sync ? ExecMode.Sync : ExecMode.Async;
-        if (input.SuppressResponseEnrichment)
-            return (callerMode, callerMode);
 
         // Alias-aware: a well-known transition (cancel/updateData/exit) invoked by its reserved alias
         // while the workflow uses a custom key resolves here too, matching the pipeline's own lookup.
         var transition = workflow.ResolveWellKnownTransition(transitionKey)
                          ?? workflow.FindTransitionInContext(transitionKey);
+
+        // transientInput (vnext#1237) outranks every level, the relay rule included: a queued request is stored with its
+        // body. Publish already requires executionType "S" on such a transition, so a direct call resolves to sync below;
+        // this also covers a SubFlow proxy that resolved async on the parent (whose definition does not know the child's
+        // transition) and a definition published before the rule existed. Looked up as the pipeline will resolve it — the
+        // current state's own declaration first — so a key declared on several states is judged by the one that runs.
+        if (workflow.DeclaresTransientInput(transitionKey, currentState))
+        {
+            Tag(callerMode, ExecMode.Sync, transition?.ExecutionType, workflow.ExecutionType);
+            return (callerMode, ExecMode.Sync);
+        }
+
+        if (input.SuppressResponseEnrichment)
+            return (callerMode, callerMode);
+
         var effectiveMode = ExecutionModeResolver.Resolve(
             transition?.ExecutionType, workflow.ExecutionType, callerMode);
         Tag(callerMode, effectiveMode, transition?.ExecutionType, workflow.ExecutionType);

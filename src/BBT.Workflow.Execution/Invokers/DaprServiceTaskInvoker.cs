@@ -76,7 +76,7 @@ public sealed class DaprServiceTaskInvoker(
         else if (!result.IsSuccess && result.StatusCode is null)
         {
             logger.LogError("Dapr service invocation failed for {TaskKey} - AppId: {AppId}, Error: {Error}, ExceptionType: {ExceptionType}",
-                taskKey, binding.AppId, result.ErrorMessage, ExceptionTypeOf(result));
+                taskKey, binding.AppId, TaskInvocationWithholding.Text(result.ErrorMessage), ExceptionTypeOf(result));
         }
 
         return result;

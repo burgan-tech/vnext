@@ -1,4 +1,5 @@
 
+using BBT.Workflow.Logging;
 using BBT.Workflow.Middlewares;
 
 namespace Microsoft.AspNetCore.Builder;
@@ -49,6 +50,7 @@ public static class OrchestrationApiApplicationBuilderExtensions
         app.UseSchemaResolution();
         app.UseAetherUnitOfWork();
         app.UseHttpBodyLogging();
+        app.WarnWhenBodyLoggingCoversTransientInput();
         app.MapControllers();
         app.UseDaprScheduledJobHandler();
         app.MapAppHealthChecks();
@@ -56,6 +58,23 @@ public static class OrchestrationApiApplicationBuilderExtensions
         app.EnsureDatabaseCreatedInDevelopment();
         app.Services.MigrateMessagingDbContext();
         return app;
+    }
+
+    /// <summary>
+    /// transientInput (vnext#1237): the runtime takes a transition's transient fields out of the request after the HTTP
+    /// body logging middleware has already logged the body. With request or response body logging on, that log is outside
+    /// the guarantee — said once at startup, so an operator who turns it on is told.
+    /// </summary>
+    private static void WarnWhenBodyLoggingCoversTransientInput(this WebApplication app)
+    {
+        var requestBody = app.Configuration.GetValue<bool>("Telemetry:Logging:Body:EnableRequestBody");
+        var responseBody = app.Configuration.GetValue<bool>("Telemetry:Logging:Body:EnableResponseBody");
+        if (!requestBody && !responseBody)
+            return;
+
+        app.Services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("BBT.Workflow.TransientInput")
+            .TransientInputNotCoveredByBodyLogging(requestBody, responseBody);
     }
 }
  

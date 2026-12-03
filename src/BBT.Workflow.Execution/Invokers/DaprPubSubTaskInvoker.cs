@@ -127,11 +127,11 @@ public sealed class DaprPubSubTaskInvoker : ITaskInvoker<DaprPubSubBinding>
         {
             prepareActivity?.Dispose();
             _metrics.RecordDaprPubSubPublish(binding.PubSubName, binding.TopicName, "failure");
-            _logger.LogError(ex, "Dapr PubSub publish failed: {PubSubName}/{Topic}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "Dapr PubSub publish failed: {PubSubName}/{Topic}",
                 binding.PubSubName, binding.TopicName);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: new Dictionary<string, object>

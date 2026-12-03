@@ -235,6 +235,13 @@ public sealed class WorkflowExecutionContext
     
     /// <summary>Gets or sets retry information for retry operations.</summary>
     public RetryInfo? Retry { get; set; }
+
+    /// <summary>
+    /// The start path's transient input (vnext#1237): taken out of the start body before the instance row exists, handed
+    /// to the start transition's hop. Null on every other request (the pipeline extracts them itself). Never serialized.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TransientInputValues? TransientInput { get; set; }
 }
 
 /// <summary>

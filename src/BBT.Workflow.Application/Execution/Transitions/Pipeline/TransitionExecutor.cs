@@ -93,10 +93,10 @@ public sealed class TransitionExecutor
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Unhandled exception in pipeline execution for workflow {WorkflowKey}",
+                _logger.LogError(TransientInputDiagnostics.Exception(ex), "Unhandled exception in pipeline execution for workflow {WorkflowKey}",
                     context.Workflow.Key);
                 context.FailureCause = ex;
-                return Result.Fail(Error.Failure("PipelineException", ex.Message));
+                return Result.Fail(Error.Failure("PipelineException", TransientInputDiagnostics.Text(ex.Message)));
             }
         }
     }
@@ -157,9 +157,9 @@ public sealed class TransitionExecutor
         catch (Exception ex)
         {
             PipelineStepActivityHelper.SetStepError(stepActivity, ex);
-            _logger.LogError(ex, "Unhandled exception in step {StepName}", step.Name);
+            _logger.LogError(TransientInputDiagnostics.Exception(ex), "Unhandled exception in step {StepName}", step.Name);
             context.FailureCause = ex;
-            return Result<StepOutcome>.Fail(Error.Failure(ex.GetType().Name, ex.Message));
+            return Result<StepOutcome>.Fail(Error.Failure(ex.GetType().Name, TransientInputDiagnostics.Text(ex.Message)));
         }
     }
 

@@ -49,7 +49,7 @@ public sealed class DaprConversationTaskExecutor : TaskExecutorBase<DaprConversa
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                envelopeResult.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(envelopeResult.Error.Message ?? "Unknown error"));
             return Result<TaskInvocationResult>.Fail(envelopeResult.Error);
         }
 
@@ -68,7 +68,7 @@ public sealed class DaprConversationTaskExecutor : TaskExecutorBase<DaprConversa
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
 
         return result;

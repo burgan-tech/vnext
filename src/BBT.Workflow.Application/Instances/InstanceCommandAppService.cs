@@ -336,6 +336,8 @@ public sealed class InstanceCommandAppService(
         {
             await uow.RollbackAsync(cancellationToken);
             activity?.SetStatus(ActivityStatusCode.Error, result.Error.Message);
+            // transientInput (vnext#1237): no start hop will run to drop the values the start validation admitted.
+            input.TransientInput?.Clear();
             return result;
         }
 
@@ -354,6 +356,11 @@ public sealed class InstanceCommandAppService(
         StartInstanceInput input,
         CancellationToken cancellationToken)
     {
+        // transientInput (vnext#1237): a start transition that declares it validates through the payload-returning variant,
+        // which takes the fields out; every other start keeps the plain validation.
+        if (workflow.StartTransition?.HasTransientInput == true)
+            return ValidateAndAdmitStartAsync(workflow, instance, input, cancellationToken);
+
         return transitionValidationService.ValidateStartTransitionAsync(
                 workflow,
                 instance,
@@ -364,6 +371,46 @@ public sealed class InstanceCommandAppService(
                 cancellationToken)
             .MatchAsync(
                 onSuccess: () => Result<Instance>.Ok(instance),
+                onFailure: error =>
+                {
+                    logger.StartTransitionValidationFailed(instance.Id, error.Code);
+                    return Result<Instance>.Fail(error);
+                });
+    }
+
+    /// <summary>
+    /// The start validation of a start transition that declares <c>transientInput</c> (vnext#1237): the rest of the start —
+    /// the x-storage swap, the instance row, the start mapping, the start hop and its record — continues with the payload
+    /// the validation admitted, and the values travel in memory on <paramref name="input"/>.
+    /// </summary>
+    private Task<Result<Instance>> ValidateAndAdmitStartAsync(
+        Definitions.Workflow workflow,
+        Instance instance,
+        StartInstanceInput input,
+        CancellationToken cancellationToken)
+    {
+        return transitionValidationService.ValidateStartTransitionPayloadAsync(
+                new StartPayloadValidation(
+                    workflow,
+                    instance,
+                    workflow.StartTransition,
+                    input.Instance.Attributes,
+                    runtimeInfoProvider,
+                    input.Headers,
+                    input.TrustedPayload),
+                cancellationToken)
+            .MatchAsync(
+                onSuccess: admitted =>
+                {
+                    input.Instance.Attributes = admitted.Data switch
+                    {
+                        System.Text.Json.JsonElement element => element,
+                        null => null,
+                        var other => System.Text.Json.JsonSerializer.SerializeToElement(other)
+                    };
+                    input.TransientInput = admitted.TransientInput;
+                    return Result<Instance>.Ok(instance);
+                },
                 onFailure: error =>
                 {
                     logger.StartTransitionValidationFailed(instance.Id, error.Code);
@@ -467,7 +514,8 @@ public sealed class InstanceCommandAppService(
                 // The start hop's actor, as ToExecutionContext leaves it for the start pipeline (User): a declarative
                 // output block's `user` is the starting caller.
                 actor: Shared.ExecutionActor.User,
-                cancellationToken: cancellationToken)
+                cancellationToken: cancellationToken,
+                transientInput: input.TransientInput)
             .TapAsync(async mappedData =>
             {
                 // history: none (vnext#1006) writes no initial row: the start transition maps the same
@@ -549,6 +597,11 @@ public sealed class InstanceCommandAppService(
             TagExecutionMode(callerMode, context.Mode,
                 data.Workflow.StartTransition?.ExecutionType, data.Workflow.ExecutionType);
         }
+
+        // transientInput (vnext#1237) outranks every level: a queued start is stored with its body. Publish requires
+        // executionType "S" on such a start transition; this also covers a definition published before the rule.
+        if (data.Workflow.StartTransition?.HasTransientInput == true)
+            context.Mode = ExecMode.Sync;
 
         // The definition and the payload verdict both travel with the request: the start already
         // resolved this flow, and it already validated the payload against the start transition's
@@ -964,7 +1017,7 @@ public sealed class InstanceCommandAppService(
         // requested-vs-effective divergence is visible on the trace. Runtime-internal calls
         // (SuppressResponseEnrichment: the subflow forward, the cross-domain relay, the proxy) carry
         // the mode decided one level up as the sync flag and are not re-resolved here.
-        var (callerMode, effectiveMode) = TransitionRequestMode.Resolve(workflow, transitionKey, input);
+        var (callerMode, effectiveMode) = TransitionRequestMode.Resolve(workflow, transitionKey, input, snapshot.CurrentState);
 
         // A Faulted instance reaches here only for the reserved cancel (IsRefusedAsTerminal), and that cancel
         // always runs inline (vnext#1252). Queued, it would wait as a job on an instance that is still Faulted,

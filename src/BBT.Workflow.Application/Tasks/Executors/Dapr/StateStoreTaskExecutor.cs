@@ -1,7 +1,7 @@
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
-using BBT.Workflow.Execution.Bindings;
 using BBT.Workflow.Execution;
+using BBT.Workflow.Execution.Bindings;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Invocation;
@@ -56,7 +56,7 @@ public sealed class StateStoreTaskExecutor : TaskExecutorBase<StateStoreTask>
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                envelopeResult.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(envelopeResult.Error.Message ?? "Unknown error"));
             return Result<TaskInvocationResult>.Fail(envelopeResult.Error);
         }
 
@@ -72,7 +72,7 @@ public sealed class StateStoreTaskExecutor : TaskExecutorBase<StateStoreTask>
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
 
         return result;

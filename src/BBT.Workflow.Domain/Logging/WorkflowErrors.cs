@@ -249,6 +249,45 @@ public static class WorkflowErrors
             target: transitionKey);
 
     /// <summary>
+    /// A value at a declared <c>transientInput</c> path is not a string (vnext#1237). Raised before schema validation, so a
+    /// schema message that quotes a number never sees it; the message names the path, never the value.
+    /// </summary>
+    /// <param name="transitionKey">The transition key.</param>
+    /// <param name="path">The declared path.</param>
+    public static Error TransientInputNotString(string transitionKey, string path)
+        => Error.Validation(
+            WorkflowErrorCodes.TransientInputNotString,
+            $"Transition '{transitionKey}' declares '{path}' as transient input; its value must be a string.",
+            target: path);
+
+    /// <summary>
+    /// The request carries a declared <c>transientInput</c> field under another spelling or more than once (vnext#1237).
+    /// Either would leave a copy outside extraction, so the request is refused before anything is stored.
+    /// </summary>
+    /// <param name="transitionKey">The transition key.</param>
+    /// <param name="path">The declared path.</param>
+    /// <param name="found">The member name the request used (a name, never a value).</param>
+    public static Error TransientInputNameConflict(string transitionKey, string path, string found)
+        => Error.Validation(
+            WorkflowErrorCodes.TransientInputNameConflict,
+            $"Transition '{transitionKey}' declares '{path}' as transient input; the request carries '{found}' at that " +
+            "position, which differs only by case, repeats the member or is an array. Send it once, as a member of an object, " +
+            "spelled as declared.",
+            target: path);
+
+    /// <summary>
+    /// A transition that declares <c>transientInput</c> reached the asynchronous accept (vnext#1237). A queued request is
+    /// stored with its body, so it is refused; the intake forces such a transition to run synchronously, so this is the
+    /// fail-closed backstop.
+    /// </summary>
+    /// <param name="transitionKey">The transition key.</param>
+    public static Error TransientInputRequiresSync(string transitionKey)
+        => Error.Validation(
+            WorkflowErrorCodes.TransientInputRequiresSync,
+            $"Transition '{transitionKey}' declares transient input and runs only synchronously; it cannot be queued.",
+            target: transitionKey);
+
+    /// <summary>
     /// When the instance has an active SubFlow, a shared transition's target must be $self so the state does not change.
     /// </summary>
     /// <param name="transitionKey">The shared transition key.</param>

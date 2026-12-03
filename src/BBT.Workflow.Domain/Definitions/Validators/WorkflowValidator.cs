@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using BBT.Workflow.Definitions.RowSecurity;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Scripting.Rules;
 
 namespace BBT.Workflow.Definitions.Validators;
@@ -36,6 +37,7 @@ public class WorkflowValidator
         ValidateStateCountAndTypes(workflow, result);
         ValidateRoleGrants(workflow.QueryRoles, $"{nameof(Workflow)}.{nameof(Workflow.QueryRoles)}", result);
         ValidateRowSecurity(workflow, result);
+        ValidateTransientInput(workflow, result);
 
         // State level validations
         ValidateStateLabels(workflow, result);
@@ -67,6 +69,119 @@ public class WorkflowValidator
 
         return result;
     }
+
+    #region Transient Input Validations
+
+    /// <summary>
+    /// <c>transientInput</c> (vnext#1237): request-body fields a transition uses once and never stores. The declaration is
+    /// only honoured where the runtime can keep that promise, so everything else is refused here:
+    /// <list type="bullet">
+    /// <item>only manual transitions and the start transition — automatic, scheduled and event-only transitions have no
+    /// client body, and the reserved cancel / updateData / exit transitions are not for one-time secrets (updateData merges
+    /// its body into instance data by design);</item>
+    /// <item><c>executionType: "S"</c> on the transition itself — a queued request is stored with its body, so the
+    /// transition must never be asynchronous, whatever the flow or the caller says;</item>
+    /// <item>a <c>schema</c> (or <c>schemas</c>) — the fields are validated with the whole body before they are taken out;</item>
+    /// <item>valid, distinct object paths, none inside another (<see cref="TransientInputPath"/>).</item>
+    /// </list>
+    /// </summary>
+    private static void ValidateTransientInput(Workflow workflow, WorkflowValidationResult result)
+    {
+        RefuseTransientInput(workflow.Cancel, "Cancel", result);
+        RefuseTransientInput(workflow.UpdateData, "UpdateData", result);
+        RefuseTransientInput(workflow.Exit, "Exit", result);
+
+        if (workflow.StartTransition is { } start)
+            ValidateTransientInputOn(start, "StartTransition", isStart: true, result);
+
+        foreach (var transition in workflow.SharedTransitions)
+            ValidateTransientInputOn(transition, $"SharedTransitions[{transition.Key}]", isStart: false, result);
+
+        foreach (var state in workflow.States)
+        {
+            foreach (var transition in state.Transitions)
+                ValidateTransientInputOn(transition, $"States[{state.Key}].Transitions[{transition.Key}]", isStart: false, result);
+        }
+    }
+
+    private static void RefuseTransientInput(Transition? transition, string transitionPath, WorkflowValidationResult result)
+    {
+        if (transition?.HasTransientInput != true)
+            return;
+
+        result.AddError(new ValidationResult(
+            $"'transientInput' is not allowed on the reserved '{transitionPath}' transition; declare it on a manual transition.",
+            [$"{nameof(Workflow)}.{transitionPath}.{nameof(Transition.TransientInput)}"]));
+    }
+
+    private static void ValidateTransientInputOn(
+        Transition transition,
+        string transitionPath,
+        bool isStart,
+        WorkflowValidationResult result)
+    {
+        if (!transition.HasTransientInput)
+            return;
+
+        var member = $"{nameof(Workflow)}.{transitionPath}.{nameof(Transition.TransientInput)}";
+
+        if (!isStart && transition.TriggerType != TriggerType.Manual)
+        {
+            result.AddError(new ValidationResult(
+                $"'transientInput' on '{transitionPath}' requires a manual transition (triggerType 0); " +
+                $"found trigger type {(int)transition.TriggerType}.",
+                [member]));
+        }
+
+        if (transition.ExecutionType is null || transition.ExecutionType.IsAsync)
+        {
+            result.AddError(new ValidationResult(
+                $"'transientInput' on '{transitionPath}' requires executionType \"S\" on the transition itself: " +
+                "a queued request is stored with its body.",
+                [$"{nameof(Workflow)}.{transitionPath}.{nameof(Transition.ExecutionType)}"]));
+        }
+
+        if (!transition.HasSchema)
+        {
+            result.AddError(new ValidationResult(
+                $"'transientInput' on '{transitionPath}' requires a schema: the fields are validated with the body before " +
+                "they are taken out.",
+                [member]));
+        }
+
+        var accepted = new List<string>();
+        foreach (var path in transition.TransientInput!)
+        {
+            if (!TransientInputPath.TryParse(path, out _, out var reason))
+            {
+                result.AddError(new ValidationResult($"'transientInput' on '{transitionPath}': {reason}.", [member]));
+                continue;
+            }
+
+            if (accepted.Contains(path, StringComparer.OrdinalIgnoreCase))
+            {
+                result.AddError(new ValidationResult(
+                    $"'transientInput' on '{transitionPath}' lists '{path}' more than once (paths are compared ignoring case).",
+                    [member]));
+                continue;
+            }
+
+            var nested = accepted.FirstOrDefault(other =>
+                TransientInputPath.IsAncestorOf(other, path) || TransientInputPath.IsAncestorOf(path, other));
+            if (nested is not null)
+            {
+                result.AddError(new ValidationResult(
+                    $"'transientInput' on '{transitionPath}' lists both '{nested}' and '{path}'; a declared field is one " +
+                    "string, so one path cannot be inside another.",
+                    [member]));
+                continue;
+            }
+
+            accepted.Add(path);
+        }
+    }
+
+    #endregion
 
     #region Row Security Validations
 

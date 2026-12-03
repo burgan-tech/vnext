@@ -116,11 +116,11 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "SubProcess Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "SubProcess Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -157,11 +157,11 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         catch (HttpRequestException ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "SubProcess HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "SubProcess HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -169,11 +169,11 @@ public sealed class SubProcessRemoteInvoker : ITaskInvoker<SubProcessBinding>
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "SubProcess HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "SubProcess HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));

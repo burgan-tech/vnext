@@ -224,6 +224,24 @@ public sealed class TransitionExecutionContext
     public ClientResponse? ClientResponse { get; set; }
 
     /// <summary>
+    /// The values this hop's transition declared as <c>transientInput</c> (vnext#1237), taken out of the request after the
+    /// transition schema validated it. Non-null exactly when this hop admitted such a request (an empty holder when the
+    /// request carried none of the fields): <see cref="Data"/>, <see cref="HopInput"/> and the raw request body no longer
+    /// hold them. Never carried to another hop (<c>CreateFromPreloaded</c> builds a new context), never serialized.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TransientInputValues? TransientInput { get; set; }
+
+    /// <summary>
+    /// The payload was produced by the runtime itself (a sub-instance start, a trigger task), not sent by a client — copied
+    /// from <see cref="WorkflowExecutionContext.TrustedPayload"/>. Such a hop has no request body of its own: the raw body
+    /// it can see belongs to an outer request, which the <c>transientInput</c> admission (vnext#1237) must leave alone, as
+    /// the x-storage swap does. Transport-only, never serialized, never inherited by a chained hop.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool TrustedPayload { get; set; }
+
+    /// <summary>
     /// Gets the distributed lock key for this instance.
     /// Used by TransitionPipeline to acquire/release instance-level locks.
     /// </summary>

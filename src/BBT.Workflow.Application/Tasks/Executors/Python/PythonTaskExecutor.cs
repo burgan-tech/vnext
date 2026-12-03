@@ -46,7 +46,7 @@ public sealed class PythonTaskExecutor(
         {
             const string message =
                 "Python runtime is not enabled for this domain (Workflow:PythonRuntime:AppId is empty).";
-            Logger.TaskInvocationFailed(task.Key, TaskType.ToString(), instanceId, message);
+            Logger.TaskInvocationFailed(task.Key, TaskType.ToString(), instanceId, TransientInputDiagnostics.Text(message));
             return Result<TaskInvocationResult>.Ok(Failure(message, statusCode: 503));
         }
 
@@ -54,7 +54,7 @@ public sealed class PythonTaskExecutor(
         if (task.Input is { } input && Encoding.UTF8.GetByteCount(input.GetRawText()) > PythonTask.MaxInputBytes)
         {
             var sizeMessage = $"request_too_large: Python task input exceeds the {PythonTask.MaxInputBytes}-byte limit.";
-            Logger.TaskInvocationFailed(task.Key, TaskType.ToString(), instanceId, sizeMessage);
+            Logger.TaskInvocationFailed(task.Key, TaskType.ToString(), instanceId, TransientInputDiagnostics.Text(sizeMessage));
             return Result<TaskInvocationResult>.Ok(Failure(sizeMessage, statusCode: 413));
         }
 
@@ -101,7 +101,7 @@ public sealed class PythonTaskExecutor(
             // Caller cancelled: the pipeline owns this. Only our own timer firing is a task timeout.
             cancellationToken.ThrowIfCancellationRequested();
             var timeoutMessage = $"Python runtime did not answer within {timeoutSeconds + _options.TimeoutGraceSeconds}s.";
-            Logger.TaskInvocationFailed(task.Key, TaskType.ToString(), instanceId, timeoutMessage);
+            Logger.TaskInvocationFailed(task.Key, TaskType.ToString(), instanceId, TransientInputDiagnostics.Text(timeoutMessage));
             return Result<TaskInvocationResult>.Ok(Failure(timeoutMessage, statusCode: 408));
         }
 
@@ -117,7 +117,7 @@ public sealed class PythonTaskExecutor(
         var failureMessage = FailureMessage(errorCode, errorMessage, result.ErrorMessage);
 
         Logger.TaskInvocationFailed(
-            task.Key, TaskType.ToString(), instanceId, failureMessage ?? "Unknown error");
+            task.Key, TaskType.ToString(), instanceId, TransientInputDiagnostics.Text(failureMessage ?? "Unknown error"));
 
         return Result<TaskInvocationResult>.Ok(Reshape(result, result.Data, failureMessage));
     }

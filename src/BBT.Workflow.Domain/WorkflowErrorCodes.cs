@@ -215,6 +215,18 @@ public static class WorkflowErrorCodes
     /// <summary>A rule-based transition schema was declared but no entry matched the instance.</summary>
     public const string TransitionSchemaNotMatched = "Transition:100025";
 
+    /// <summary>A value at a declared <c>transientInput</c> path is not a string (vnext#1237).</summary>
+    public const string TransientInputNotString = "Transition:100026";
+
+    /// <summary>
+    /// The request carries a declared <c>transientInput</c> field under a different spelling (case) or more than once
+    /// (vnext#1237): it would escape extraction and be stored.
+    /// </summary>
+    public const string TransientInputNameConflict = "Transition:100027";
+
+    /// <summary>A transition that declares <c>transientInput</c> reached the asynchronous accept (vnext#1237).</summary>
+    public const string TransientInputRequiresSync = "Transition:100028";
+
     #endregion
     
     #region Execution Errors (200xxx)

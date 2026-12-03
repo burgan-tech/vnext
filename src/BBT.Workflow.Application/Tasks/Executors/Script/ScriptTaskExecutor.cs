@@ -1,6 +1,7 @@
 using System.Text;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Mapping;
@@ -89,7 +90,7 @@ public sealed class ScriptTaskExecutor : TaskExecutorBase<ScriptTask>
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
         
         // Update script context with response for output handler

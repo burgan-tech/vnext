@@ -68,7 +68,7 @@ public sealed class TaskInvokerRegistry : ITaskInvokerRegistry
             
 
             if (!result.IsSuccess)
-                InvokerActivityHelper.SetError(activity, result.ErrorMessage);
+                InvokerActivityHelper.SetError(activity, TaskInvocationWithholding.Text(result.ErrorMessage));
             
             // Enrich result with timing if not already set
             if (result.ExecutionDurationMs == 0)
@@ -91,12 +91,12 @@ public sealed class TaskInvokerRegistry : ITaskInvokerRegistry
         }
         catch (Exception ex)
         {
-            InvokerActivityHelper.SetError(activity, ex.Message);
-            _logger.LogError(ex, "Task invocation failed for {TaskKey} of type {TaskType}",
+            InvokerActivityHelper.SetError(activity, TaskInvocationWithholding.Text(ex.Message));
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "Task invocation failed for {TaskKey} of type {TaskType}",
                 envelope.TaskKey, envelope.TaskType);
 
             return TaskInvocationResult.Failure(
-                ex.Message,
+                TaskInvocationWithholding.Text(ex.Message) ?? ex.GetType().Name,
                 metadata: new Dictionary<string, object>
                 {
                     ["TaskType"] = envelope.TaskType,

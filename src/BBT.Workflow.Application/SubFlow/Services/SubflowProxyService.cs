@@ -48,7 +48,7 @@ public sealed class SubflowProxyService(
 
         // The parent decides the mode (its transition/flow executionType, else the caller's flag) and
         // sends it as the sync flag with SuppressResponseEnrichment, so the child runs in exactly it.
-        var (_, mode) = TransitionRequestMode.Resolve(workflow, transitionKey, input);
+        var (_, mode) = TransitionRequestMode.Resolve(workflow, transitionKey, input, snapshot.CurrentState);
 
         using var activity = PipelineStepActivityHelper.StartTransitionActivity("Transition.Proxy", transitionKey);
         activity?.SetTag(TelemetryConstants.TagNames.InstanceId, snapshot.Id.ToString());

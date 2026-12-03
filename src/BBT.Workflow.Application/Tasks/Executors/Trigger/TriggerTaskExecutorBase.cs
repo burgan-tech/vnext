@@ -128,7 +128,7 @@ public abstract class TriggerTaskExecutorBase<TTask>(
         {
             if (!result.IsSuccess)
             {
-                activity.SetStatus(ActivityStatusCode.Error, result.Error.Message);
+                activity.SetStatus(ActivityStatusCode.Error, TransientInputDiagnostics.Text(result.Error.Message));
             }
             else if (result.Value is { IsSuccess: false } failure)
             {

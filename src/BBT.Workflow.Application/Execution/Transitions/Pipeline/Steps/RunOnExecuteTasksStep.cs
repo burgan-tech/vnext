@@ -188,9 +188,27 @@ public sealed class RunOnExecuteTasksStep(
             // A freshly inserted transition record cannot have journal rows, so the engine skips
             // its per-task idempotency probe; a retry (reused record) keeps it.
             skipJournalProbe: IsFreshTransitionRecord(context),
-            // The hop's caller reaches the declarative mappings' `user` variable (script mappings never see it).
-            optionsRefiner: TaskMappingCaller.Refiner(callerAccessorFactory, context, context.Transition!.OnExecutionTasks, cancellationToken),
+            // The hop's caller reaches the declarative mappings' `user` variable (script mappings never see it), and the
+            // transition's transient values reach the tasks' input mappings (vnext#1237).
+            optionsRefiner: WithTransientInput(
+                TaskMappingCaller.Refiner(callerAccessorFactory, context, context.Transition!.OnExecutionTasks, cancellationToken),
+                context.TransientInput),
             cancellationToken: cancellationToken);
+    }
+
+    /// <summary>
+    /// transientInput (vnext#1237): hands the hop's transient values to every onExecute task's engine options, on top of
+    /// whatever the caller refiner resolved. Only this step does it — onEntry / onExit tasks belong to states that other
+    /// transitions enter and leave, and never see the values.
+    /// </summary>
+    internal static Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>? WithTransientInput(
+        Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>? refiner,
+        TransientInputValues? transientInput)
+    {
+        if (transientInput is null)
+            return refiner;
+
+        return (task, options) => (refiner is null ? options : refiner(task, options)) with { TransientInput = transientInput };
     }
 
     /// <summary>

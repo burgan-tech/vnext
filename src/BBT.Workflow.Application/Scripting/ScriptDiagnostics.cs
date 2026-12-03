@@ -49,10 +49,13 @@ public static class ScriptDiagnostics
     /// <param name="failure">What failed, e.g. <c>"Http task input handler failed"</c>.</param>
     public static Error TaskScriptError(ScriptContext context, Exception exception, string failure)
     {
+        // transientInput (vnext#1237): inside a hop that admitted transient values the script could have read them, so its
+        // message is withheld and the cause becomes a stand-in that keeps the exception types and frames only.
         if (exception is not OperationCanceledException)
-            context.FailureCause = exception;
+            context.FailureCause = BBT.Workflow.Execution.TransientInputDiagnostics.Exception(exception);
 
-        return Error.Failure(WorkflowErrorCodes.TaskExecution, $"{failure}: {Explain(exception)}");
+        var explained = BBT.Workflow.Execution.TransientInputDiagnostics.Text(Explain(exception));
+        return Error.Failure(WorkflowErrorCodes.TaskExecution, $"{failure}: {explained}");
     }
 
     private static bool MatchesOpenGenericAnonymous(Exception exception)

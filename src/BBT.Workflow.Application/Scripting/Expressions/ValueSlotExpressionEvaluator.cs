@@ -4,6 +4,7 @@ using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Definitions.Timer;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting.Rules;
 using Microsoft.Extensions.Logging;
@@ -175,7 +176,7 @@ public sealed class ValueSlotExpressionEvaluator(IExpressionCompiler compiler, T
             return evaluated; // what the author wrote is the expression: report its error, not Roslyn's
         }
 
-        logger?.ScriptLabelledDynamicExpressoRanAsScript(slot, evaluated.Error.Message ?? evaluated.Error.Code);
+        logger?.ScriptLabelledDynamicExpressoRanAsScript(slot, TransientInputDiagnostics.Text(evaluated.Error.Message ?? evaluated.Error.Code));
         return Result<T>.Ok(value);
     }
 

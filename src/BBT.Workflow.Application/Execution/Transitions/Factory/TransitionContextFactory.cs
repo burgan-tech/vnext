@@ -233,6 +233,10 @@ public sealed class TransitionContextFactory(
             InstanceKey = input.Data?.Key,
             Tags = input.Data?.Tags,
             Stage = input.Data?.Stage,
+            // Start only (vnext#1237): the start path took the declared fields out before the instance row existed.
+            // Every other hop gets null here and admits them itself (or never had any).
+            TransientInput = input.TransientInput,
+            TrustedPayload = input.TrustedPayload,
 
             // Flags
             Mode = input.Mode,

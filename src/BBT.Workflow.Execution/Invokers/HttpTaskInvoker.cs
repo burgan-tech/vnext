@@ -56,7 +56,7 @@ public sealed class HttpTaskInvoker(
         if (!binding.ValidateSSL)
         {
             logger.LogDebug("SSL certificate validation is disabled for HTTP task {TaskKey} - URL: {Url}",
-                taskKey, binding.Url);
+                taskKey, TaskInvocationWithholding.Url(binding.Url));
         }
 
         var result = await HttpTaskInvocation.SendAsync(
@@ -67,13 +67,13 @@ public sealed class HttpTaskInvoker(
         if (!result.IsSuccess && HttpTaskInvocation.WasCancelled(result))
         {
             _metrics.RecordTaskExecution(TaskType, "cancelled");
-            logger.LogWarning("HTTP request was cancelled for task {TaskKey} - URL: {Url}", taskKey, binding.Url);
+            logger.LogWarning("HTTP request was cancelled for task {TaskKey} - URL: {Url}", taskKey, TaskInvocationWithholding.Url(binding.Url));
         }
         else if (!result.IsSuccess && result.StatusCode is null)
         {
             _metrics.RecordTaskExecution(TaskType, "failure");
             logger.LogError("HTTP task invocation failed for {TaskKey} - URL: {Url}, Error: {Error}",
-                taskKey, binding.Url, result.ErrorMessage);
+                taskKey, TaskInvocationWithholding.Url(binding.Url), TaskInvocationWithholding.Text(result.ErrorMessage));
         }
 
         return result;

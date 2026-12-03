@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Notification;
@@ -33,7 +34,7 @@ internal sealed class StateNotificationDispatcher(
         var buildResult = await stateChannelBuilder.BuildAsync(scriptContext, stateMapping, cancellationToken);
         if (!buildResult.IsSuccess)
         {
-            logger.StateNotificationFailed(instanceId, buildResult.Error.Message ?? "State channel build failed");
+            logger.StateNotificationFailed(instanceId, TransientInputDiagnostics.Text(buildResult.Error.Message ?? "State channel build failed"));
             return Result.Fail(buildResult.Error);
         }
 
@@ -59,7 +60,7 @@ internal sealed class StateNotificationDispatcher(
         }
         catch (Exception ex)
         {
-            logger.StateNotificationFailed(instanceId, ex.Message);
+            logger.StateNotificationFailed(instanceId, TransientInputDiagnostics.Text(ex.Message));
             return Result.Fail(Error.Failure(
                 WorkflowErrorCodes.TaskExecution,
                 $"State notification dispatch failed: {ex.Message}"));

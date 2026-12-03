@@ -8,6 +8,7 @@ using BBT.Workflow.Execution.Transitions;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Runtime;
+using BBT.Workflow.Scripting;
 using BBT.Workflow.Shared;
 using BBT.Workflow.Validation;
 using BBT.Workflow.Versions;
@@ -25,12 +26,18 @@ public class TransitionValidationService(
     IVersionRegistryWriteGuard versionRegistryWriteGuard,
     ITransitionSchemaResolver schemaResolver,
     ISchemaFieldFilterService schemaFieldFilterService,
-    IInstanceDataWriteService? instanceDataWriteService = null) : ITransitionValidationService
+    IInstanceDataWriteService? instanceDataWriteService = null,
+    ITransientInputAdmission? transientInputAdmission = null) : ITransitionValidationService
 {
+    // Never optional in effect (vnext#1237): a missing registration still extracts, it only cannot rewrite a raw body.
+    private ITransientInputAdmission TransientInput { get; } =
+        transientInputAdmission ?? new TransientInputAdmission(new AmbientRequestRawBodyProvider());
+
     /// <inheritdoc />
     /// <summary>
     /// Validates a transition execution context.
-    /// Railway chain: Transition Schema → State Machine Policy → Master Schema Preview
+    /// Railway chain: Transient input shape → Transition Schema → Transient input extraction → State Machine Policy →
+    /// Protected-array guard → Master Schema Preview
     /// </summary>
     public async Task<Result> ValidateAsync(
         TransitionExecutionContext context,
@@ -39,8 +46,18 @@ public class TransitionValidationService(
         using var activity = PipelineStepActivityHelper.StartTransitionActivity(
             "Transition.Validate", context.TransitionKey);
 
-        // 1. Transition schema over the body as sent
-        var result = await ValidateSchemaAsync(context, cancellationToken);
+        // 0. transientInput (vnext#1237): a declared field must be a string, spelled as declared, once — refused before the
+        // schema runs, so no schema message can quote a non-string value.
+        var result = TransientInput.Check(context);
+
+        // 1. Transition schema over the body as sent (the declared fields included: the schema validates them too)
+        if (result.IsSuccess)
+            result = await ValidateSchemaAsync(context, cancellationToken);
+
+        // 1b. Take the declared fields out before anything below reads the payload for storage (the master-schema preview
+        // merges it onto the stored data; the pipeline then records it, appends it, swaps files in it).
+        if (result.IsSuccess)
+            result = TransientInput.Admit(context);
 
         // 2. State Machine Validation using Specification Pattern
         // Includes: Actor authorization, state transition rules, SubFlow bypass, etc.
@@ -300,15 +317,37 @@ public class TransitionValidationService(
         IReadOnlyDictionary<string, string?>? headers = null,
         CancellationToken cancellationToken = default)
     {
-        var contextResult = workflow.GetInitialState()
+        var admitted = await ValidateStartTransitionPayloadAsync(
+            new StartPayloadValidation(workflow, instance, transition, data, runtimeInfoProvider, headers), cancellationToken);
+        return admitted.IsSuccess ? Result.Ok() : Result.Fail(admitted.Error);
+    }
+
+    /// <inheritdoc />
+    public async Task<Result<StartPayloadAdmission>> ValidateStartTransitionPayloadAsync(
+        StartPayloadValidation request,
+        CancellationToken cancellationToken = default)
+    {
+        var contextResult = request.Workflow.GetInitialState()
             .Map(initialState => BuildStartTransitionContext(
-                workflow, instance, transition, initialState,
-                data, runtimeInfoProvider, headers));
+                request.Workflow, request.Instance, request.Transition, initialState,
+                request.Data, request.RuntimeInfoProvider, request.Headers));
 
         if (!contextResult.IsSuccess)
-            return Result.Fail(contextResult.Error);
+            return Result<StartPayloadAdmission>.Fail(contextResult.Error);
 
-        return await ValidateAsync(contextResult.Value!, cancellationToken);
+        var context = contextResult.Value!;
+        context.TrustedPayload = request.TrustedPayload;
+        var validated = await ValidateAsync(context, cancellationToken);
+        if (!validated.IsSuccess)
+        {
+            // Admitted before a later check refused (vnext#1237): nothing will run to drop the values.
+            context.TransientInput?.Clear();
+            return Result<StartPayloadAdmission>.Fail(validated.Error);
+        }
+
+        // ValidateAsync admitted the transient fields: context.Data is the payload without them.
+        return Result<StartPayloadAdmission>.Ok(new StartPayloadAdmission(
+            context.TransientInput is null ? request.Data : context.Data, context.TransientInput));
     }
 
     /// <summary>

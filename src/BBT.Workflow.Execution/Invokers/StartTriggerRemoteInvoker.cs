@@ -110,11 +110,11 @@ public sealed class StartTriggerRemoteInvoker : ITaskInvoker<StartTriggerBinding
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "StartTrigger Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "StartTrigger Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -151,11 +151,11 @@ public sealed class StartTriggerRemoteInvoker : ITaskInvoker<StartTriggerBinding
         catch (HttpRequestException ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "StartTrigger HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "StartTrigger HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -163,11 +163,11 @@ public sealed class StartTriggerRemoteInvoker : ITaskInvoker<StartTriggerBinding
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "StartTrigger HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "StartTrigger HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));

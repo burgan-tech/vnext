@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using BBT.Workflow.Execution;
 
 namespace BBT.Workflow.Instances;
 
@@ -44,11 +45,13 @@ public static class InstanceIncidentFactory
             State = state,
             Transition = transition,
             Task = taskKey,
-            Message = TruncateMessage(message),
+            // transientInput (vnext#1237): inside a hop that admitted transient values the free text is withheld — the
+            // message entirely, the stack trace down to its exception types and frames. Code, layer, status and task stay.
+            Message = TruncateMessage(TransientInputDiagnostics.Text(message)),
             ErrorCode = errorCode,
             ErrorLayer = errorLayer,
             StatusCode = statusCode,
-            StackTrace = TruncateStackTrace(stackTrace),
+            StackTrace = TruncateStackTrace(TransientInputDiagnostics.StackTrace(stackTrace)),
             BoundaryAction = boundaryAction,
             BoundaryLevel = boundaryLevel,
             RetryCount = retryCount,

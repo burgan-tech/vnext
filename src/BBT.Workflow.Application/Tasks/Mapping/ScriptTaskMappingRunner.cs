@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Executors;
@@ -40,7 +41,7 @@ public sealed class ScriptTaskMappingRunner(IScriptEngine scriptEngine) : ITaskM
                 task.Key,
                 site.TaskTypeName,
                 ctx.ScriptContext.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
 
         return result;
@@ -69,7 +70,7 @@ public sealed class ScriptTaskMappingRunner(IScriptEngine scriptEngine) : ITaskM
                 task.Key,
                 site.TaskTypeName,
                 ctx.ScriptContext.Instance?.Id ?? Guid.Empty,
-                output.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(output.Error.Message ?? "Unknown error"));
         }
 
         return output;

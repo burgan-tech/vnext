@@ -2,6 +2,7 @@ using System.Diagnostics;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Definitions.Timer;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Execution.ErrorHandling;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
@@ -419,12 +420,12 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Parallel task execution failed unexpectedly");
+            _logger.LogError(TransientInputDiagnostics.Exception(ex), "Parallel task execution failed unexpectedly");
 
             return firstFailure.Result is { } failure
                 ? Result<TasksExecutionResult>.Ok(BlockingGroupFailure(
                     failure, firstFailure.Task!, executedTasks, startTimestamp))
-                : Result<TasksExecutionResult>.Fail(Error.Failure("ParallelExecutionFailed", ex.Message));
+                : Result<TasksExecutionResult>.Fail(Error.Failure("ParallelExecutionFailed", TransientInputDiagnostics.Text(ex.Message)));
         }
     }
 

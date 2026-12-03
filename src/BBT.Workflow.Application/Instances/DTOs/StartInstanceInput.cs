@@ -49,6 +49,14 @@ public sealed class StartInstanceInput(
     public bool TrustedPayload { get; set; }
 
     /// <summary>
+    /// The start transition's <c>transientInput</c> values (vnext#1237), taken out of <see cref="CreateInstanceInput.Attributes"/>
+    /// by the start validation before anything is persisted. In memory only: the start mapping and the start hop read it,
+    /// nothing serializes it.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TransientInputValues? TransientInput { get; set; }
+
+    /// <summary>
     /// Creates a WorkflowExecutionContext from this StartInstanceInput for starting a new workflow instance.
     /// </summary>
     /// <param name="instanceId">The workflow instance identifier</param>
@@ -77,6 +85,7 @@ public sealed class StartInstanceInput(
             },
             IsReentry = false, // Start transitions are never re-entry
             TrustedPayload = TrustedPayload,
+            TransientInput = TransientInput,
             // A runtime-internal child start (SubflowStarter, cross-domain sub-start) reads only the
             // resolved version back: the runner may answer identity-only and skip the no-op
             // settlement at that level (TransitionRunner.IsSettleFreeStartSubflowHandoff). The

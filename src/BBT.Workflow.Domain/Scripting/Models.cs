@@ -2,6 +2,7 @@ using System.Dynamic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Scripting.Caller;
@@ -282,6 +283,7 @@ public class ScriptContext(ILogger<ScriptContext> logger) : IDisposable, IAsyncD
                 CurrentTransition = null;
                 HopInput = null;
                 Incident = null;
+                _transientInput = null;
 
                 // Backing field, not the property: the property getter throws once disposed, and
                 // Dispose must stay callable twice. Branch-gated: RelatedInstanceAccessor.ForBranch
@@ -426,6 +428,23 @@ public class ScriptContext(ILogger<ScriptContext> logger) : IDisposable, IAsyncD
     /// execution (e.g. internal executions with neither an HTTP request nor a job scope).
     /// </summary>
     public string? RawBody { get; private set; }
+
+    /// <summary>
+    /// The values the transition declared as <c>transientInput</c> (vnext#1237): request fields used once and never stored.
+    /// Readable only in the transition's own data mapping and in the input mappings of its onExecute tasks, during that
+    /// hop; everywhere else this is <see cref="TransientInputValues.Empty"/>. <see cref="Body"/>, <see cref="RawBody"/>,
+    /// <see cref="CurrentTransition"/> and the <c>input</c> expression variable never hold these fields.
+    /// <para>
+    /// Whatever a script does with a value (puts it into instance data, a log line, a task URL or header) is the script's
+    /// responsibility: the runtime guarantees only its own records. Read it as <c>context.TransientInput.GetString("password")</c>.
+    /// </para>
+    /// </summary>
+    public TransientInputValues TransientInput => _transientInput ?? TransientInputValues.Empty;
+
+    private TransientInputValues? _transientInput;
+
+    /// <summary>Makes <paramref name="values"/> readable through <see cref="TransientInput"/>; null hides them again.</summary>
+    internal void BindTransientInput(TransientInputValues? values) => _transientInput = values;
 
     /// <summary>
     /// The active workflow instance that is currently being processed or executed.
@@ -916,6 +935,7 @@ public class ScriptContext(ILogger<ScriptContext> logger) : IDisposable, IAsyncD
             CurrentTransition = CurrentTransition,
             HopInput = HopInput,
             HasHopInput = HasHopInput,
+            _transientInput = _transientInput,
             CancellationToken = CancellationToken,
             // Container copies, values shared; ComparerOf keeps a non-default key comparer alive
             // (today these are plain default-comparer dictionaries — behavior unchanged).

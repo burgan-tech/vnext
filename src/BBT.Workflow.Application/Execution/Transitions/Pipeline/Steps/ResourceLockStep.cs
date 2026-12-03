@@ -101,7 +101,7 @@ public sealed class ResourceLockStep(
             var key = result?.ToString();
 
             if (expressionError is not null)
-                logger?.ResourceLockKeyExpressionRanAsScript(context.TransitionKey, expressionError);
+                logger?.ResourceLockKeyExpressionRanAsScript(context.TransitionKey, TransientInputDiagnostics.Text(expressionError));
 
             if (string.IsNullOrWhiteSpace(key))
                 return Result<string>.Fail(

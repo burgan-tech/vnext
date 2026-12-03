@@ -70,7 +70,7 @@ public sealed class LocalStateStoreTaskInvoker(
                  && LocalInvocationResultMapper.HasExceptionType(result, out var exceptionType))
         {
             logger.LocalTaskInvocationFailed(
-                taskKey, TaskTypes.StateStore, result.ErrorMessage ?? "Unknown error", exceptionType);
+                taskKey, TaskTypes.StateStore, TransientInputDiagnostics.Text(result.ErrorMessage ?? "Unknown error"), exceptionType);
         }
 
         return LocalInvocationResultMapper.ToOrchestratorResult(result);

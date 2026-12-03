@@ -109,11 +109,11 @@ public sealed class GetInstancesRemoteInvoker : ITaskInvoker<GetInstancesBinding
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "GetInstances Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "GetInstances Dapr invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -150,11 +150,11 @@ public sealed class GetInstancesRemoteInvoker : ITaskInvoker<GetInstancesBinding
         catch (HttpRequestException ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "GetInstances HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "GetInstances HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));
@@ -162,11 +162,11 @@ public sealed class GetInstancesRemoteInvoker : ITaskInvoker<GetInstancesBinding
         catch (Exception ex)
         {
             _metrics.RecordTaskExecution(TaskType, FailureOutcome);
-            _logger.LogError(ex, "GetInstances HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
+            _logger.LogError(TaskInvocationWithholding.Exception(ex), "GetInstances HTTP invocation failed for task {TaskKey}: {Domain}/{Workflow}",
                 taskKey, binding.Domain, binding.Workflow);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: CreateMetadata(binding, exceptionType: ex.GetType().Name));

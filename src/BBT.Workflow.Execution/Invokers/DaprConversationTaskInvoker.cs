@@ -161,11 +161,11 @@ public sealed class DaprConversationTaskInvoker(
         {
             prepareActivity?.Dispose();
             _metrics.RecordDaprConversationInvocation(binding.ComponentName, "failure");
-            logger.LogError(ex, "Unexpected error during Dapr conversation invocation: {ComponentName}",
+            logger.LogError(TaskInvocationWithholding.Exception(ex), "Unexpected error during Dapr conversation invocation: {ComponentName}",
                 binding.ComponentName);
 
             return TaskInvocationResult.Failure(
-                error: ex.Message,
+                error: TaskInvocationWithholding.Text(ex.Message),
                 executionDurationMs: (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
                 taskType: TaskType,
                 metadata: new Dictionary<string, object>

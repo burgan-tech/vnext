@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 
@@ -175,7 +176,7 @@ public static class TaskExecutionActivityHelper
     public static void SetError(Activity? activity, string? errorMessage, string? errorType = null, int? statusCode = null)
     {
         if (activity is null) return;
-        activity.SetStatus(ActivityStatusCode.Error, errorMessage);
+        activity.SetStatus(ActivityStatusCode.Error, TransientInputDiagnostics.Text(errorMessage));
         if (!string.IsNullOrEmpty(errorType))
             activity.SetTag(TelemetryConstants.TagNames.ErrorType, errorType);
         if (statusCode.HasValue)
@@ -189,7 +190,7 @@ public static class TaskExecutionActivityHelper
     public static void AddFailedEvent(Activity? activity, string? errorMessage, string? errorType = null, int? statusCode = null)
     {
         if (activity is null) return;
-        var tags = new ActivityTagsCollection { { "error.message", errorMessage ?? string.Empty } };
+        var tags = new ActivityTagsCollection { { "error.message", TransientInputDiagnostics.Text(errorMessage) ?? string.Empty } };
         if (!string.IsNullOrEmpty(errorType)) tags.Add("error.type", errorType);
         if (statusCode.HasValue) tags.Add("error.code", statusCode.Value.ToString());
         activity.AddEvent(new ActivityEvent("task.failed", tags: tags));
@@ -205,7 +206,7 @@ public static class TaskExecutionActivityHelper
             { "retry.attempt", attempt },
             { "retry.max", maxRetries },
             { "retry.delay_ms", (long)delay.TotalMilliseconds },
-            { "error.message", errorMessage }
+            { "error.message", TransientInputDiagnostics.Text(errorMessage) }
         }));
     }
 }

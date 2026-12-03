@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Scripting.Expressions;
@@ -107,7 +108,7 @@ public sealed class DynamicExpressoValueEvaluator : IDynamicExpressoValueEvaluat
             var prepared = await scope.PrepareAsync(used);
             if (!prepared.IsSuccess)
             {
-                logger.DynamicExpressoValueEvaluationFailed(prepared.Error.Message ?? prepared.Error.Code);
+                logger.DynamicExpressoValueEvaluationFailed(TransientInputDiagnostics.Text(prepared.Error.Message ?? prepared.Error.Code));
                 return Result<string>.Fail(prepared.Error); // Authorization:110006, never an empty role set
             }
 
@@ -120,10 +121,10 @@ public sealed class DynamicExpressoValueEvaluator : IDynamicExpressoValueEvaluat
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             var message = ex is System.Reflection.TargetInvocationException { InnerException: { } inner } ? inner.Message : ex.Message;
-            logger.DynamicExpressoValueEvaluationFailed(message);
+            logger.DynamicExpressoValueEvaluationFailed(TransientInputDiagnostics.Text(message));
             return Result<string>.Fail(Error.Failure(
                 WorkflowErrorCodes.TaskExecution,
-                $"Dynamic Expresso evaluation failed: {message}"));
+                $"Dynamic Expresso evaluation failed: {TransientInputDiagnostics.Text(message)}"));
         }
     }
 

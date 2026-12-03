@@ -106,4 +106,11 @@ public sealed class TaskInvokeRequest
     /// Trace context for distributed tracing.
     /// </summary>
     public TaskTraceContext? TraceContext { get; init; }
+
+    /// <summary>
+    /// True when the task runs inside a hop that admitted <c>transientInput</c> (vnext#1237): its input mapping could put a
+    /// transient value into the binding, so the executing host withholds the task's URL (scheme and authority only) and
+    /// error text from its logs and spans (<see cref="TaskInvocationWithholding"/>). Absent (false) from older callers.
+    /// </summary>
+    public bool WithholdDiagnostics { get; init; }
 }

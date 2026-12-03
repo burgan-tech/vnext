@@ -71,7 +71,8 @@ public sealed class TransitionDataMapper(
         IReadOnlyDictionary<string, string?>? headers = null,
         Action<Exception>? onScriptFailure = null,
         ExecutionActor? actor = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TransientInputValues? transientInput = null)
     {
         // Guard: No mapping defined - return payload as-is
         if (transition is null || !transition.HasDataMapping)
@@ -81,7 +82,7 @@ public sealed class TransitionDataMapper(
         if (transition.Mapping is not null)
         {
             return ExecuteMappingScriptAsync(
-                payload, transition, workflow, instance, headers, onScriptFailure, cancellationToken);
+                payload, transition, workflow, instance, headers, onScriptFailure, transientInput, cancellationToken);
         }
 
         return ExecuteOutputBlockAsync(
@@ -169,7 +170,7 @@ public sealed class TransitionDataMapper(
         Definitions.Workflow workflow, Transition transition, Instance instance, Error error)
     {
         var message = error.Message ?? error.Code;
-        logger?.TransitionDeclarativeOutputFailed(workflow.Key, transition.Key, instance.Id, message);
+        logger?.TransitionDeclarativeOutputFailed(workflow.Key, transition.Key, instance.Id, TransientInputDiagnostics.Text(message));
 
         var shaped = error.Code is WorkflowErrorCodes.ExecutionStepFailed or WorkflowErrorCodes.TaskExecution
             ? ExecutionErrors.TransitionMappingFailed(message, DeclarativeFailureDetail)
@@ -188,8 +189,12 @@ public sealed class TransitionDataMapper(
         Instance instance,
         IReadOnlyDictionary<string, string?>? headers,
         Action<Exception>? onScriptFailure,
+        TransientInputValues? transientInput,
         CancellationToken cancellationToken)
     {
+        // transientInput (vnext#1237): the script can read the values, so any text its failure produces is withheld — the
+        // error message, the exception handed to onScriptFailure (incident stack, log) and the span status.
+        using var withholding = TransientInputDiagnostics.BeginIf(transientInput is not null);
         using var activity = ScriptActivityHelper.StartExecuteActivity(TransitionMappingScriptKind);
 
         var result = await ResultExtensions.TryAsync(
@@ -198,6 +203,7 @@ public sealed class TransitionDataMapper(
                 var mappingInstance = await CompileMappingScriptAsync(transition, workflow.Scripts, ct);
                 var scriptContext = await BuildScriptContextAsync(
                     payload, transition, workflow, instance, headers, ct);
+                scriptContext.BindTransientInput(transientInput);
                 
                 try
                 {
@@ -213,7 +219,7 @@ public sealed class TransitionDataMapper(
             ex =>
             {
                 if (ex is not OperationCanceledException)
-                    onScriptFailure?.Invoke(ex);
+                    onScriptFailure?.Invoke(TransientInputDiagnostics.Exception(ex)!);
                 return CreateMappingError(ex);
             });
 
@@ -266,5 +272,5 @@ public sealed class TransitionDataMapper(
     /// Used as error mapper for TryAsync.
     /// </summary>
     private static Error CreateMappingError(Exception ex)
-        => ExecutionErrors.TransitionMappingFailed(ex.Message, ex.GetType().Name);
+        => ExecutionErrors.TransitionMappingFailed(TransientInputDiagnostics.Text(ex.Message) ?? string.Empty, ex.GetType().Name);
 }

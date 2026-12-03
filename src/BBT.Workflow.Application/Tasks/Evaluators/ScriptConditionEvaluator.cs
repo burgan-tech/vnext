@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Evaluation;
@@ -57,7 +58,7 @@ public sealed class ScriptConditionEvaluator : IConditionEvaluator
                 {
                     // With its stack trace (vnext#1268): a failing automatic rule records no incident,
                     // so this line is the only place the trace goes. TryAsync still maps the error.
-                    _logger.ConditionScriptFailed(context.Instance?.Id ?? Guid.Empty, context.Transition?.Key, ex);
+                    _logger.ConditionScriptFailed(context.Instance?.Id ?? Guid.Empty, context.Transition?.Key, TransientInputDiagnostics.Exception(ex));
                     throw;
                 }
             }, cancellationToken);

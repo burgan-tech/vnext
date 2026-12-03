@@ -77,7 +77,9 @@ public sealed class RemoteInvokerService : IRemoteInvokerService
         var request = new TaskInvokeRequest
         {
             Envelope = envelope,
-            TraceContext = traceContext
+            TraceContext = traceContext,
+            // transientInput (vnext#1237): the executing host withholds this task's URL and error text.
+            WithholdDiagnostics = TransientInputDiagnostics.IsWithholding
         };
 
         // Per-invocation timeout: parent pipeline cancellation takes priority.

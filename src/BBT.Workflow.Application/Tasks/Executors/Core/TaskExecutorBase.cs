@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Coordinator;
@@ -125,22 +126,32 @@ public abstract class TaskExecutorBase<TTask> : ITaskExecutor
             var phase = context.OnExecuteTask.Input is not null ? "input" : "output";
             var message = $"task type {TaskType} does not support declarative input/output blocks";
             Logger.TaskDeclarativeMappingFailed(
-                taskKey, TaskType.ToString(), phase, context.ScriptContext.Instance?.Id ?? Guid.Empty, message);
+                taskKey, TaskType.ToString(), phase, context.ScriptContext.Instance?.Id ?? Guid.Empty, TransientInputDiagnostics.Text(message));
             return Result<StandardTaskResponse>.Fail(Error.Failure(WorkflowErrorCodes.TaskExecution, message));
         }
 
-        // 2. PrepareInput (virtual - custom per executor)
+        // 2. PrepareInput (virtual - custom per executor). transientInput (vnext#1237): the transition's transient values are
+        // readable by the input mapping of an onExecute task of the hop that admitted them — and only while it runs.
         Result<ScriptResponse?> inputResult;
         using (var phaseActivity = TaskExecutionActivityHelper.StartActivity(TaskExecutionActivityHelper.OperationPrepareInput, taskKey, taskTypeStr))
         {
-            inputResult = await PrepareInputAsync(task, context, cancellationToken);
+            context.ScriptContext.BindTransientInput(context.TransientInput);
+            try
+            {
+                inputResult = await PrepareInputAsync(task, context, cancellationToken);
+            }
+            finally
+            {
+                context.ScriptContext.BindTransientInput(null);
+            }
+
             if (!inputResult.IsSuccess)
                 phaseActivity.SetResultError(inputResult.Error.Code, inputResult.Error.Message);
         }
         if (!inputResult.IsSuccess)
         {
             Logger.LogError("Task {TaskKey} input preparation failed: {Error}",
-                taskKey, inputResult.Error.Message);
+                taskKey, TransientInputDiagnostics.Text(inputResult.Error.Message));
             return Result<StandardTaskResponse>.Fail(inputResult.Error);
         }
         
@@ -151,7 +162,7 @@ public abstract class TaskExecutorBase<TTask> : ITaskExecutor
         if (!preProcessResult.IsSuccess)
         {
             Logger.LogError("Task {TaskKey} pre-processing failed: {Error}",
-                taskKey, preProcessResult.Error.Message);
+                taskKey, TransientInputDiagnostics.Text(preProcessResult.Error.Message));
             return Result<StandardTaskResponse>.Fail(preProcessResult.Error);
         }
 
@@ -166,7 +177,7 @@ public abstract class TaskExecutorBase<TTask> : ITaskExecutor
         if (!invokeResult.IsSuccess)
         {
             Logger.LogError("Task {TaskKey} invocation failed: {Error}",
-                taskKey, invokeResult.Error.Message);
+                taskKey, TransientInputDiagnostics.Text(invokeResult.Error.Message));
             return CreateErrorResponse(invokeResult.Error, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
         }
 
@@ -193,7 +204,7 @@ public abstract class TaskExecutorBase<TTask> : ITaskExecutor
         if (!postProcessResult.IsSuccess)
         {
             Logger.LogError("Task {TaskKey} post-processing failed: {Error}",
-                taskKey, postProcessResult.Error.Message);
+                taskKey, TransientInputDiagnostics.Text(postProcessResult.Error.Message));
             return Result<StandardTaskResponse>.Fail(postProcessResult.Error);
         }
 
@@ -208,7 +219,7 @@ public abstract class TaskExecutorBase<TTask> : ITaskExecutor
         if (!outputResult.IsSuccess)
         {
             Logger.LogError("Task {TaskKey} output processing failed: {Error}",
-                taskKey, outputResult.Error.Message);
+                taskKey, TransientInputDiagnostics.Text(outputResult.Error.Message));
             return Result<StandardTaskResponse>.Fail(outputResult.Error);
         }
         

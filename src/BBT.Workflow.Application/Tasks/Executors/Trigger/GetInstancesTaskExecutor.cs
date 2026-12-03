@@ -75,7 +75,7 @@ public sealed class GetInstancesTaskExecutor : TriggerTaskExecutorBase<GetInstan
             foreach (var error in validation.Errors)
             {
                 Logger.InstanceTaskFilterRejected(
-                    task.Key, task.TriggerDomain, task.TriggerFlow, error.Code, error.Message);
+                    task.Key, task.TriggerDomain, task.TriggerFlow, error.Code, TransientInputDiagnostics.Text(error.Message));
             }
 
             return Result<TaskInvocationResult>.Fail(Error.Validation(
@@ -138,7 +138,7 @@ public sealed class GetInstancesTaskExecutor : TriggerTaskExecutorBase<GetInstan
                     task.Key,
                     TaskType.ToString(),
                     task.TriggerFlow,
-                    instanceListResult.Error.Message ?? "GetInstanceList failed");
+                    TransientInputDiagnostics.Text(instanceListResult.Error.Message ?? "GetInstanceList failed"));
 
                 // Carry the real status rather than a hardcoded 500, so a local failure classifies
                 // the same way the equivalent remote (Dapr) failure would.
@@ -178,7 +178,7 @@ public sealed class GetInstancesTaskExecutor : TriggerTaskExecutorBase<GetInstan
                 task.Key,
                 TaskType.ToString(),
                 task.TriggerFlow,
-                ex.Message);
+                TransientInputDiagnostics.Text(ex.Message));
 
             return Result<TaskInvocationResult>.Fail(
                 Error.Failure(
@@ -203,7 +203,7 @@ public sealed class GetInstancesTaskExecutor : TriggerTaskExecutorBase<GetInstan
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                envelopeResult.Error.Message ?? "Failed to create envelope");
+                TransientInputDiagnostics.Text(envelopeResult.Error.Message ?? "Failed to create envelope"));
             return Result<TaskInvocationResult>.Fail(envelopeResult.Error);
         }
 
@@ -221,7 +221,7 @@ public sealed class GetInstancesTaskExecutor : TriggerTaskExecutorBase<GetInstan
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                enrichResult.Error.Message ?? "Failed to resolve endpoint");
+                TransientInputDiagnostics.Text(enrichResult.Error.Message ?? "Failed to resolve endpoint"));
             return Result<TaskInvocationResult>.Fail(enrichResult.Error);
         }
 
@@ -239,7 +239,7 @@ public sealed class GetInstancesTaskExecutor : TriggerTaskExecutorBase<GetInstan
                 task.Key,
                 TaskType.ToString(),
                 context.ScriptContext?.Instance?.Id ?? Guid.Empty,
-                result.Error.Message ?? "Unknown error");
+                TransientInputDiagnostics.Text(result.Error.Message ?? "Unknown error"));
         }
 
         return result;

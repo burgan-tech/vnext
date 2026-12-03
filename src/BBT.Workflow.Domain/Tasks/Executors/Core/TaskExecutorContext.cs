@@ -84,4 +84,12 @@ public sealed record TaskExecutorContext(
     /// must not depend on Application.
     /// </summary>
     public string? ResponseVariableKey { get; init; }
+
+    /// <summary>
+    /// The transition's <c>transientInput</c> values when this task is an onExecute task of the hop that admitted them
+    /// (vnext#1237); null everywhere else. Bound to the script context only while the task's INPUT mapping runs; it also
+    /// withholds the task's journal payloads, keeps an unmapped response out of instance data and withholds the task's
+    /// failure text.
+    /// </summary>
+    public BBT.Workflow.Execution.TransientInputValues? TransientInput { get; init; }
 }

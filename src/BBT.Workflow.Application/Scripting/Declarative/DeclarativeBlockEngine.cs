@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using BBT.Aether.Results;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting.Caller;
 using BBT.Workflow.Scripting.Expressions;
@@ -248,5 +249,5 @@ internal static class DeclarativeBlockEngine
 
     /// <summary>RF-1 skip at Debug: the site, phase and the path or set key — never the value.</summary>
     private static void LogSkipped(DeclarativeSite site, string path, string reason) =>
-        site.Logger?.TaskDeclarativeMappingEntrySkipped(site.Name, site.Phase, path, reason);
+        site.Logger?.TaskDeclarativeMappingEntrySkipped(site.Name, site.Phase, path, TransientInputDiagnostics.Text(reason));
 }

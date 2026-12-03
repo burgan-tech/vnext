@@ -50,7 +50,7 @@ public sealed class LocalSoapTaskInvoker(
     {
         if (!typedBinding.ValidateSSL)
         {
-            logger.LocalTaskInvocationSslValidationDisabled(taskKey, TaskTypes.Soap, typedBinding.Url);
+            logger.LocalTaskInvocationSslValidationDisabled(taskKey, TaskTypes.Soap, TransientInputDiagnostics.Url(typedBinding.Url));
         }
 
         var result = await SoapInvocation.SendAsync(
@@ -72,7 +72,7 @@ public sealed class LocalSoapTaskInvoker(
         else if (!result.IsSuccess && result.StatusCode is null)
         {
             logger.LocalTaskInvocationFailed(
-                taskKey, TaskTypes.Soap, result.ErrorMessage ?? "Unknown error",
+                taskKey, TaskTypes.Soap, TransientInputDiagnostics.Text(result.ErrorMessage ?? "Unknown error"),
                 LocalInvocationResultMapper.HasExceptionType(result, out var exceptionType)
                     ? exceptionType
                     : null);

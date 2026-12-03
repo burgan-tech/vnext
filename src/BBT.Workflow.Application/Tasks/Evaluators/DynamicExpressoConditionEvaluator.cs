@@ -1,5 +1,6 @@
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Scripting.Expressions;
@@ -68,7 +69,7 @@ public sealed class DynamicExpressoConditionEvaluator : IConditionEvaluator
         }
         catch (InvalidOperationException ex)
         {
-            logger.DynamicExpressoConditionInvalidEncoding(ex.Message);
+            logger.DynamicExpressoConditionInvalidEncoding(TransientInputDiagnostics.Text(ex.Message));
             return Result<bool>.Fail(Error.Validation(
                 WorkflowErrorCodes.TransitionRuleFailed,
                 $"Condition script could not be decoded: {ex.Message}"));
@@ -102,7 +103,7 @@ public sealed class DynamicExpressoConditionEvaluator : IConditionEvaluator
             if (!prepared.IsSuccess)
             {
                 // Authorization:110006 — the accessor keeps ResolutionFailed set, so the site fails closed.
-                logger.DynamicExpressoConditionEvaluationFailed(prepared.Error.Message ?? prepared.Error.Code);
+                logger.DynamicExpressoConditionEvaluationFailed(TransientInputDiagnostics.Text(prepared.Error.Message ?? prepared.Error.Code));
                 return Result<bool>.Fail(prepared.Error);
             }
 
@@ -115,10 +116,10 @@ public sealed class DynamicExpressoConditionEvaluator : IConditionEvaluator
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             var message = ex is System.Reflection.TargetInvocationException { InnerException: { } inner } ? inner.Message : ex.Message;
-            logger.DynamicExpressoConditionEvaluationFailed(message);
+            logger.DynamicExpressoConditionEvaluationFailed(TransientInputDiagnostics.Text(message));
             return Result<bool>.Fail(Error.Failure(
                 WorkflowErrorCodes.TransitionRuleFailed,
-                $"Dynamic Expresso evaluation failed: {message}"));
+                $"Dynamic Expresso evaluation failed: {TransientInputDiagnostics.Text(message)}"));
         }
     }
 }

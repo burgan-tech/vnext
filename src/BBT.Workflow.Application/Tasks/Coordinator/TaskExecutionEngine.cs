@@ -3,12 +3,14 @@ using System.Text.Json;
 using BBT.Aether.Guids;
 using BBT.Aether.Results;
 using BBT.Workflow.Definitions;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Execution.ErrorHandling;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.Tasks.Executors;
 using BBT.Workflow.Tasks.Factory;
+using BBT.Workflow.Tasks.Mapping;
 using BBT.Workflow.Tasks.Persistence;
 using Microsoft.Extensions.Logging;
 
@@ -211,7 +213,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Task execution failed with exception for {TaskKey}", taskKey);
+            _logger.LogError(TransientInputDiagnostics.Exception(ex), "Task execution failed with exception for {TaskKey}", taskKey);
 
             Activity.Current?.RecordExceptionWithStatus(ex, $"Task {taskKey} threw unhandled exception");
 
@@ -492,6 +494,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         string? errorMessage,
         CancellationToken cancellationToken)
     {
+        errorMessage = TransientInputDiagnostics.Text(errorMessage);
         instanceTask.Faulted(errorMessage ?? "Unknown error");
 
         if (strategy != null)
@@ -512,6 +515,21 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     /// behavior); a dedup no-op (identical merged content) leaves the snapshot as-is.
     /// </summary>
     /// <returns>The materialized Data delta to append, or null when the task's output is not persisted.</returns>
+    /// <summary>What a withheld journal payload (request, invocation result, response) reads (vnext#1237).</summary>
+    internal const string WithheldJournalPayloadJson = "{\"withheld\":\"transientInput\"}";
+
+    private static readonly IReadOnlyDictionary<string, string> WithheldJournalPayload =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["withheld"] = "transientInput" };
+
+    /// <summary>
+    /// transientInput (vnext#1237): a task of the transient hop whose output is not mapped would merge the downstream's
+    /// response into instance data as it came — an echo of the value included (even on a 4xx). It is kept out; a mapped
+    /// output is the author's choice.
+    /// </summary>
+    private static bool KeepsUnmappedOutputOut(TaskEngineExecutionOptions options, OnExecuteTask onExecuteTask)
+        => options.TransientInput is not null
+           && TaskMappingRouter.OutputKind(onExecuteTask) == TaskMappingKind.PassThrough;
+
     private static JsonData? MaterializeOutputDelta(
         StandardTaskResponse response,
         TaskTrigger taskTrigger,
@@ -607,6 +625,10 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     {
         var startTimestamp = Stopwatch.GetTimestamp();
 
+        // transientInput (vnext#1237): this task's input mapping can read the transition's transient values, so every text
+        // its failure produces in here — error messages, stack traces, span events, log lines — is withheld at its origin.
+        using var withholding = TransientInputDiagnostics.BeginIf(options.TransientInput is not null);
+
         // 1. Load task from factory — skipped when the caller supplied an already prepared
         //    (cloned + bound) task instance, e.g. a FanOut item.
         WorkflowTask task;
@@ -698,8 +720,10 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             task, onExecuteTask, context, instanceTransitionId, taskTrigger, origin)
         {
             ResponseVariableKey = options.ResponseVariableKey,
-            CapturesJournalPayloads = capturesJournal,
-            Caller = options.Caller ?? BBT.Workflow.Scripting.Caller.NullCallerAccessor.Instance
+            // A task of the transient hop never materializes the raw invocation result: it is withheld from the journal.
+            CapturesJournalPayloads = capturesJournal && options.TransientInput is null,
+            Caller = options.Caller ?? BBT.Workflow.Scripting.Caller.NullCallerAccessor.Instance,
+            TransientInput = options.TransientInput
         };
 
         // 8. Execute task
@@ -735,13 +759,18 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // Collect-only callers (FanOut items) suppress this: the batch has a single write point.
         // The task has already returned: the row-lock transaction opens only now, so the task's
         // own duration never holds a connection, a transaction or the instance row lock.
-        var delta = options.SuppressDataApply ? null : MaterializeOutputDelta(response, taskTrigger, origin, context);
+        var delta = options.SuppressDataApply || KeepsUnmappedOutputOut(options, onExecuteTask)
+            ? null
+            : MaterializeOutputDelta(response, taskTrigger, origin, context);
 
         // Journal response: built only when it is persisted, and reusing the already-materialized
-        // Data delta instead of serializing response.Data a second time.
-        var responseJson = capturesJournal
-            ? SerializeJournalResponse(response, delta)
-            : JsonData.Empty;
+        // Data delta instead of serializing response.Data a second time. A task of the transient hop
+        // records the marker instead: a downstream may echo the value back.
+        var responseJson = !capturesJournal
+            ? JsonData.Empty
+            : options.TransientInput is not null
+                ? new JsonData(WithheldJournalPayloadJson)
+                : SerializeJournalResponse(response, delta);
 
         if (delta is not null && persistenceStrategy is { CompletesInCallerTransaction: true })
         {
@@ -829,17 +858,25 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // B8: task TANIMI (mapping ScriptCode dahil) transition record'a kopyalanmaz — tanım zaten
         // component store'dadır; referans yeterli. Monitor tarafı Request'i JsonElement passthrough
         // gösterir (alan-parse etmez — keşifle doğrulandı), "Task" anahtarı korunur.
+        // transientInput (vnext#1237): the input mapping of a task of the transient hop may have put a value into its
+        // response (the journaled request) and the downstream may echo it, so both payloads are withheld whole — no value
+        // matching. The task reference stays.
+        var withheld = executorContext.TransientInput is not null;
         var requestPayload = new
         {
             Task = new { task.Key, task.Version, task.Domain, task.Flow, Type = task.GetTaskType().ToString() },
-            executorContext.InputResponse
+            InputResponse = withheld ? (object?)WithheldJournalPayload : executorContext.InputResponse
         };
         var requestJson = new JsonData(JsonSerializer.Serialize(
             requestPayload,
             JsonSerializerConstants.JsonOptions));
         instanceTask.SetRequest(requestJson);
 
-        if (executorContext.RawInvocationResult is { } rawInvocationResult)
+        if (withheld)
+        {
+            instanceTask.SetInvocationResult(new JsonData(WithheldJournalPayloadJson));
+        }
+        else if (executorContext.RawInvocationResult is { } rawInvocationResult)
         {
             instanceTask.SetInvocationResult(rawInvocationResult);
         }
@@ -864,7 +901,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             if (cause is null)
                 return (result, null);
 
-            _logger.TaskScriptFailed(taskKey, taskType, scriptContext.Instance?.Id ?? Guid.Empty, cause);
+            _logger.TaskScriptFailed(taskKey, taskType, scriptContext.Instance?.Id ?? Guid.Empty, TransientInputDiagnostics.Exception(cause));
             return (result, cause.ToString());
         }
         finally

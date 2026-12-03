@@ -110,4 +110,11 @@ public sealed record TaskEngineExecutionOptions
     /// caller (<c>user.available</c> is false). Set through <c>TaskMappingCaller.Refiner</c>.
     /// </summary>
     public BBT.Workflow.Scripting.Caller.ICallerAccessor? Caller { get; init; }
+
+    /// <summary>
+    /// The transition's <c>transientInput</c> values (vnext#1237) for an onExecute task of the hop that admitted them. The
+    /// engine binds them for the task's input mapping only, withholds the journal's request, invocation result and
+    /// response, does not merge an unmapped response into instance data, and withholds the task's failure text.
+    /// </summary>
+    public BBT.Workflow.Execution.TransientInputValues? TransientInput { get; init; }
 }

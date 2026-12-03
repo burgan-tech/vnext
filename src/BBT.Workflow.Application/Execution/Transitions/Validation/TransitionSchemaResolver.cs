@@ -62,8 +62,11 @@ public sealed class TransitionSchemaResolver(
         var selected = await selector.SelectAsync(
             candidates,
             lazyContext,
+            // transientInput (vnext#1237): the rules read `input` before the declared fields are taken out, so a rule's
+            // failure text could quote one — withheld for such a transition.
             (candidate, message) => logger.TransitionSchemaRuleEvaluationFailed(
-                transition.Key, candidate.Reference.Key, message),
+                transition.Key, candidate.Reference.Key,
+                transition.HasTransientInput ? TransientInputDiagnostics.WithheldText : message),
             cancellationToken);
 
         if (!selected.IsSuccess)

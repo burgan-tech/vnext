@@ -84,10 +84,22 @@ public sealed class AsyncTransitionStrategy(
     {
         var activity = Activity.Current;
         return ctxFactory.CreateAsync(context, cancellationToken)
+            .BindAsync(ctx => Task.FromResult(RefuseTransientInput(ctx)))
             .BindAsync(ctx => ValidateAsync(ctx, context.PayloadSchemaValidated, cancellationToken))
             .BindAsync(ctx => ApplyFilesAsync(ctx, context, cancellationToken))
             .BindAsync(ctx => EnqueueJobAndReturnContextAsync(ctx, context, activity, cancellationToken));
     }
+
+    /// <summary>
+    /// transientInput (vnext#1237): a queued request is stored with its body (job row, outbox fallback), so a transition that
+    /// declares transient input is never accepted here. The intake forces such a transition to run synchronously (publish
+    /// requires <c>executionType: "S"</c>; the SubFlow proxy, retry and start are forced), so reaching this is a defect
+    /// somewhere upstream — refused before validation, the Busy flip and any write.
+    /// </summary>
+    private static Result<TransitionExecutionContext> RefuseTransientInput(TransitionExecutionContext ctx)
+        => ctx.Transition?.HasTransientInput == true
+            ? Result<TransitionExecutionContext>.Fail(WorkflowErrors.TransientInputRequiresSync(ctx.TransitionKey))
+            : Result<TransitionExecutionContext>.Ok(ctx);
 
     /// <summary>
     /// Validates the transition context before any side effects (Busy flip, lock acquisition, job

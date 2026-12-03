@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using BBT.Workflow.Execution;
 using BBT.Workflow.Payloads;
 using BBT.Workflow.Scripting;
 using Microsoft.AspNetCore.Http;
@@ -64,6 +65,74 @@ public sealed class HttpContextRawBodyProvider(IHttpContextAccessor httpContextA
             TryRewriteEnvelope(original, attributes, context!.Request.Headers, out var envelope)
                 ? envelope
                 : attributes?.GetRawText();
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Same envelope test as <see cref="ReplaceRawBodyAttributes"/>. The members are removed from the <c>attributes</c> of
+    /// an envelope, or from the root of a free-form body; a body that is not JSON cannot be inspected and is dropped, so
+    /// no unparsed copy of a transient value survives.
+    /// </remarks>
+    public void RemoveRawBodyAttributePaths(IReadOnlyList<string> paths)
+    {
+        var context = httpContextAccessor.HttpContext;
+        var items = context?.Items;
+        if (paths.Count == 0
+            || items is null
+            || !items.TryGetValue(RawRequestBodyBufferingMiddleware.RawBodyItemsKey, out var captured))
+            return;
+
+        var original = captured switch
+        {
+            RawRequestBodyCapture capture => capture.Text,
+            string text => text,
+            _ => null
+        };
+        if (string.IsNullOrWhiteSpace(original))
+            return;
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(original);
+        }
+        catch (JsonException)
+        {
+            items[RawRequestBodyBufferingMiddleware.RawBodyItemsKey] = null;
+            return;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (IsEnvelope(root, context!.Request.Headers))
+            {
+                var attributes = root.EnumerateObject()
+                    .Where(property => PayloadEnvelope.IsAttributes(property.Name))
+                    .Select(property => (JsonElement?)property.Value)
+                    .FirstOrDefault();
+                if (attributes is not { ValueKind: JsonValueKind.Object } value)
+                    return;
+                var stripped = TransientInputExtractor.RemovePaths(value, paths);
+                if (TryRewriteEnvelope(original, stripped, context.Request.Headers, out var envelope))
+                    items[RawRequestBodyBufferingMiddleware.RawBodyItemsKey] = envelope;
+                return;
+            }
+
+            if (root.ValueKind == JsonValueKind.Object)
+                items[RawRequestBodyBufferingMiddleware.RawBodyItemsKey] =
+                    TransientInputExtractor.RemovePaths(root, paths).GetRawText();
+        }
+    }
+
+    private static bool IsEnvelope(JsonElement root, IHeaderDictionary headers)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            return false;
+        var fromHeader = headers.TryGetValue(PayloadEnvelope.ModeHeaderName, out var mode)
+            ? PayloadEnvelope.ResolveModeFromHeader(mode.ToString())
+            : null;
+        return fromHeader ?? PayloadEnvelope.IsStandardShape(root.EnumerateObject().Select(property => property.Name));
     }
 
     private static bool TryRewriteEnvelope(
