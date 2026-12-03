@@ -235,4 +235,39 @@ public class JobTimeoutRecoveryServiceTests
             Times.Never);
         _uow.Verify(u => u.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
+
+    /// <summary>
+    /// Stranded Busy under the single-commit hop (decision 2026-12-03, R2): the stranded hop committed nothing, so the
+    /// recovery faults the instance at its last committed state with one incident and writes no record of the hop.
+    /// Retry therefore finds no unfinished record (<c>Instance:100028</c>) and the reserved cancel is the way out — as
+    /// before, when the recovery closed the hop's mid-hop-committed record as failed.
+    /// </summary>
+    [Fact]
+    public async Task FaultInstanceAsync_RestsTheInstanceAtItsLastCommittedState_AndLeavesNoRecordForRetry()
+    {
+        var instanceId = Guid.NewGuid();
+        var payload = CreatePayload(instanceId);
+        var instance = Instance.Create(instanceId, "test_flow", "1.0.0", "key");
+        instance.ChangeState(State.Create("draft", StateType.Intermediate, StateSubType.None, VersionStrategy.IncreaseMinor.Code));
+        instance.Busy();
+
+        _instanceRepo
+            .Setup(r => r.FindAsync(instanceId, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(instance);
+        _instanceRepo
+            .Setup(r => r.UpdateAsync(instance, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(instance);
+        _transitionRepo
+            .Setup(r => r.GetLatestIncompleteAsync(instanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((InstanceTransition?)null);
+
+        await CreateService().FaultInstanceAsync(payload, CancellationToken.None);
+
+        instance.Status.ShouldBe(InstanceStatus.Faulted);
+        instance.GetCurrentState.ShouldBe("draft");
+        instance.GetPendingIncidents().ShouldHaveSingleItem().ErrorLayer.ShouldBe("Job");
+        _transitionRepo.Verify(
+            r => r.InsertAsync(It.IsAny<InstanceTransition>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
 }
