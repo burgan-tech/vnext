@@ -92,17 +92,21 @@ public sealed class InstanceDataWriteService(
         // hop's other branches by the buffer itself — no DbContext, no shared gate. The hop's flush writes it.
         if (instance.DataBuffer is { } buffer)
         {
-            using var entered = await buffer.EnterAsync(cancellationToken);
-            return await AppendBufferedAsync(instance, buffer, delta, versionStrategy, schema, cancellationToken);
+            using (await buffer.EnterAsync(cancellationToken))
+            {
+                return await AppendBufferedAsync(instance, buffer, delta, versionStrategy, schema, cancellationToken);
+            }
         }
 
         // The short funnel (updateData, subflow output mapping) writes at once. The striped per-instance gate
         // (InstanceWriteGate) is taken BEFORE the context is even resolved: same-order updateData tasks run on parallel
         // branches that share the ambient unit of work's DbContext, and GetDbContextAsync itself can touch the shared
         // connection. It is the gate SubProcessTaskExecutor's correlation write takes too — one gate, every writer.
-        using var gate = await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken);
-        return await AppendCoreAsync(
-            instance, delta, versionStrategy, schema, cancellationToken, touchInstance: touchInstance);
+        using (await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken))
+        {
+            return await AppendCoreAsync(
+                instance, delta, versionStrategy, schema, cancellationToken, touchInstance: touchInstance);
+        }
     }
 
     /// <inheritdoc />
@@ -123,32 +127,34 @@ public sealed class InstanceDataWriteService(
         }
 
         var schema = await LoadSchemaAsync(workflow, cancellationToken);
-        using var entered = await buffer.EnterAsync(cancellationToken);
-        var baseVersion = buffer.BaseRow?.Version;
-        var baseId = buffer.BaseRow?.Id;
-
-        // The accumulated delta is merged onto the head read under the row lock INSIDE the flush transaction, so
-        // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
-        // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
-        // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
-        return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
+        using (await buffer.EnterAsync(cancellationToken))
         {
-            if (head?.Id != baseId)
-                logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
+            var baseVersion = buffer.BaseRow?.Version;
+            var baseId = buffer.BaseRow?.Id;
 
-            var row = await AppendLockedAsync(
-                context, instance, head, buffer.AccumulatedDelta!, VersionStrategy.None, schema,
-                versionResolver: h => buffer.ResolveVersion(h?.Version),
-                touchInstance: false,
-                acceptIntoAggregate: false,
-                restoreSessionTimeouts: true,
-                cancellationToken);
+            // The accumulated delta is merged onto the head read under the row lock INSIDE the flush transaction, so
+            // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
+            // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
+            // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
+            return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
+            {
+                if (head?.Id != baseId)
+                    logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
 
-            // A merge that changed nothing wrote no batch to carry the reset: send it on its own.
-            if (row is null)
-                await RestoreSessionTimeoutsAsync(context, cancellationToken);
-            return row;
-        });
+                var row = await AppendLockedAsync(
+                    context, instance, head, buffer.AccumulatedDelta!, VersionStrategy.None, schema,
+                    versionResolver: h => buffer.ResolveVersion(h?.Version),
+                    touchInstance: false,
+                    acceptIntoAggregate: false,
+                    restoreSessionTimeouts: true,
+                    cancellationToken);
+
+                // A merge that changed nothing wrote no batch to carry the reset: send it on its own.
+                if (row is null)
+                    await RestoreSessionTimeoutsAsync(context, cancellationToken);
+                return row;
+            });
+        }
     }
 
     /// <inheritdoc />

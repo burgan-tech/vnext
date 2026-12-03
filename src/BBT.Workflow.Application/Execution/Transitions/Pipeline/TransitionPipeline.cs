@@ -401,10 +401,12 @@ public class TransitionPipeline
 
             // A reader that reaches this instance by id from inside the hop (a script's GetFileAsync) sees the
             // hop's pending data, not the pre-hop row the database still holds until the flush.
-            using var hopDataView = HopDataView.Enter(context.Instance);
-
-            // Execute pipeline steps for this transition
-            var pipelineResult = await _executor.ExecuteOneAsync(context, cancellationToken);
+            Result pipelineResult;
+            using (HopDataView.Enter(context.Instance))
+            {
+                // Execute pipeline steps for this transition
+                pipelineResult = await _executor.ExecuteOneAsync(context, cancellationToken);
+            }
             if (!pipelineResult.IsSuccess)
             {
                 // The caller will see success for most faults (below), so the failure has to be
