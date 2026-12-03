@@ -8,10 +8,11 @@ status: pending
 
 ## Context
 
-- vNext PR: not opened yet (Phase 3 of the single-commit hop, stacked on https://github.com/burgan-tech/vnext/pull/1395)
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1396 (stacked on https://github.com/burgan-tech/vnext/pull/1395)
 - Milestone: v0.0.109
-- vnext-example branch: `test/single-commit-hop-phase3-expectations` (commits `26eefc5` + merge `820e070`); no PR
-  yet. It needs this runtime and merges **after** this PR.
+- vnext-example PR: https://github.com/burgan-tech/vnext-example/pull/91 (branch
+  `test/single-commit-hop-phase3-expectations`, stacked on https://github.com/burgan-tech/vnext-example/pull/90);
+  it needs this runtime and merges **after** this PR.
 
 ## What changed in the runtime
 

@@ -8,7 +8,7 @@ status: pending
 
 ## Context
 
-- vNext PR: not opened yet (Phase 3 of the single-commit hop, stacked on https://github.com/burgan-tech/vnext/pull/1395)
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1396 (stacked on https://github.com/burgan-tech/vnext/pull/1395)
 - Milestone: v0.0.109
 - Follows [single-commit-hop-task-data](single-commit-hop-task-data.md) (one data version per hop).
 
