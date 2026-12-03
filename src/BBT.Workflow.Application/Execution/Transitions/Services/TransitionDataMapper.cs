@@ -218,12 +218,46 @@ public sealed class TransitionDataMapper(
             });
 
         if (!result.IsSuccess)
+        {
             activity.SetResultError(result.Error.Code, result.Error.Message);
+            return Result<object?>.Fail(result.Error);
+        }
 
-        // Map dynamic result to object? for proper nullability
-        return result.IsSuccess
-            ? Result<object?>.Ok(result.Value)
-            : Result<object?>.Fail(result.Error);
+        // Instance data is a JSON object every write is merged into key by key: a mapping that returns an array or a
+        // scalar fails here, as a Result, instead of reaching the write funnel (which would refuse it by throwing). A
+        // start then fails with 400; a transition hop fails its step with this code.
+        object? mapped = result.Value;
+        if (NonObjectKind(mapped) is { } kind)
+        {
+            var refused = WorkflowErrors.MappingOutputNotAnObject(transition.Key, kind);
+            activity.SetResultError(refused.Code, refused.Message);
+            return Result<object?>.Fail(refused);
+        }
+
+        return Result<object?>.Ok(mapped);
+    }
+
+    /// <summary>
+    /// The JSON kind of a mapping output that is not an object (an array, a string, a number, a boolean); null for an
+    /// object, a dictionary, an anonymous or plain object, or no output at all.
+    /// </summary>
+    internal static JsonValueKind? NonObjectKind(object? value)
+    {
+        var kind = value switch
+        {
+            null => JsonValueKind.Null,
+            JsonElement element => element.ValueKind,
+            JsonNode node => node.GetValueKind(),
+            string => JsonValueKind.String,
+            bool flag => flag ? JsonValueKind.True : JsonValueKind.False,
+            decimal => JsonValueKind.Number,
+            IDictionary<string, object?> or System.Collections.IDictionary => JsonValueKind.Object,
+            System.Collections.IEnumerable => JsonValueKind.Array,
+            _ when value.GetType().IsPrimitive => JsonValueKind.Number,
+            _ => JsonSerializer.SerializeToElement(value).ValueKind
+        };
+
+        return kind is JsonValueKind.Object or JsonValueKind.Null or JsonValueKind.Undefined ? null : kind;
     }
 
     /// <summary>

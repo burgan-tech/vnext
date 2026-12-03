@@ -247,6 +247,63 @@ public sealed class TransitionDataMapperDeclarativeTests
         span.Status.ShouldBe(System.Diagnostics.ActivityStatusCode.Error);
     }
 
+    // ── a mapping script's output must be an object (instance data stays a JSON object) ───────────────────
+
+    public static TheoryData<object, string> NonObjectOutputs => new()
+    {
+        { new List<int> { 1, 2, 3 }, "array" },
+        { new object[] { new { a = 1 } }, "array" },
+        { JsonDocument.Parse("[1]").RootElement.Clone(), "array" },
+        { new System.Text.Json.Nodes.JsonArray(1, 2), "array" },
+        { "text", "string" },
+        { 42, "number" },
+        { 1.5m, "number" },
+        { true, "boolean" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NonObjectOutputs))]
+    public async Task AScriptReturningANonObject_FailsWithInstance100058_NamingTheKindOnly(object output, string kind)
+    {
+        ArrangeScriptReturning(output);
+        var (workflow, transition) = WorkflowWithTransition(output: Block(set: [("$.x", "1")]), withScript: true);
+
+        var result = await Map(workflow, transition);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.InstanceDataNotAnObject);
+        result.Error.Message!.ShouldContain($"returned a JSON {kind}");
+        result.Error.Message!.ShouldNotContain("text");
+    }
+
+    public static TheoryData<object?> ObjectOrNoOutputs => new()
+    {
+        null,
+        new { a = 1 },
+        new Dictionary<string, object?> { ["a"] = 1 },
+        new System.Dynamic.ExpandoObject(),
+        JsonDocument.Parse("""{"a":1}""").RootElement.Clone(),
+        JsonDocument.Parse("null").RootElement.Clone(),
+        new System.Text.Json.Nodes.JsonObject(),
+    };
+
+    [Theory]
+    [MemberData(nameof(ObjectOrNoOutputs))]
+    public async Task AScriptReturningAnObjectOrNothing_Passes(object? output)
+    {
+        ArrangeScriptReturning(output);
+        var (workflow, transition) = WorkflowWithTransition(output: Block(set: [("$.x", "1")]), withScript: true);
+
+        (await Map(workflow, transition)).IsSuccess.ShouldBeTrue();
+    }
+
+    private void ArrangeScriptReturning(object? output)
+    {
+        var mapping = Substitute.For<ITransitionMapping>();
+        mapping.Handler(Arg.Any<ScriptContext>()).ReturnsForAnyArgs(Task.FromResult<dynamic>(output!));
+        _scriptEngine.CompileToInstanceAsync<ITransitionMapping>(Arg.Any<ScriptCode>()).ReturnsForAnyArgs(Task.FromResult(mapping));
+    }
+
     private Task<BBT.Aether.Results.Result<object?>> Map(
         Definitions.Workflow workflow, Transition transition, ExecutionActor? actor = null) =>
         CreateMapper().MapTransitionDataAsync(

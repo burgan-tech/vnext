@@ -37,11 +37,10 @@ public class EncryptionKeyUnavailableException(Guid instanceId, string path) : U
 /// <summary>
 /// A write handed the InstanceData funnel a JSON value that is not an object — a mapping output that returned an array,
 /// a string, a number or a boolean. Instance data is a JSON object that every write is merged into key by key; a
-/// non-object would have replaced the whole document, so the write is refused and nothing is stored. Client bodies are
-/// refused earlier, at intake, and task outputs in the task engine, with the same code. The value is never echoed.
-/// Where it surfaces: a start answers 400 (the start returns a failed result); inside a pipeline step (a transition
-/// mapping) it fails the step and the instance faults with an incident; a SubFlow output mapping reports it as
-/// <c>SubFlowOutputMappingFailed</c>.
+/// non-object would have replaced the whole document, so the write is refused and nothing is stored. The funnel's
+/// backstop: client bodies are refused earlier at intake, transition and start mapping outputs in the transition data
+/// mapper, task outputs in the task engine — all with the same code, as Results. What still reaches this exception (a
+/// SubFlow output mapping, reported as <c>SubFlowOutputMappingFailed</c>) fails that write. The value is never echoed.
 /// </summary>
 public class InstanceDataNotAnObjectException(Guid instanceId, System.Text.Json.JsonValueKind kind) : UserFriendlyException(
     code: WorkflowErrorCodes.InstanceDataNotAnObject,

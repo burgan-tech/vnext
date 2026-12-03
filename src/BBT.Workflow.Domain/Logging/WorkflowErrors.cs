@@ -443,6 +443,18 @@ public static class WorkflowErrors
             "that every write is merged into key by key. The task's output (or its mapping's) must be an object.",
             target: taskKey);
 
+    /// <summary>
+    /// The mapping of transition <paramref name="transitionKey"/> returned a JSON <paramref name="kind"/> as the data to
+    /// write. Instance data is a JSON object every write is merged into; a non-object would have replaced the whole
+    /// document. The mapping fails (a start answers 400, a transition hop fails its step); the value is never echoed.
+    /// </summary>
+    public static Error MappingOutputNotAnObject(string transitionKey, JsonValueKind kind)
+        => Error.Validation(
+            WorkflowErrorCodes.InstanceDataNotAnObject,
+            $"The mapping of transition \"{transitionKey}\" returned a JSON {DescribeKind(kind)}, but instance data is a JSON " +
+            "object that every write is merged into key by key. The mapping must return an object.",
+            target: transitionKey);
+
     /// <summary>"array", "string", "number", "boolean", "null" — the JSON name of <paramref name="kind"/>.</summary>
     internal static string DescribeKind(JsonValueKind kind) => kind switch
     {

@@ -45,7 +45,6 @@ public sealed class InstanceCommandAppServiceStartMappingFailureTests : IDisposa
     private const string Version = "1.0.0";
 
     private readonly ITransitionDataMapper _dataMapper = Substitute.For<ITransitionDataMapper>();
-    private readonly IInstanceDataWriteService _dataWriteService = Substitute.For<IInstanceDataWriteService>();
     private readonly CapturingLogger _logger = new();
     private readonly InstanceCommandAppService _service;
     private readonly IServiceProvider _ambient;
@@ -86,7 +85,7 @@ public sealed class InstanceCommandAppServiceStartMappingFailureTests : IDisposa
             workflowExecutionService: Substitute.For<IWorkflowExecutionService>(),
             componentCacheStore: componentCacheStore,
             instanceRepository: instanceRepository,
-            instanceDataWriteService: _dataWriteService,
+            instanceDataWriteService: Substitute.For<IInstanceDataWriteService>(),
             instanceJobRepository: Substitute.For<IInstanceJobRepository>(),
             backgroundJobService: Substitute.For<IBackgroundJobService>(),
             guidGenerator: Substitute.For<IGuidGenerator>(),
@@ -143,34 +142,6 @@ public sealed class InstanceCommandAppServiceStartMappingFailureTests : IDisposa
         result.Error.Code.ShouldBe(WorkflowErrorCodes.ExecutionStepFailed);
         var entry = _logger.Entries.Where(e => e.EventId == 10269).ShouldHaveSingleItem();
         entry.Exception.ShouldBeSameAs(thrown);
-    }
-
-    [Fact]
-    public async Task StartMappingThatReturnsANonObject_FailsTheStartWithInstance100058_InsteadOfThrowing()
-    {
-        // The write funnel refuses a non-object delta by throwing; the start turns it into a failed Result, so every
-        // caller — a SubFlow start job included — gets a failed start and the uncommitted creation rolls back.
-        _dataMapper.MapTransitionDataAsync(
-                Arg.Any<object?>(), Arg.Any<Transition?>(), Arg.Any<Definitions.Workflow>(),
-                Arg.Any<Instance>(),
-                Arg.Any<IReadOnlyDictionary<string, string?>?>(), Arg.Any<Action<Exception>?>(), Arg.Any<BBT.Workflow.Shared.ExecutionActor?>(), Arg.Any<CancellationToken>())
-            .Returns(Result<object?>.Ok(new List<int> { 1, 2, 3 }));
-        _dataWriteService.AppendAsync(default!, default!, default, default, default, default)
-            .ReturnsForAnyArgs<InstanceData?>(call => throw new BBT.Workflow.ExceptionHandling.InstanceDataNotAnObjectException(
-                call.Arg<Instance>().Id, JsonValueKind.Array));
-
-        var result = await _service.StartAsync(new StartInstanceInput(Domain, Flow, Version)
-        {
-            Instance = new CreateInstanceInput
-            {
-                Key = "k-" + Guid.NewGuid(),
-                Attributes = JsonDocument.Parse("""{ "amount": 1 }""").RootElement.Clone()
-            }
-        }, CancellationToken.None);
-
-        result.IsSuccess.ShouldBeFalse();
-        result.Error.Code.ShouldBe(WorkflowErrorCodes.InstanceDataNotAnObject);
-        result.Error.Message!.ShouldContain("JSON array");
     }
 
     private sealed class CapturingLogger : ILogger<InstanceCommandAppService>
