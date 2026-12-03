@@ -30,7 +30,7 @@ dotnet restore && dotnet build
 cd etc/docker && ./run-docker.sh --help   # infra only (default), dev, stage, up <domain> [--offset N] [--with d1,d2], plan, status, down
 ```
 
-Ports: Orchestration 4201, Execution 4202, Outbox 4401, Inbox 4501 (other domains at `+offset`; what is
+Ports: Orchestration 4201, Execution 4202, Outbox 4401, Inbox 4501, Git 4601 (other domains at `+offset`; what is
 running: `ai-docs/local-environments/<domain>.md`). Agents bring a domain up by the
 [local-environment runbook](docs/runtime/local-environment.md): pass every argument explicitly, never
 `down` a stack another compose file owns, `wf domain use X` before every `wf sync`. **Who starts it:**

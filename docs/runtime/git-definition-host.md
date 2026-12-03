@@ -153,6 +153,12 @@ domain's database and a Dapr sidecar with the state and lock stores (component c
 flows. The `git` executable must be on the path (the image installs it). Settings, section `Git`:
 `CacheRoot`, `GitExecutable`, `MaxPushBytes` (default 50 MB), `CommandTimeoutSeconds`, `PublicBaseUrl`.
 
+Locally `etc/docker/run-docker.sh up <domain>` starts it with the other hosts: port `4601 + offset`,
+app-id `vnext-git` (`vnext-<domain>-git` for an offset domain), sidecar `vnext-git-dapr` on
+`46110` / `46111` for core. The sidecar's components (`etc/git/dapr/components`) use the same state and
+lock stores, with the same key prefix, as orchestration's, so both hosts see one component cache.
+`git clone http://localhost:4601/core.git`.
+
 ## Not there yet
 
 - **No authentication.** Anyone who reaches the port can clone and push. Keep the host behind the
@@ -166,4 +172,4 @@ flows. The `git` executable must be on the path (the image installs it). Setting
 - No delete and no rename of a published component.
 - Two hosts are serialized by the revision row, not by a lock: the slower of two concurrent pushes is
   refused with "fetch and push again".
-- Not wired into `run-docker.sh`, the compose files, the image workflows or the Helm chart.
+- Not wired into the `dev` / `stage` compose files, the image workflows or the Helm chart.

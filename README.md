@@ -185,6 +185,7 @@ Every host maps `/health`, `/ready` and `/live`:
 - Execution: `http://localhost:4202/health`
 - Outbox worker: `http://localhost:4401/health`
 - Inbox worker: `http://localhost:4501/health`
+- Git definition host: `http://localhost:4601/health`
 
 ---
 

@@ -26,6 +26,7 @@
 #     execution       4202+o       "                                   vnext-<domain>-execution-app
 #     outbox          4401+o       "                                   vnext-<domain>-worker-outbox
 #     inbox           4501+o       "                                   vnext-<domain>-worker-inbox
+#     git             4601+o       "                                   vnext-<domain>-git
 #     db-migrator     (4301+o)     "  (pseudo app port, no listener)   vnext-<domain>-db-migrator
 #     init            3005+o       —  package publisher aimed at this domain's orchestration
 #   Every sidecar port here is published on localhost, so Dapr ports are derived from the (unique)
@@ -62,7 +63,8 @@ BASE_SERVICES="postgres redis vault dapr-scheduler otel-collector"
 HOSTS="orchestration|orchestration/BBT.Workflow.Orchestration.HttpApi.Host|http|4201|1|vnext-orchestration-dapr|42110|vnext-app|ExecutionApi__AppId={exec_id};vNextApi__BaseUrl={orch_url}|1
 execution|execution/BBT.Workflow.Execution.HttpApi.Host|http|4202|0|vnext-execution-dapr|43110|vnext-execution-app|OrchestrationApi__AppId={orch_id}|1
 inbox|workers/BBT.Workflow.Workers.Inbox|http|4501|1|vnext-worker-inbox-dapr|45110|vnext-worker-inbox|OrchestrationApi__AppId={orch_id}|1
-outbox|workers/BBT.Workflow.Workers.Outbox|http|4401|1|vnext-worker-outbox-dapr|44110|vnext-worker-outbox||1"
+outbox|workers/BBT.Workflow.Workers.Outbox|http|4401|1|vnext-worker-outbox-dapr|44110|vnext-worker-outbox||1
+git|git/BBT.Workflow.Git.HttpApi.Host|http|4601|1|vnext-git-dapr|46110|vnext-git||1"
 MIGRATOR="migrator|workers/BBT.Workflow.DbMigrator|DbMigrator|4301|1|vnext-db-migrator-dapr|44210|vnext-db-migrator||0"
 
 # ---------- helpers -------------------------------------------------------------------------
