@@ -1,0 +1,53 @@
+{
+  "releaseNote": {
+    "summary": "The instance row carries its data head (version numbers and write sequence): fingerprints and the instance GET 304 skip the data table; history items expose sequence instead of versionNo.",
+    "breaking": true,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "instance-data-history-sequence",
+      "type": "behavior",
+      "component": "api",
+      "path": "GET .../instances/{instance}/data/history items[].versionNo",
+      "since": "next",
+      "severity": "error",
+      "title": "Data-history items carry sequence (per-instance write order) instead of versionNo",
+      "description": "BREAKING CHANGE: InstancesData.VersionNo, an ordinal within one version string (1.0.0 #1, 1.0.0 #2, 1.0.1 #1 ...), is replaced by Sequence, the instance's write order across every version (1, 2, 3 ...), assigned by the write service under the instance row lock. The data-history items of GET .../instances/{instance}/data/history and .../data/history/{rowId} serve it as sequence; the versionNo field is gone. A published lower version gets the next sequence without becoming the head. The database migration 20261203162539_InstanceDataSequenceAndHeadVersion renumbers existing rows per instance in write order (EnteredAt, then the version order for rows with the same timestamp).",
+      "action": "Read sequence instead of versionNo (vNext Forge Instance Monitor and any tool reading the data history). To replay writes in order, sort by sequence, not by version. Do not run hosts older than this release against a migrated schema: they write the removed VersionNo column and fail."
+    },
+    {
+      "id": "instance-data-head-etag-material",
+      "type": "behavior",
+      "component": "function",
+      "path": "functions/state, functions/data, functions/master, functions/schema ETag",
+      "since": "next",
+      "severity": "warning",
+      "title": "State, data, master and schema function ETags change once; the state ETag now moves on a data-only write",
+      "description": "BREAKING CHANGE (ETag material): the data, master and schema fingerprints take the head from Instances.DataSequence (read from the instance row) instead of the IsLatest row's ETag, and the state fingerprint carries it too (ResponseShapeVersion v16). Every previously issued ETag of these functions stops matching once: a client sending If-None-Match receives one 200 with a new ETag. From then on the state function's ETag also moves when only the instance data changes, so the body's entityEtag no longer lags a data-only write behind a 304. Pinned-version data reads (?version=) keep hashing the resolved row and are unaffected.",
+      "action": "None for clients that follow the conditional-read contract (store the ETag of every 200). A cache or test that pinned literal ETag values recomputes them."
+    },
+    {
+      "id": "instance-get-304-from-instance-row",
+      "type": "behavior",
+      "component": "instance",
+      "path": "GET .../instances/{instance} If-None-Match",
+      "since": "next",
+      "severity": "info",
+      "title": "The single instance GET answers 304 from the instance row without loading data; a pinned ?version= reads one data row",
+      "description": "A latest read with If-None-Match is answered from one primary-key projection of the instance row (InstanceGetFingerprint), after the row-security probe; no data row, correlations or extensions are loaded. Its ETag covers every instance column the body shows, the head data row's sequence, the caller's roles, the requested extensions and the x-masking generation, so the latest-read ETag changes once with this release (one 200). Accepted staleness, as on the data function: extension output is not in the ETag, so an extension whose result changes without an instance or data write is served stale behind a 304 until the next write. A ?version= read (instance GET and data function) no longer loads the whole data history: it loads the instance latest-only and reads the resolved version's row, the candidates narrowed in SQL by the new numeric Major/Minor/Patch columns with the resolution rules unchanged; it keeps the body-hash ETag.",
+      "action": "None. Clients relying on an extension's live output on every poll should not send If-None-Match for that read."
+    },
+    {
+      "id": "instance-data-sequence-migration",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "DbMigrator / migration 20261203162539_InstanceDataSequenceAndHeadVersion",
+      "since": "next",
+      "severity": "warning",
+      "title": "Migration renumbers every InstancesData row; plan time, locks and disk for large schemas",
+      "description": "The migration runs once per flow schema, inside one transaction: it adds Major/Minor/Patch to InstancesData and DataMajor/DataMinor/DataPatch/DataSequence to Instances, renames VersionNo to Sequence, drops UX_InstancesData_Instance_Version_VersionNo and IX_InstancesData_InstanceId, rewrites every InstancesData row (sequence and numbers), copies the head onto Instances and creates UX_InstancesData_Instance_Sequence (InstanceId, Sequence) INCLUDE (Major, Minor, Patch). It is idempotent: a re-run writes nothing but still scans the table. Measured locally (PostgreSQL 16, about 1.1 KB per row, 10 rows per instance): 250,500 rows in 12.8 s, 1,000,500 rows in 72.3 s (row rewrite 61.9 s, instance head 8.2 s, index 2.2 s). The ALTER TABLE statements hold an ACCESS EXCLUSIVE lock on both tables until the schema's transaction commits. Every row is rewritten, so the table and its indexes roughly double on disk until vacuumed (1M rows: InstancesData 1.1 GB to 2.2 GB, PK 38 MB to 63 MB); the new unique index is 56 MB where the two dropped ones were 75 MB.",
+      "action": "Stop every host of the domain before the DbMigrator runs (old hosts fail on the renamed column) and keep free disk of at least the InstancesData size plus WAL. Count rows per schema first (SELECT count(*) FROM \"<schema>\".\"InstancesData\"): each DbMigrator command is limited by CommandTimeoutSeconds (default 600 s), and at the measured rate the row rewrite of a schema with more than roughly 5 million rows can exceed it on slower storage. For such a schema raise the DbMigrator command timeout for this run, or apply the migration to that schema in a maintenance window first. Afterwards run VACUUM (ANALYZE) on InstancesData and Instances of each migrated schema; reclaiming the doubled size needs VACUUM FULL or pg_repack in a window."
+    }
+  ]
+}

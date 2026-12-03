@@ -19,7 +19,8 @@ latest data, history, and ETag-aware conditional reads.
 3. Domain logic merges the new payload into the previous full payload.
 4. A new semantic version is assigned with a major/minor/patch strategy.
 5. The previous latest row is no longer latest.
-6. The new row receives `IsLatest`, `VersionNo`, `ETag`, `DataHash`, and history ordering.
+6. The new row receives `IsLatest`, its `Sequence`, its numeric `Major`/`Minor`/`Patch`, `ETag` and `DataHash`;
+   the instance row's head columns move with it in the same statement (see [Head on the instance row](#head-on-the-instance-row)).
 
 **One version per transition hop.** Inside a hop, steps 2–3 happen in memory: the request body,
 every task output and an agent's summary merge into the hop's buffer (`Instance.DataBuffer`), where
@@ -39,11 +40,43 @@ hops: each of their appends is its own version, written at once. See
 | Field | Contract |
 | --- | --- |
 | `Version` | Semantic version string incremented by version strategy. |
-| `VersionNo` | Instance-global monotonic sequence assigned by database trigger. |
+| `Sequence` | Per-instance write order 1, 2, 3 … across every version, assigned by the write service under the instance row lock (`COALESCE(MAX)+1` inside the INSERT). Unique with the instance (`UX_InstancesData_Instance_Sequence`). Served as `sequence` on the data-history items (was `versionNo`, an ordinal within one version string). |
+| `Major` / `Minor` / `Patch` | The leading numeric `MAJOR.MINOR.PATCH` of `Version` (`InstanceDataVersionNumbers.Parse`), null when the version does not start with three numbers of at most nine digits followed by the end, `-` or `+`. The string stays the identity for everything the numbers cannot express (pre-release, `-pkg.`, `+metadata`). |
 | `IsLatest` | Exactly one latest row per instance. |
 | `ETag` | Conditional-read token for state and data functions. |
 | `DataHash` | Normalized JSON hash for content change detection. |
 | `Data` | Full merged JSON snapshot for that version. |
+
+### Head on the instance row
+
+`Instances` carries the head's numbers: `DataMajor`, `DataMinor`, `DataPatch` and `DataSequence` (nullable, no
+index; null for an instance without data). They name the `IsLatest` row and are written only by
+`InstanceDataWriteService`, in the same statement as the data INSERT (a data-modifying CTE) — EF never writes them
+(`AfterSaveBehavior.Ignore`), so a detached `Update` of a stale aggregate cannot move them back. Invariant, on every
+write path (start, hop flush, `updateData`, SubFlow output mapping, publish, seed): the four head columns and the
+`IsLatest` row change in one transaction and always agree (`InstanceDataHeadInvariantTests`).
+
+What reads them:
+
+- **The lock prologue.** The `FOR UPDATE` on the instance row returns `DataSequence`; the head row (with its body)
+  is read only when it differs from the head the writer already holds, by `(InstanceId, Sequence)`. An unmoved head
+  costs no `InstancesData` read and no extra command.
+- **Fingerprints.** The state function (`ResponseShapeVersion` `v16`), data, schema and master fingerprints and the
+  parked-gate recheck take the head from the instance row — no join to `InstancesData`. The single instance GET
+  answers `304` from a projection of the instance row (`InstanceGetFingerprint`) without loading the data row.
+  See [State function cache and ETag](../runtime/state-function-cache-and-etag.md).
+- **Pinned reads.** `?version=` on the instance GET and the data function loads the instance latest-only and reads
+  the resolved version's row alone (`FindDataByVersionAsync`). The candidates are narrowed in SQL by
+  `Major`/`Minor`/`Patch` (`InstanceDataVersionNumbers.CandidatesFor`); `FindBestMatch` still decides among them, so
+  the answer equals resolution over the whole history. The artifact form's package fallback (`00.01.417`) and
+  requests whose segments do not fit the numbers keep the string path.
+
+`IsLatest` and its partial unique index, the GIN index and the x-indexed projections are unchanged.
+
+Upgrading: migration `20261203162539_InstanceDataSequenceAndHeadVersion` rewrites every `InstancesData` row of each
+schema in one transaction (measured locally: about 62 s per million rows for the rewrite, 72 s in all for one million)
+and doubles the table on disk until vacuumed. Operator steps (stop hosts, disk headroom, row count against the
+DbMigrator command timeout, `VACUUM (ANALYZE)` afterwards): vnext-meta migration `instance-data-sequence-migration`.
 
 Versioning convention:
 
@@ -100,7 +133,7 @@ once (at Finish, at a SubFlow handoff, at rest or on a fault) — one `Instances
 
 - Invalid JSON schema input fails before unsafe data is persisted.
 - Duplicate version sequence is guarded by database uniqueness.
-- Out-of-order readers should use ETag or `VersionNo` rather than timestamps alone.
+- Out-of-order readers should use ETag or `sequence` rather than timestamps alone.
 - Scripts that mutate a copied `ScriptContext` must apply changes back to the live
   `TransitionExecutionContext`.
 

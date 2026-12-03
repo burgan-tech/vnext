@@ -132,8 +132,8 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 ## Long-Polling / State Function
 
 - `FunctionTypeConst.Longpooling`: `GET /functions/state` → `200` | `304`; no server-side hold.
-  ETag: `LatestData?.ETag` (entity), `IRepresentationEtagService.Generate(output)` (representation).
-- Bump `StateFunctionCache.ResponseShapeVersion` (currently `v15`) in the same commit as any change to
+  ETag: fingerprint (head = `Instances.DataSequence`), entity `LatestData?.ETag`. Instance GET 304: `InstanceGetFingerprint`.
+- Bump `StateFunctionCache.ResponseShapeVersion` (currently `v16`) in the same commit as any change to
   what the state body carries — otherwise parked pollers keep getting 304.
 - Every built-in instance function descends an active subflow; `data` descends only for its ETag and
   `extensions` — its content stays the polled instance's.
@@ -394,6 +394,8 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - Immutable, SemVer-versioned: task results → Patch, schema additions → Minor, breaking → Major.
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
+- `Instances.Data{Major,Minor,Patch,Sequence}` = the `IsLatest` row, written only in the data INSERT's statement,
+  never by EF; fingerprints read them, never join `InstancesData`. `docs/domain/instance-data-merge-concept.md`.
 - One version per hop: a hop's appends merge in `InstanceDataBuffer` (outside the EF navigation) and its
   flush writes one row (ONE bump of the head by the strongest strategy, no gaps). Visible to others only after commit.
 - `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; the buffer spans the

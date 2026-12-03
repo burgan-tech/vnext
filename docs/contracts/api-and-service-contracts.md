@@ -389,6 +389,17 @@ that predates the field. Filterable and sortable as **`instanceType`**, not `typ
 [instance filtering](../runtime/instance-filtering-and-queries.md) for why. Not carried in the state
 function body, so `ResponseShapeVersion` is unaffected.
 
+### Instance GET: conditional read
+
+`GET …/instances/{instance}` (latest data) answers `If-None-Match` with `304` from one projection of the instance row,
+without loading the data row; a `?version=` read reads only the resolved version's row (narrowed in SQL by the stored
+`Major`/`Minor`/`Patch`, same resolution rules) and keeps the body-hash ETag. The latest-read ETag covers every
+instance column the body shows, the head data row's `sequence`, the caller's role scope, the requested extensions and
+the masking generation; extension output itself is not covered (served stale behind a `304` until the next write,
+like the data function). Latest-read ETags, and the state / data / schema / master function ETags, changed once with
+this release; clients simply receive one `200`. See
+[state function cache and ETag](../runtime/state-function-cache-and-etag.md#single-instance-get).
+
 ### State response: incident block
 
 The state body always carries an `incident` block so a client can explain a Faulted or waiting
@@ -557,6 +568,10 @@ there is no in-process `queryRoles` gate — the gateway decides via `authorize?
 | --- | --- | --- |
 | GET | `.../instances/{instance}/data/history` | `200` page of data-history rows, one per data write, newest first (`page`, `pageSize` <= 100, `includeData`). |
 | GET | `.../instances/{instance}/data/history/{rowId}` | `200` one row with the same exposure; `404` (`Instance:100013`) when the row is unknown or belongs to another instance. |
+
+Each data-history item carries `sequence`, the row's per-instance write order (1, 2, 3 … across every version). It
+replaced `versionNo` (an ordinal within one version string) when the instance-data head moved onto the instance row —
+a breaking rename: order by `sequence`, not by `version`, to replay writes.
 
 The endpoint contract can represent both response modes. The transition proxy forwards in the parent's
 resolved mode (async stays async); only the legacy `ForwardToSubflowJobHandler` path always sets

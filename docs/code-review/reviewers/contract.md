@@ -24,7 +24,7 @@ and [`.claude/rules/vnext-workflow-developer.md`](../../../.claude/rules/vnext-w
 
 - [ ] `contract/state-shape-version` — **any** change to what the state body carries bumps `StateFunctionCache.ResponseShapeVersion` in the same commit. Without the bump, a client polling a parked instance keeps getting 304 and never sees the new shape. CRITICAL.
 - [ ] `contract/state-fingerprint` — a new field a client can act on is either a fingerprint member or the PR states why it deliberately is not (as the scheduled-transition entries do).
-- [ ] `contract/state-etag-source` — ETag comes from `LatestData?.ETag` or `IRepresentationEtagService.Generate(output)`, never a hand-rolled hash; the `IfNoneMatch` / 304 path is preserved.
+- [ ] `contract/state-etag-source` — ETag comes from the fingerprint (`IStateFunctionCache.ComputeEtag`, head as `Instances.DataSequence`), the entity `LatestData?.ETag` or `IRepresentationEtagService.Generate(output)`, never a hand-rolled hash; the `IfNoneMatch` / 304 path is preserved.
 - [ ] `contract/state-readonly` — nothing in the state-function path mutates instance state.
 - [ ] `contract/state-role-filter` — `availableTransitions` stays filtered through `ITransitionAuthorizationManager`; state **and** roles are enforced on both role-aware surfaces (state function, `authorize`), and no third evaluation path is introduced.
 - [ ] `contract/state-incident-links` — the `incident` block carries links, not content. Re-embedding incident fields in the body puts the incident table back on the hottest path.

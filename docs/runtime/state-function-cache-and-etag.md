@@ -99,14 +99,15 @@ Computed by `IStateFunctionCache.ComputeEtag` — a deterministic SHA-256 hash (
 ```
 etag = h(responseShapeVersion | instanceId | effectiveState | status | flowVersion | callerHash
          | correlationCount | completedCorrelationCount
-         | lastCorrelationCompletedAt | lastSubFlowStateChangedAt | hasActiveIncident)
+         | lastCorrelationCompletedAt | lastSubFlowStateChangedAt | hasActiveIncident
+         | isAwaitingLongPollAck | dataSequence)
 ```
 
 - **Deterministic across pods**: any instance of the service computes the same ETag for the
   same fingerprint, so 304 works with an empty cache (after TTL expiry, Redis flush, or
   failover).
 - **`responseShapeVersion` guards runtime-side body changes** (`StateFunctionCache.ResponseShapeVersion`,
-  currently `v15`). The material is derived from instance facts and caller scope only — it says nothing
+  currently `v16`). The material is derived from instance facts and caller scope only — it says nothing
   about what the body *contains*. So when a runtime release changes the body for an unchanged instance
   (v2 started listing the workflow-level `updateData` and `exit` transitions; v3 added the workflow's
   `functions` discovery links; v4 replaced that inline list with a `hasFunctions` flag plus a link to
@@ -127,7 +128,9 @@ etag = h(responseShapeVersion | instanceId | effectiveState | status | flowVersi
   non-terminating long poll; v14 added `labels` and a `target` object to every `transitions[]`
   entry, the top-level `stateSubType` and `stateLabels`, and turned the `timeout` block's `target`
   string into the same object; v15 made each `transitions[]` entry's `view.loadData` carry the value
-  declared on the transition's view binding instead of a constant), every previously issued ETag must be
+  declared on the transition's view binding instead of a constant; v16 added the instance row's `DataSequence` to the
+  material, because the body carries the head row's `entityEtag` and a data-only write left it stale behind a 304),
+  every previously issued ETag must be
   invalidated: otherwise a client
   long-polling an instance parked in a human state would keep receiving 304 and never observe the new
   shape. The same constant is a segment of the cache key, so bumping it also discards bodies written by
@@ -199,10 +202,10 @@ etag = h(responseShapeVersion | instanceId | effectiveState | status | flowVersi
   duplicate — so a `rollback`/`notify` outcome opens the row, routes to its transition, and only
   then closes it at `FinalizeTransitionStep`. A client polling mid-flight can legitimately observe
   the flag set on a `Busy` instance; the final committed state is unchanged.
-- The ETag intentionally does **not** track instance-data-only changes: the state function
-  signals state/status transitions, not data versions. `X-Entity-ETag` served from cache may
-  lag data-only updates until the next state/status change (accepted by design — the data
-  function is the authority for data freshness).
+- Since `v16` the ETag **does** move on a data-only write: `Instances.DataSequence` (the head data row's per-instance
+  sequence, read from the instance row — no join to `InstancesData`) is a fingerprint member, so the body's
+  `entityEtag` / `X-Entity-ETag` can no longer lag a data write behind a 304. Before `v16` it lagged until the next
+  state/status change.
 
 ### Distributed cache
 
@@ -298,8 +301,8 @@ mechanism with an instance-centric material — the data function signals **data
 change points**, not extension flux:
 
 ```
-etag      = h(generation | instanceId | latestDataEtag | effectiveState | flowVersion | callerHash)
-dataEtag  = h(generation | instanceId | latestDataEtag |                  flowVersion | callerHash)
+etag      = h(generation | instanceId | dataSequence | effectiveState | flowVersion | callerHash)
+dataEtag  = h(generation | instanceId | dataSequence |                  flowVersion | callerHash)
 key       = data-fn:{generation}:{domain}:{workflow}:{instance}:{callerHash}
 generation = v3[-nomask]                                   # SchemaMasking:Enabled=false
 callerHash = h(roles | actor identity | culture | version)   # extensions deliberately EXCLUDED
@@ -319,9 +322,11 @@ callerHash = h(roles | actor identity | culture | version)   # extensions delibe
   headers + the caller's `sub`/`act_sub`/`position`/`client_id`/`role` where unset), so its body is filtered for that scope and cached under it like
   any caller's; there is no system-read bypass. See [Field Masking and Encryption](../domain/field-masking.md).
 
-- **Change signal is `InstanceData.ETag`** of the IsLatest row — a fresh ULID on every
-  latest-line data write. It is read index-only via `UX_InstancesData_Instance_IsLatest`
-  (ETag is in the INCLUDE list) by `IInstanceRepository.GetDataFingerprintAsync`.
+- **Change signal is `Instances.DataSequence`** — the head row's per-instance write order, moved by every write that
+  takes `IsLatest`, in the same statement as the data INSERT. `IInstanceRepository.GetDataFingerprintAsync` reads it
+  from the instance row (primary key, no `InstancesData` access); the compiled and uncompiled forms are pinned equal.
+  Until the instance-data head moved onto the instance row the signal was the IsLatest row's `ETag`, read through
+  `UX_InstancesData_Instance_IsLatest`; the material changed once with that release (every data ETag moved once).
 - **`flowVersion` is in the material** because a flow migration can change `x-roles` field
   filtering and extension definitions without a data write.
 - **Extensions are outside the key and the ETag.** The ETag signals the data change point
@@ -417,6 +422,32 @@ call — can still be served 304 until the next data write, state change or flow
 clients that need such output fresh call without `If-None-Match` and always get a freshly
 computed response.
 
+## Single instance GET
+
+`GET …/instances/{instance}` answers a latest read's `If-None-Match` from ONE primary-key projection of the instance
+row (`IInstanceRepository.GetInstanceFingerprintAsync` → `InstanceGetFingerprint`: every instance column the body is
+built from, plus `DataSequence`) — no data row, no correlations, no extensions:
+
+```
+etag = h("inst-v1" | dataGeneration | domain | workflow | id | key | flow | flowVersion | tags | currentState
+         | effectiveState | status | effectiveStatus | type | state types/subtypes | stage | completedAt | duration
+         | createdAt | modifiedAt | createdBy… | modifiedBy… | hasActiveIncident | dataSequence | callerScope)
+callerScope = h(roles | actor identity | culture | requested extensions)   # version left out: latest reads only
+```
+
+- **Both paths hash the same record.** The fast path hashes the projection, the full build hashes
+  `InstanceGetFingerprint.FromInstance(loaded)`; `InstanceGetFingerprintQueryTests` pins the compiled and uncompiled
+  projections equal to the loaded aggregate.
+- **Row security first.** A matching ETag still runs the row-security probe before the 304, so an instance the caller
+  may not see answers the missing-instance 404, never a 304.
+- **`dataGeneration`** is the data function's generation (`x-masking` switch), because the body's `attributes` go
+  through the same exposure pass; the caller scope includes the requested extension list (it changes the body).
+- **Accepted staleness:** like the data function, extension output is outside the material — an extension whose
+  result changes without an instance or data write is served stale behind a 304 until the next write.
+- **Pinned and failure paths keep the body hash.** A `?version=` read, or a caller whose roles cannot be resolved,
+  gets the representation ETag of the built body (`IRepresentationEtagService.Generate`), as before.
+- Outcome tag `notModified` / `build` on the request transaction; log 20526 `InstanceGetEtagNotModified` (Debug).
+
 ## Master and schema functions
 
 Both return a resolved schema document (`GetSchemaOutput`) — the flow-level master schema for
@@ -424,8 +455,8 @@ Both return a resolved schema document (`GetSchemaOutput`) — the flow-level ma
 (`IInstanceSchemaFunctionCache`) and, by user decision, the data-centric change signal:
 
 ```
-master etag = h(shapeVersion | instanceId | latestDataEtag | flowVersion | callerHash)
-schema etag = h(shapeVersion | instanceId | latestDataEtag | effectiveState | flowVersion | callerHash | transitionKey)
+master etag = h(shapeVersion | instanceId | dataSequence | flowVersion | callerHash)
+schema etag = h(shapeVersion | instanceId | dataSequence | effectiveState | flowVersion | callerHash | transitionKey)
 master key  = master-fn:{shapeVersion}:{domain}:{workflow}:{instance}:{callerHash}
 schema key  = schema-fn:{shapeVersion}:{domain}:{workflow}:{instance}:{callerHash}:{transitionKey}
 callerHash  = h(roles | actor identity | culture | version)   # no extensions dimension
