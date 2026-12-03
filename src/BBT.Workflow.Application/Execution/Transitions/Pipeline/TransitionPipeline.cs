@@ -399,14 +399,8 @@ public class TransitionPipeline
                     cancellationToken);
             }
 
-            // A reader that reaches this instance by id from inside the hop (a script's GetFileAsync) sees the
-            // hop's pending data, not the pre-hop row the database still holds until the flush.
-            Result pipelineResult;
-            using (HopDataView.Enter(context.Instance))
-            {
-                // Execute pipeline steps for this transition
-                pipelineResult = await _executor.ExecuteOneAsync(context, cancellationToken);
-            }
+            // Execute pipeline steps for this transition
+            var pipelineResult = await ExecuteHopStepsAsync(context, cancellationToken);
             if (!pipelineResult.IsSuccess)
             {
                 // The caller will see success for most faults (below), so the failure has to be
@@ -688,6 +682,20 @@ public class TransitionPipeline
         Activity.Current.MarkFaultedOnLocalChain(error.Code, error.Message);
         await MarkInstanceFaultedAsync(context, error, cancellationToken);
         return Result<TransitionExecutionContext>.Ok(context);
+    }
+
+    /// <summary>
+    /// Runs the hop's steps. A reader that reaches this instance by id from inside the hop (a script's
+    /// <c>GetFileAsync</c>) sees the hop's pending data, not the pre-hop row the database still holds until the flush.
+    /// </summary>
+    private async Task<Result> ExecuteHopStepsAsync(
+        TransitionExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        using (HopDataView.Enter(context.Instance))
+        {
+            return await _executor.ExecuteOneAsync(context, cancellationToken);
+        }
     }
 
     /// <summary>
