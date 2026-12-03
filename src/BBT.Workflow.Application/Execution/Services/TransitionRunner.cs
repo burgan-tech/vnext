@@ -52,7 +52,21 @@ public sealed class TransitionRunner(
 
             var coreOutput = stageResult.Value!;
             if (coreOutput.Continuations.PostCommitJobs.Count == 0)
+            {
+                // The stage rested on (or an updateData found the instance in) a parked gate whose data may have
+                // moved: rechecked now that the stage has committed; a satisfied gate continues as the next stage.
+                if (coreOutput.ExecutionContext.GateRecheck is { } recheck)
+                {
+                    var winner = await RecheckParkedGateAsync(coreOutput.ExecutionContext, recheck, cancellationToken);
+                    if (winner is not null)
+                    {
+                        stageContext = winner;
+                        continue;
+                    }
+                }
+
                 return Result<TransitionOutput>.Ok(coreOutput.Output);
+            }
 
             // Capture immutable identity/request data before handlers are allowed to touch the
             // stale execution context's response/directive fields.
@@ -437,6 +451,24 @@ public sealed class TransitionRunner(
     /// Durable hooks run after commit from the UoW completion callback.
     /// Uses the ExecuteWithWorkflowAsync extension for scope + workflow loading.
     /// </summary>
+    /// <summary>
+    /// Runs <see cref="IParkedGateRecheck"/> in a fresh workflow scope. A failure is logged by the recheck and leaves
+    /// the instance parked as before — never fails the stage that already committed.
+    /// </summary>
+    private async Task<WorkflowExecutionContext?> RecheckParkedGateAsync(
+        TransitionExecutionContext origin,
+        ParkedGateRecheck recheck,
+        CancellationToken cancellationToken)
+    {
+        var result = await scopeFactory.ExecuteWithWorkflowAsync(origin.Domain, origin.WorkflowKey, origin.Workflow.Version,
+            async (sp, ct) => Result<WorkflowExecutionContext?>.Ok(
+                await sp.GetRequiredService<IParkedGateRecheck>().RecheckAsync(origin, recheck, ct)),
+            cancellationToken,
+            resolvedWorkflow: origin.Workflow);
+
+        return result.IsSuccess ? result.Value : null;
+    }
+
     private Task<Result<TransitionCoreOutput>> ExecuteWithScopeAsync(
         WorkflowExecutionContext context,
         CancellationToken cancellationToken)

@@ -1132,6 +1132,130 @@ public class TransitionPipelineTests
     }
 
     [Fact]
+    public async Task RunAsync_UpdateData_WhoseDataWriteFoundTheInstanceInAnotherState_AsksToRecheckThatStatesGate()
+    {
+        // ContractSigning, 2026-12-03: the last render callback (updateData) loaded the instance in invoke-loop,
+        // evaluated invoke-loop's automatic transitions, and its claim on invoke-loop failed because the chain had
+        // moved the instance to awaiting-renders meanwhile — it dropped, and nobody evaluated awaiting-renders' gate
+        // with the data it just wrote. Its data write saw the new state under the row lock; that asks for a recheck.
+        var context = CreateGateContext("update-parent-data", currentState: "loop");
+        context.Instance.NoteStateAtDataWrite("gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupAutoStepRequestingNextTransition("to-gate");
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Unconditional);
+        _mockAdmissionService
+            .ReserveAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result.Fail(WorkflowErrors.InstanceBusy(context.InstanceId, context.TransitionKey)));
+        _mockInstanceRepository
+            .TryClaimContinuationAsync(context.InstanceId, "loop", Arg.Any<DateTime>(), Arg.Any<TimeSpan>(),
+                Arg.Any<CancellationToken>())
+            .Returns(false);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.OwnsStatus.ShouldBeFalse(); // the stale decision (to-gate from loop) is still dropped
+        context.GateRecheck.ShouldBe(new ParkedGateRecheck("gate", null, DataMoved: true, "update-parent-data"));
+    }
+
+    [Fact]
+    public async Task RunAsync_UpdateData_WhoseDataWriteSawTheStateItEvaluated_AsksForNoRecheck()
+    {
+        var context = CreateGateContext("update-parent-data", currentState: "gate");
+        context.Instance.NoteStateAtDataWrite("gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Unconditional);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.GateRecheck.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task RunAsync_OwnerParkingInAGate_AsksToRecheckAgainstTheDataItsGateSaw()
+    {
+        // The chain parks Busy in a gate whose rule was not satisfied. An updateData may commit data the rule never
+        // saw before the recheck reads the head: the recheck compares the head with what the gate saw.
+        var context = CreateGateContext("to-gate", currentState: "gate");
+        context.Instance.Busy();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.GateRecheck.ShouldBe(new ParkedGateRecheck(
+            "gate", context.Instance.LatestData?.ETag, DataMoved: false, RequestingTransitionKey: null));
+    }
+
+    [Fact]
+    public async Task RunAsync_OwnerParkingInAGate_WhoseFlushMergedOntoAMovedHead_AsksToRecheckWithoutComparing()
+    {
+        var context = CreateGateContext("to-gate", currentState: "gate");
+        context.Instance.Busy();
+        context.Instance.EnableDataBuffering();
+        context.Instance.DataBuffer!.RecordFlushHead(true);
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.GateRecheck.ShouldBe(new ParkedGateRecheck("gate", null, DataMoved: true, RequestingTransitionKey: null));
+    }
+
+    [Fact]
+    public async Task RunAsync_OwnerRestingActive_OrInAStateWithoutAGate_AsksForNoRecheck()
+    {
+        var released = CreateGateContext("to-gate", currentState: "gate"); // not Busy: the rest released it
+        var noGate = CreateGateContext("to-loop", currentState: "done");
+        noGate.Instance.Busy();
+
+        foreach (var context in new[] { released, noGate })
+        {
+            SetupContextFactory(context);
+            SetupStepsToContinue();
+            _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+
+            var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+            result.IsSuccess.ShouldBeTrue();
+            context.GateRecheck.ShouldBeNull();
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_AGateWinnerHandedOverByTheRecheck_ReleasesTheClaimItArrivedWith()
+    {
+        var context = CreateGateContext("go", currentState: "gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        workflowContext.IsPreReserved = true;
+        workflowContext.HoldsContinuationClaim = true;
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.OwnerReentry);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        await _mockInstanceRepository.Received(1)
+            .ReleaseContinuationClaimAsync(context.InstanceId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task RunAsync_UpdateData_ReservedFromActive_NeedsNoClaim()
     {
         // An Active instance is reserved by the Busy CAS itself, which is already exclusive.
@@ -3161,6 +3285,65 @@ public class TransitionPipelineTests
             Transition = workflow.StartTransition,
             Instance = instance,
             Data = null,
+            TraceId = Guid.NewGuid().ToString("N"),
+            SpanId = Guid.NewGuid().ToString("N")[..16]
+        };
+    }
+
+    /// <summary>
+    /// A flow with a fan-in gate: <c>loop</c> (automatic <c>to-gate</c>), <c>gate</c> (automatic <c>go</c> → done),
+    /// <c>done</c> (no automatic transitions). The instance rests in <paramref name="currentState"/>.
+    /// </summary>
+    private TransitionExecutionContext CreateGateContext(string transitionKey, string currentState)
+    {
+        var json = """
+        {
+            "type": "F",
+            "labels": [],
+            "functions": [],
+            "features": [],
+            "states": [
+                { "key": "loop", "stateType": "Intermediate", "transitions": [
+                    { "key": "to-gate", "target": "gate", "triggerType": "Automatic", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [] } ] },
+                { "key": "gate", "stateType": "Intermediate", "transitions": [
+                    { "key": "go", "target": "done", "triggerType": "Automatic", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [] } ] },
+                { "key": "done", "stateType": "Intermediate", "transitions": [] }
+            ],
+            "sharedTransitions": [],
+            "extensions": [],
+            "startTransition": {"key": "start", "from": null, "target": "loop", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null}
+        }
+        """;
+        var options = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+        var workflow = System.Text.Json.JsonSerializer.Deserialize<Definitions.Workflow>(json, options)!;
+        workflow.SetReference(new Reference("gate-flow", "test-domain", "sys-flows", "1.0.0"));
+
+        var instanceId = Guid.NewGuid();
+        var instance = Instance.Create(instanceId, "gate-flow", "1.0.0");
+        var state = workflow.GetState(currentState).Value!;
+        instance.ChangeState(state);
+
+        return new TransitionExecutionContext
+        {
+            InstanceId = instanceId,
+            Domain = "test-domain",
+            WorkflowKey = "gate-flow",
+            TransitionKey = transitionKey,
+            Trigger = TriggerType.Manual,
+            Actor = ExecutionActor.User,
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            ExecutionChainId = Guid.NewGuid().ToString("N"),
+            RequestedAt = DateTimeOffset.UtcNow,
+            Workflow = workflow,
+            Current = state,
+            Transition = Transition.Create(transitionKey, currentState, WellKnownStateKeys.Self, TriggerType.Manual, "Patch"),
+            Instance = instance,
+            Data = null,
+            Headers = new Dictionary<string, string?>(),
             TraceId = Guid.NewGuid().ToString("N"),
             SpanId = Guid.NewGuid().ToString("N")[..16]
         };

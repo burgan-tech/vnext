@@ -279,6 +279,10 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - An interaction wait (`State.IsInteractionWait`: Busy subtype + `interaction`) parks Busy with no owner:
   updateData's continuation and the state's firing timer take it over. An armed (not yet due) timer is
   never an owner (`InstanceJob.IsLiveTransitionOwner`). Full guide: `docs/domain/long-poll-termination.md`.
+- A parked gate (Busy at a state with unsatisfied autos) is rechecked after commit by whichever writer committed
+  second — the parking owner (one data-ETag read) or an updateData whose row-lock write saw another state
+  (`ParkedGateRecheck` → `TransitionRunner` → `IParkedGateRecheck`). Takeover only through the continuation
+  claim; never add a takeover path that skips it. Full guide: `docs/architecture/workflow-execution-pipeline.md#parked-gate-recheck`.
 - Full guide: `docs/runtime/status-locking.md`.
 
 ## Multi-domain hosting (`APP_DOMAINS`)

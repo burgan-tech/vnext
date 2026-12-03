@@ -221,6 +221,12 @@ public sealed class WorkflowExecutionContext
     /// </summary>
     public bool OwnsStatus { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether this execution starts holding the instance's continuation claim (set by
+    /// <c>IParkedGateRecheck</c> for the gate winner it hands over). Server-only.
+    /// </summary>
+    public bool HoldsContinuationClaim { get; set; }
+
     /// <summary>Gets or sets typed terminal-cascade context for this execution.</summary>
     public TerminationContext? Termination { get; set; }
 

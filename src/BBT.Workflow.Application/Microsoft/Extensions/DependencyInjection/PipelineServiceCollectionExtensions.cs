@@ -131,6 +131,7 @@ public static class PipelineServiceCollectionExtensions
         services.AddScoped<ITransitionEnqueueGateway, TransitionEnqueueGateway>();
         services.AddScoped<IContinuationStrategy, InlineContinuationStrategy>();
         services.AddScoped<ContinuationDispatcher>();
+        services.AddScoped<IParkedGateRecheck, ParkedGateRecheckService>();
 
         // Pipeline
         services.AddScoped<TransitionExecutor>();

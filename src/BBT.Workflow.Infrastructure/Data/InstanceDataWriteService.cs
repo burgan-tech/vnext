@@ -136,9 +136,11 @@ public sealed class InstanceDataWriteService(
             // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
             // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
             // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
-            return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
+            return await RunLockedAsync(context, instance, cancellationToken, async head =>
             {
-                if (head?.Id != baseId)
+                var moved = head?.Id != baseId;
+                buffer.RecordFlushHead(moved);
+                if (moved)
                     logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
 
                 var row = await AppendLockedAsync(
@@ -312,7 +314,7 @@ public sealed class InstanceDataWriteService(
     {
         var context = await dbContextProvider.GetDbContextAsync();
 
-        return await RunLockedAsync(context, instance.Id, cancellationToken, head => AppendLockedAsync(
+        return await RunLockedAsync(context, instance, cancellationToken, head => AppendLockedAsync(
             context, instance, head, delta, versionStrategy, schemaLoad,
             versionResolver: null, touchInstance, acceptIntoAggregate: true, restoreSessionTimeouts: false, cancellationToken));
     }
@@ -419,7 +421,7 @@ public sealed class InstanceDataWriteService(
 
         var context = await dbContextProvider.GetDbContextAsync();
 
-        var result = await RunLockedAsync<InstanceData>(context, instance.Id, cancellationToken, async head =>
+        var result = await RunLockedAsync<InstanceData>(context, instance, cancellationToken, async head =>
         {
             // Publish-path dedup: the same explicit version is written once, ever.
             var existing = await context.InstancesData
@@ -564,7 +566,7 @@ public sealed class InstanceDataWriteService(
     /// </summary>
     private async Task<T?> RunLockedAsync<T>(
         WorkflowDbContext context,
-        Guid instanceId,
+        Instance instance,
         CancellationToken cancellationToken,
         Func<InstanceDataHeadRow?, Task<T?>> body) where T : class
     {
@@ -572,7 +574,7 @@ public sealed class InstanceDataWriteService(
         await gate.WaitAsync(cancellationToken);
         try
         {
-            return await RunLockedCoreAsync(context, instanceId, cancellationToken, body);
+            return await RunLockedCoreAsync(context, instance, cancellationToken, body);
         }
         finally
         {
@@ -582,10 +584,11 @@ public sealed class InstanceDataWriteService(
 
     private async Task<T?> RunLockedCoreAsync<T>(
         WorkflowDbContext context,
-        Guid instanceId,
+        Instance instance,
         CancellationToken cancellationToken,
         Func<InstanceDataHeadRow?, Task<T?>> body) where T : class
     {
+        var instanceId = instance.Id;
         var options = executionOptions.Value.InstanceDataWrite;
         var schema = SanitizeIdentifier(context.CurrentSchemaName ?? "public");
 
@@ -598,7 +601,8 @@ public sealed class InstanceDataWriteService(
         {
             try
             {
-                var head = await LockAndReadHeadAsync(context, schema, instanceId, options, cancellationToken);
+                var (head, lockedState) = await LockAndReadHeadAsync(context, schema, instanceId, options, cancellationToken);
+                instance.NoteStateAtDataWrite(lockedState);
 
                 var result = await body(head);
 
@@ -641,7 +645,7 @@ public sealed class InstanceDataWriteService(
     /// mapped by the caller exactly as before.
     /// </para>
     /// </summary>
-    private static async Task<InstanceDataHeadRow?> LockAndReadHeadAsync(
+    private static async Task<(InstanceDataHeadRow? Head, string? LockedState)> LockAndReadHeadAsync(
         WorkflowDbContext context,
         string schema,
         Guid instanceId,
@@ -659,7 +663,7 @@ public sealed class InstanceDataWriteService(
         batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL statement_timeout = '{options.StatementTimeoutMs}ms'"));
 
         var lockCommand = new NpgsqlBatchCommand(
-            $"SELECT 1 FROM \"{schema}\".\"Instances\" WHERE \"Id\" = $1 FOR UPDATE");
+            $"SELECT \"CurrentState\" FROM \"{schema}\".\"Instances\" WHERE \"Id\" = $1 FOR UPDATE");
         lockCommand.Parameters.AddWithValue(instanceId);
         batch.BatchCommands.Add(lockCommand);
 
@@ -673,27 +677,38 @@ public sealed class InstanceDataWriteService(
 
         await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
 
-        // The head is the only result set with five columns; walking by shape rather than by
-        // position keeps this independent of how the driver surfaces the row-less SET results.
+        // The lock returns the row's CurrentState: under READ COMMITTED a FOR UPDATE that waited returns the row
+        // as the writer it waited for committed it, so this is the state at the moment of the write (read by an
+        // updateData to see a chain that moved the instance under it — ParkedGateRecheck). The head is the only
+        // result set with five columns, the lock the only one with one; walking by shape rather than by position
+        // keeps this independent of how the driver surfaces the row-less SET results.
+        string? lockedState = null;
         do
         {
+            if (reader.FieldCount == 1)
+            {
+                if (await reader.ReadAsync(cancellationToken) && !await reader.IsDBNullAsync(0, cancellationToken))
+                    lockedState = reader.GetString(0);
+                continue;
+            }
+
             if (reader.FieldCount != HeadColumnCount)
                 continue;
 
             if (!await reader.ReadAsync(cancellationToken))
-                return null;
+                return (null, lockedState);
 
-            return new InstanceDataHeadRow
+            return (new InstanceDataHeadRow
             {
                 Id = reader.GetGuid(0),
                 Version = reader.GetString(1),
                 DataHash = reader.GetString(2),
                 Data = reader.GetString(3),
                 LineMax = reader.GetInt64(4)
-            };
+            }, lockedState);
         } while (await reader.NextResultAsync(cancellationToken));
 
-        return null;
+        return (null, lockedState);
     }
 
     private const int HeadColumnCount = 5;

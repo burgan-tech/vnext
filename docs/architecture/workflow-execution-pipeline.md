@@ -277,6 +277,34 @@ The outbox rows are **not** part of the flush: they live in `MessagingDbContext`
 different DbContext, and are still staged by `TransitionRunner` after the chain, in a commit of their own.
 State and its outbox events are therefore not yet atomic.
 
+### Parked gate recheck
+
+A state with automatic transitions none of which is satisfied **parks** the instance Busy (a fan-in gate). Two
+writers race on such a gate: the chain that parks it evaluates the rule on the data it holds, and an `updateData`
+that brings the awaited data evaluates the automatic transitions of the state it **loaded**. Since the hop writes
+its state and data only at its flush, an `updateData` can load the instance before the chain's flush and write its
+data after the chain's rule ran — then the chain parks on a rule that never saw the data, the `updateData`
+evaluates a state the instance already left (its claim on that state fails), and nobody re-evaluates the gate:
+Busy with no owner (ContractSigning, 2026-12-03).
+
+Both writes take the `Instances` row lock, so whichever commits second sees the other; that one asks for a
+recheck (`ParkedGateRecheck` on the context, run by `TransitionRunner` after the stage commits, in a fresh scope —
+`IParkedGateRecheck`):
+
+| Side | Asks when | Recheck cost on its common path |
+|---|---|---|
+| The owner that parks | it rests Busy in a gate state (automatic transitions, not AiAgent) | ONE read: the latest data ETag, compared with what its gate saw; a flush that merged onto a moved head skips the comparison |
+| A non-owning `updateData` | its data write found the instance (read in the row-lock statement, no extra command) in another state than the one it evaluated | none (the race path itself) |
+
+On a moved head or a moved state the recheck confirms the instance is still Busy in that gate with no open SubFlow
+(and, for the `updateData` side, no live owner — the same probe as the updateData continuation), loads it through
+the context factory, evaluates the gate's automatic transitions in order, claims the gate
+(`TryClaimContinuationAsync`, the same claim the updateData continuation uses) and takes it over. The winner runs
+as the runner's next stage, pre-reserved and holding the claim, which its chain releases when it ends. The claim is
+what stops the two sides (and an updateData continuation) from all running the winner; a recheck asks only when the
+data or the state actually moved, and evaluates on the committed data, so it cannot ask again for the same write.
+A failed rule or context load logs `ParkedGateRecheckFailed` (10287) and leaves the instance parked as before.
+
 ## Failure Modes
 
 - Validation failure prevents the pipeline from starting.

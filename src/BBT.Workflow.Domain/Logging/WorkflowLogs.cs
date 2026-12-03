@@ -341,21 +341,50 @@ public static partial class WorkflowLogs
         string? errorCode);
 
     /// <summary>
-    /// Logs when an updateData execution found the instance parked Busy with no live owner but lost
-    /// the continuation claim to a concurrent updateData that satisfied the same auto gate. The
-    /// winner is already running the chain from the same state; running it a second time would
-    /// repeat every side effect of that chain.
+    /// Logs when an updateData execution found the instance parked Busy with no live owner but could not
+    /// claim the continuation in the state it evaluated: either a concurrent continuation holds the claim,
+    /// or the instance is no longer in that state (a chain moved it while the updateData ran). In the
+    /// second case the gate of the state it is in now is rechecked after the commit (ParkedGateRecheck).
     /// </summary>
     [LoggerMessage(
         EventId = 10182,
         Level = LogLevel.Information,
-        Message = "UpdateData {TransitionKey} on instance {InstanceId} lost the continuation claim for {NextTransitionKey} in state {StateKey}; a concurrent continuation owns it")]
+        Message = "UpdateData {TransitionKey} on instance {InstanceId} could not claim the continuation {NextTransitionKey} in state {StateKey}: the claim is held or the instance left that state")]
     public static partial void UpdateDataContinuationClaimLost(
         this ILogger logger,
         Guid instanceId,
         string transitionKey,
         string nextTransitionKey,
         string? stateKey);
+
+    /// <summary>
+    /// Logs when a gate recheck after a committed run found the instance parked Busy in a state whose automatic
+    /// transition is now satisfied (the data the gate waited for landed while the gate's own evaluation ran on older
+    /// data), claimed the gate and hands the winner over as a new stage.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10286,
+        Level = LogLevel.Information,
+        Message = "Parked gate in state {StateKey} on instance {InstanceId} rechecked after commit: {NextTransitionKey} is satisfied and taken over")]
+    public static partial void ParkedGateRecheckTookOver(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string nextTransitionKey);
+
+    /// <summary>
+    /// Logs when a gate recheck after a committed run could not evaluate the gate (a rule failed or the context could
+    /// not be built). The instance stays parked as before; the next signal re-evaluates it.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10287,
+        Level = LogLevel.Warning,
+        Message = "Parked gate in state {StateKey} on instance {InstanceId} could not be rechecked: {ErrorCode}")]
+    public static partial void ParkedGateRecheckFailed(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string? errorCode);
 
     /// <summary>
     /// Logs when clearing an updateData continuation claim failed. Harmless for correctness: the
