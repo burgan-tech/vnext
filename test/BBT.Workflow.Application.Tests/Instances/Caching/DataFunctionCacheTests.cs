@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -383,36 +385,128 @@ public class DataFunctionCacheTests
         sut.ComputeInstanceEtag(CreateGetInput(), ["a", "b"], fingerprint with { Tags = [.. fingerprint.Tags] }).ShouldBe(etag);
     }
 
+    /// <summary>
+    /// Where each field of the instance GET body comes from, as far as its 304 is concerned: the
+    /// <see cref="InstanceGetFingerprint"/> members whose change moves the latest-read ETag, or the reason the field needs
+    /// none. A body field added without an entry here fails
+    /// <see cref="InstanceGet_EveryBodyField_IsCoveredByAnEtagTerm_OrANamedExemption"/>: the 304 fast path never builds the
+    /// body, so a field the ETag does not cover would be served stale behind it.
+    /// </summary>
+    private static readonly Dictionary<string, (string[] Members, string? Exemption)> InstanceGetBodySources = new()
+    {
+        ["Id"] = (["Id"], null),
+        ["Key"] = (["Key"], null),
+        ["Flow"] = (["Flow"], null),
+        ["Domain"] = ([], "the request's domain, itself in the ETag material"),
+        ["FlowVersion"] = (["FlowVersion"], null),
+        ["ETag"] = ([], "the ETag itself"),
+        ["EntityEtag"] = (["DataSequence"], null), // the head row's ETag: a new head row moves DataSequence
+        ["Tags"] = (["Tags"], null),
+        // The head row's data, exposed for the flow version's schema; roles and the masking switch are in the material.
+        ["Attributes"] = (["DataSequence", "FlowVersion"], null),
+        ["Extensions"] = ([], "accepted staleness: extension output is not tracked, only the requested list (caller scope)"),
+        ["Metadata.CurrentState"] = (["CurrentState"], null),
+        ["Metadata.EffectiveState"] = (["EffectiveState"], null),
+        ["Metadata.Status"] = (["Status"], null),
+        ["Metadata.EffectiveStatus"] = (["Status", "EffectiveStatus"], null), // Instance.GetEffectiveStatus
+        ["Metadata.Type"] = (["Type"], null),
+        ["Metadata.EffectiveStateType"] = (["EffectiveStateType"], null),
+        ["Metadata.EffectiveStateSubType"] = (["EffectiveStateSubType"], null),
+        ["Metadata.CurrentStateType"] = (["CurrentStateType"], null),
+        ["Metadata.CurrentStateSubType"] = (["CurrentStateSubType"], null),
+        ["Metadata.Stage"] = (["Stage"], null),
+        ["Metadata.CompletedAt"] = (["CompletedAt"], null),
+        ["Metadata.Duration"] = (["Duration"], null),
+        ["Metadata.CreatedAt"] = (["CreatedAt"], null),
+        ["Metadata.ModifiedAt"] = (["ModifiedAt"], null),
+        ["Metadata.CreatedBy"] = (["CreatedBy"], null),
+        ["Metadata.CreatedByBehalfOf"] = (["CreatedByBehalfOf"], null),
+        ["Metadata.ModifiedBy"] = (["ModifiedBy"], null),
+        ["Metadata.ModifiedByBehalfOf"] = (["ModifiedByBehalfOf"], null),
+        ["Metadata.Incident.HasActiveIncident"] = (["HasActiveIncident"], null),
+        ["Metadata.Incident.Active.Href"] = (["HasActiveIncident", "Id"], null), // plus the route's domain and workflow
+        ["Metadata.Incident.History.Href"] = (["Id"], null)
+    };
+
     [Fact]
-    public void ComputeInstanceEtag_ChangesWithEveryBodyTerm()
+    public void InstanceGet_EveryBodyField_IsCoveredByAnEtagTerm_OrANamedExemption()
+    {
+        var bodyFields = new List<string>();
+        CollectLeafFields(typeof(GetInstanceOutput), prefix: null, bodyFields);
+
+        bodyFields.ShouldBe(InstanceGetBodySources.Keys, ignoreOrder: true,
+            "every GetInstanceOutput field needs an InstanceGetBodySources entry (an ETag term or a named exemption)");
+
+        var fingerprintMembers = typeof(InstanceGetFingerprint).GetProperties().Select(p => p.Name)
+            .Where(name => name != "EqualityContract").ToHashSet();
+        var referenced = InstanceGetBodySources.Values.SelectMany(source => source.Members).ToHashSet();
+        referenced.ShouldBeSubsetOf(fingerprintMembers);
+        fingerprintMembers.ShouldBeSubsetOf(referenced, "a fingerprint member no body field reads is dead material");
+        InstanceGetBodySources.Values.ShouldAllBe(source => source.Members.Length > 0 || source.Exemption != null);
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_ChangesWithEveryFingerprintMember()
     {
         var sut = CreateSut();
         var fingerprint = CreateGetFingerprint();
         var input = CreateGetInput();
         var baseline = sut.ComputeInstanceEtag(input, ["maker"], fingerprint);
+        var constructor = typeof(InstanceGetFingerprint).GetConstructors().MaxBy(c => c.GetParameters().Length)!;
+        var parameters = constructor.GetParameters();
 
-        InstanceGetFingerprint[] variants =
-        [
-            fingerprint with { DataSequence = 8 },
-            fingerprint with { DataSequence = null },
-            fingerprint with { HasActiveIncident = true },
-            fingerprint with { CurrentState = "review" },
-            fingerprint with { EffectiveState = "review" },
-            fingerprint with { Status = InstanceStatus.Busy },
-            fingerprint with { EffectiveStatus = InstanceStatus.Busy },
-            fingerprint with { CurrentStateType = Definitions.StateType.Intermediate },
-            fingerprint with { Stage = "s1" },
-            fingerprint with { ModifiedAt = new DateTime(2026, 1, 3, 0, 0, 0, DateTimeKind.Utc) },
-            fingerprint with { CompletedAt = new DateTime(2026, 1, 3, 0, 0, 0, DateTimeKind.Utc) },
-            fingerprint with { Duration = TimeSpan.FromSeconds(3) },
-            fingerprint with { ModifiedBy = "user-2" },
-            fingerprint with { Tags = ["t1"] },
-            fingerprint with { FlowVersion = "1.1.0" },
-            fingerprint with { Key = "key-2" }
-        ];
+        foreach (var changed in parameters)
+        {
+            var arguments = parameters
+                .Select(p => typeof(InstanceGetFingerprint).GetProperty(p.Name!)!.GetValue(fingerprint))
+                .ToArray();
+            arguments[changed.Position] = Different(changed.ParameterType, arguments[changed.Position]);
+            var variant = (InstanceGetFingerprint)constructor.Invoke(arguments);
 
-        foreach (var variant in variants)
-            sut.ComputeInstanceEtag(input, ["maker"], variant).ShouldNotBe(baseline, variant.ToString());
+            sut.ComputeInstanceEtag(input, ["maker"], variant).ShouldNotBe(baseline, changed.Name);
+        }
+
+        sut.ComputeInstanceEtag(input, ["maker"], fingerprint with { DataSequence = null }).ShouldNotBe(baseline);
+    }
+
+    private static void CollectLeafFields(Type type, string? prefix, List<string> fields)
+    {
+        foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            var path = prefix is null ? property.Name : $"{prefix}.{property.Name}";
+            var propertyType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+            var isComposite = propertyType.IsClass
+                && propertyType != typeof(string)
+                && propertyType != typeof(InstanceStatus)
+                && propertyType != typeof(InstanceType)
+                && !typeof(System.Collections.IEnumerable).IsAssignableFrom(propertyType)
+                && propertyType.Namespace?.StartsWith("BBT.Workflow", StringComparison.Ordinal) == true;
+
+            if (isComposite)
+                CollectLeafFields(propertyType, path, fields);
+            else
+                fields.Add(path);
+        }
+    }
+
+    /// <summary>A value of <paramref name="type"/> unequal to <paramref name="value"/>; a new member type must be added.</summary>
+    private static object? Different(Type type, object? value)
+    {
+        var underlying = Nullable.GetUnderlyingType(type) ?? type;
+        return underlying switch
+        {
+            _ when underlying == typeof(string) => (value as string ?? string.Empty) + "x",
+            _ when underlying == typeof(Guid) => Guid.NewGuid(),
+            _ when underlying == typeof(bool) => !(bool)value!,
+            _ when underlying == typeof(long) => ((long?)value ?? 0) + 1,
+            _ when underlying == typeof(DateTime) => ((DateTime?)value ?? new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)).AddTicks(1),
+            _ when underlying == typeof(TimeSpan) => ((TimeSpan?)value ?? TimeSpan.Zero) + TimeSpan.FromTicks(1),
+            _ when underlying == typeof(IReadOnlyList<string>) => new List<string>((IReadOnlyList<string>)value!) { "x" },
+            _ when underlying == typeof(InstanceStatus) => Equals(value, InstanceStatus.Busy) ? InstanceStatus.Active : InstanceStatus.Busy,
+            _ when underlying == typeof(InstanceType) => Equals(value, InstanceType.Root) ? InstanceType.SubFlow : InstanceType.Root,
+            _ when underlying.IsEnum => Enum.GetValues(underlying).Cast<object>().First(candidate => !candidate.Equals(value)),
+            _ => throw new NotSupportedException($"Add a different value for fingerprint member type {type}.")
+        };
     }
 
     [Fact]

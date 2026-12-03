@@ -56,6 +56,19 @@ index; null for an instance without data). They name the `IsLatest` row and are 
 write path (start, hop flush, `updateData`, SubFlow output mapping, publish, seed): the four head columns and the
 `IsLatest` row change in one transaction and always agree (`InstanceDataHeadInvariantTests`).
 
+The columns are mapped like any other: the aggregate (`Instance.DataSequence` …, private setters, set from the row
+the write service persisted) and every projection read them. Only EF's write is suppressed.
+
+Cost: a hop that writes data now updates the `Instances` row twice in its transaction — the CTE's head UPDATE, then
+EF's own UPDATE of the hop's instance changes — so each data write leaves one extra heap tuple version of the
+instance row. The CTE's UPDATE touches only unindexed columns, so it is a HOT update when the page has room (no index
+entries; pinned by `The_hop_head_update_is_heap_only_and_updateData_pays_what_its_touch_paid`). `updateData`'s CTE
+also stamps `ModifiedAt`, which feeds the indexed generated `LastTouchedAt`, so it is not HOT — the same as the
+separate touch UPDATE it replaces, one statement fewer. The two writes are not folded into one: EF can only write the
+head if the columns stop being ignored, and then a detached aggregate's whole-row `Update` (which marks every column
+modified) writes a stale head back over a concurrent writer's — the hazard the ignore closes. Folding EF's columns
+into the CTE instead would move the aggregate's change tracking into hand-written SQL.
+
 What reads them:
 
 - **The lock prologue.** The `FOR UPDATE` on the instance row returns `DataSequence`; the head row (with its body)

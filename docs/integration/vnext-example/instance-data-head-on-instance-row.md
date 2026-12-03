@@ -47,6 +47,9 @@ Source of truth: `vnext-meta/unreleased/instance-data-head-on-instance-row.json`
   - State ETag on a data-only write: poll state → ETag E; `updateData` that does not change the state; poll with
     `If-None-Match: E` → `200` (was `304` before `v16`), body `entityEtag` changed.
   - Instance GET: GET → ETag G; GET with `If-None-Match: G` → `304`; `updateData` → GET with `G` → `200`.
+    With row security: a request whose row rule excludes the instance, sending a matching `G`, gets `404`, never
+    `304`. With a `Global` extension whose output changes between calls (a MockLab counter): GET with `G` → `304` (accepted
+    staleness, pinned so a later change is a decision, not an accident).
   - Pinned read: after 1.0.0 → 1.0.1 → 1.1.0, `GET …?version=1.0.1` and `functions/data?version=1.0` return the
     1.0.1 data; `?version=9.9.9` → not found as before.
 - **DbCostLab:** four new rows (Db.* spans per request; flow without extensions, no row security):

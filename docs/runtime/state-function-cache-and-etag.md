@@ -442,8 +442,23 @@ callerScope = h(roles | actor identity | culture | requested extensions)   # ver
   may not see answers the missing-instance 404, never a 304.
 - **`dataGeneration`** is the data function's generation (`x-masking` switch), because the body's `attributes` go
   through the same exposure pass; the caller scope includes the requested extension list (it changes the body).
-- **Accepted staleness:** like the data function, extension output is outside the material — an extension whose
-  result changes without an instance or data write is served stale behind a 304 until the next write.
+- **Every body field is covered or exempt by name.** `DataFunctionCacheTests.InstanceGetBodySources` maps each
+  `GetInstanceOutput` field to the fingerprint members it is built from; a field added without an entry, a
+  fingerprint member no field reads, or a member whose change does not move the ETag fails the build
+  (`InstanceGet_EveryBodyField_IsCoveredByAnEtagTerm_OrANamedExemption`, `ComputeInstanceEtag_ChangesWithEveryFingerprintMember`).
+- **Accepted staleness (new for this endpoint): `extensions` only.** Before, the GET always built the body and ran
+  its extensions, and the ETag was the hash of that body, so a changed extension result was a 200. Now a match
+  answers 304 without running them: the outputs of the flow's `Global` extensions, of `GlobalAndRequested` ones that
+  were requested, and of core extensions are served stale whenever they change without an ETag term changing — an
+  external call, the wall clock, another instance's data. There is no time bound: the staleness lasts until any
+  term moves (an instance column write such as a transition or status change, a data write, the caller's roles,
+  culture or requested extension list, the masking switch). Every other field is in the material. A schema
+  component republished under the same flow version is the data function's known nuance.
+- **Fallback if that staleness is rejected:** one predicate in `TryAnswerInstanceNotModifiedAsync` — load the flow
+  from the component cache by the fingerprint's `Flow`/`FlowVersion` and return null (take the full path, whose
+  body-hash 304 runs the extensions) when any extension applies at `ExtensionScope.GetInstance`
+  (`InstanceExtensionService`'s inclusion rule). A code switch, not a configuration key; flows without extensions
+  keep the fast path.
 - **Pinned and failure paths keep the body hash.** A `?version=` read, or a caller whose roles cannot be resolved,
   gets the representation ETag of the built body (`IRepresentationEtagService.Generate`), as before.
 - Outcome tag `notModified` / `build` on the request transaction; log 20526 `InstanceGetEtagNotModified` (Debug).

@@ -218,6 +218,43 @@ public sealed class InstanceDataHeadInvariantTests : IAsyncLifetime
         await AssertInvariantAsync(seeded.Id);
     }
 
+    [Fact]
+    public async Task The_hop_head_update_is_heap_only_and_updateData_pays_what_its_touch_paid()
+    {
+        // The head columns carry no index, so the data INSERT's CTE UPDATE of Instances is a HOT update when the page
+        // has room: one extra heap tuple version per data write, no index entries. updateData's CTE also stamps
+        // ModifiedAt, which feeds the indexed generated LastTouchedAt — not HOT, exactly as its former touch UPDATE.
+        var seeded = await CreateInstanceAsync();
+        await using var ctx = CreateContext();
+        var instance = Instance.Create(seeded.Id, seeded.Flow, seeded.FlowVersion);
+        var service = CreateService(ctx);
+        await service.AppendAsync(instance, new JsonData("{\"a\":1}"), null, CancellationToken.None);
+
+        instance.EnableDataBuffering();
+        await service.AppendAsync(instance, new JsonData("{\"b\":2}"), VersionStrategy.IncreasePatch, CancellationToken.None);
+        await using (var transaction = await ctx.Database.BeginTransactionAsync())
+        {
+            var before = await PendingInstanceUpdatesAsync(ctx);
+            await service.WriteBufferAsync(instance, null, CancellationToken.None);
+            (await PendingInstanceUpdatesAsync(ctx) - before).ShouldBe(new UpdateCounts(1, 1));
+            await transaction.CommitAsync();
+        }
+
+        await using var touch = CreateContext();
+        var touched = Instance.Create(seeded.Id, seeded.Flow, seeded.FlowVersion);
+        var touchService = CreateService(touch);
+        await using (var transaction = await touch.Database.BeginTransactionAsync())
+        {
+            var before = await PendingInstanceUpdatesAsync(touch);
+            await touchService.AppendAsync(
+                touched, new JsonData("{\"c\":3}"), VersionStrategy.IncreaseMinor, CancellationToken.None, touchInstance: true);
+            (await PendingInstanceUpdatesAsync(touch) - before).ShouldBe(new UpdateCounts(1, 0));
+            await transaction.CommitAsync();
+        }
+
+        await AssertInvariantAsync(seeded.Id);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private async Task<(int?, int?, int?, long?)> HeadAsync(Guid instanceId)
@@ -235,6 +272,22 @@ public sealed class InstanceDataHeadInvariantTests : IAsyncLifetime
         var latest = await ctx.InstancesData.AsNoTracking().SingleAsync(d => d.InstanceId == instanceId && d.IsLatest);
         (await HeadAsync(instanceId)).ShouldBe((latest.Major, latest.Minor, latest.Patch, latest.Sequence));
     }
+
+    private sealed record UpdateCounts(long Updates, long HotUpdates)
+    {
+        public static UpdateCounts operator -(UpdateCounts after, UpdateCounts before) =>
+            new(after.Updates - before.Updates, after.HotUpdates - before.HotUpdates);
+    }
+
+    /// <summary>
+    /// The backend's not-yet-flushed update counts of the Instances table. They also hold earlier transactions on the
+    /// pooled connection, and a backend flushes them only while idle, so a delta inside one transaction is exact.
+    /// </summary>
+    private static async Task<UpdateCounts> PendingInstanceUpdatesAsync(WorkflowDbContext ctx) =>
+        await ctx.Database.SqlQueryRaw<UpdateCounts>(
+                "SELECT n_tup_upd AS \"Updates\", n_tup_hot_upd AS \"HotUpdates\" FROM pg_stat_xact_user_tables " +
+                "WHERE relname = 'Instances' AND schemaname = 'public'")
+            .SingleAsync();
 
     private async Task<Instance> CreateInstanceAsync()
     {

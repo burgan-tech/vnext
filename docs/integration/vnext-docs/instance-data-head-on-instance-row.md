@@ -25,8 +25,13 @@ status: pending
   gets one `200`. From now on the **state** function's ETag also moves on a data-only write (`entityEtag` no longer
   lags behind a `304`).
 - **Instance GET 304 without loading data.** `GET …/instances/{instance}` with `If-None-Match` (latest read) answers
-  `304` from the instance row. Extension output is not in the ETag (same as the data function): an extension whose
-  output changes without an instance or data write is served stale behind a `304` until the next write.
+  `304` from the instance row, after the row-security check (a caller who may not see the instance still gets `404`).
+  New for this endpoint: before, every GET ran the extensions and a changed result meant a `200`; now the
+  `extensions` block is the one part that can be stale behind a `304` — `Global`, requested `GlobalAndRequested` and
+  core extensions whose output changes without an instance or data write — with no time bound, until the next
+  instance write, data write or change of roles, culture or requested extensions. The latest-read ETag changes once.
+- **The entity ETag does not change.** `X-Entity-ETag`, `entityEtag` in bodies and the history items' `eTag` keep the
+  data row's own ETag, same value and format; no write takes it as a precondition.
 - **`?version=` reads one row.** A pinned read (instance GET, data function) no longer loads the whole data history;
   the version resolution rules are unchanged.
 - **Database migration** `20261203162539_InstanceDataSequenceAndHeadVersion` renumbers every data row per schema;

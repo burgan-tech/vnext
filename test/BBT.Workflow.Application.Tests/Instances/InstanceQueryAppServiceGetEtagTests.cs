@@ -149,14 +149,22 @@ public sealed class InstanceQueryAppServiceGetEtagTests : IDisposable
         JsonSerializer.Serialize(r.Result.Value.Attributes).ShouldContain("newer");
     }
 
-    [Fact]
-    public async Task Row_security_decides_before_the_304()
+    [Theory]
+    [InlineData(RowSecurityOutcome.DeniedRuleSetUnavailable)] // fail closed: the rule set did not load
+    [InlineData(RowSecurityOutcome.NoRule)]                   // no rule matches the caller
+    [InlineData(RowSecurityOutcome.Filtered)]                 // a predicate under which the instance is not visible
+    public async Task Row_security_decides_before_the_304(RowSecurityOutcome outcome)
     {
+        // The caller holds a matching ETag (the instance did not change) but may not see the instance: the answer is
+        // the missing-instance 404, never a 304 that would confirm the instance exists and is unchanged.
         var etag = (await CreateService().GetInstanceAsync(Input())).Result.Value!.ETag;
         _repo.ClearReceivedCalls();
         var rowSecurity = Substitute.For<IRowSecurityService>();
+        var predicate = outcome == RowSecurityOutcome.Filtered ? new GraphQLFilterNode() : null;
         rowSecurity.DecideAsync(Arg.Any<RowSecurityRequest>(), Arg.Any<CancellationToken>())
-            .Returns(new RowSecurityDecision(RowSecurityOutcome.DeniedRuleSetUnavailable, null, [], [], [], null));
+            .Returns(new RowSecurityDecision(outcome, predicate, [], [], [], null));
+        _repo.IsVisibleAsync(_instance.Id, Arg.Any<GraphQLFilterNode>(), Arg.Any<SchemaFilterContext?>(), Arg.Any<CancellationToken>())
+            .Returns(false);
 
         var input = Input();
         input.IfNoneMatch = etag;
