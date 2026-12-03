@@ -559,10 +559,9 @@ public static class InstancesModelCreatingExtensions
                 .HasForeignKey(p => p.FaultedTaskId)
                 .OnDelete(DeleteBehavior.NoAction);
 
-            // Covering index for the Status-filtered TaskId selection queries
-            // (GetCompletedTaskIdsAsync, GetTaskIdsByStatusAsync, GetSuccessfulTaskIdsAsync).
-            // GetByTransitionIdAsync (no Status filter) can also use this index via the
-            // (TransitionId, ...) leftmost prefix.
+            // Serves the per-transition readers (GetByTransitionIdAsync, DeleteByTransitionIdAsync) through its
+            // (TransitionId, ...) leftmost prefix. The Status column once served the retry's succeeded-task skip,
+            // removed with the single-commit hop; the index is kept as it is (no migration for a comment).
             b.HasIndex(p => new { p.TransitionId, p.Status })
                 .IncludeProperties(p => new { p.TaskId, p.BusinessStatus, p.StartedAt })
                 .HasDatabaseName("IX_InstanceTasks_Transition_Status_Covering");

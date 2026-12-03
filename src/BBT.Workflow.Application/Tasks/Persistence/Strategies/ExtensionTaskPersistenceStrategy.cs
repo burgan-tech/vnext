@@ -26,26 +26,6 @@ public sealed class ExtensionTaskPersistenceStrategy : ITaskPersistenceStrategy
     }
 
     /// <summary>
-    /// Handles the creation phase for Extension tasks.
-    /// No database operation is performed as Extension tasks should not be persisted.
-    /// </summary>
-    /// <param name="instanceTask">The InstanceTask (not persisted for Extension tasks).</param>
-    /// <param name="taskTrigger">Ignored — nothing is persisted, so there is nothing to probe.</param>
-    /// <param name="order">Ignored — nothing is persisted, so there is nothing to probe.</param>
-    /// <param name="skipLookup">Ignored — nothing is persisted, so there is nothing to probe.</param>
-    /// <param name="cancellationToken">Cancellation token for async operation control.</param>
-    public Task<InstanceTask> HandleCreationAsync(
-        InstanceTask instanceTask,
-        TaskTrigger taskTrigger,
-        int order,
-        bool skipLookup = false,
-        CancellationToken cancellationToken = default)
-    {
-        // Extension tasks are not persisted to database
-        return Task.FromResult(instanceTask);
-    }
-
-    /// <summary>
     /// Extension and function tasks keep no journal: nothing is staged.
     /// </summary>
     /// <param name="instanceTask">The InstanceTask (not persisted for Extension tasks).</param>

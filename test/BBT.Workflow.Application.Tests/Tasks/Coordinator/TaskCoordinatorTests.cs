@@ -145,13 +145,10 @@ public sealed class TaskCoordinatorTests
 
     /// <summary>
     /// vnext#1268: the coordinator asks for an unhandled failure as an outcome, so the engine's
-    /// ExecutionError — the script's stack trace included — reaches the task step and its incident,
-    /// on the fresh-record path as well as the probing one.
+    /// ExecutionError — the script's stack trace included — reaches the task step and its incident.
     /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ExecuteWithDetailsAsync_AsksTheEngineForUnhandledFailuresAsOutcomes(bool skipJournalProbe)
+    [Fact]
+    public async Task ExecuteWithDetailsAsync_AsksTheEngineForUnhandledFailuresAsOutcomes()
     {
         var engine = Substitute.For<ITaskExecutionEngine>();
         ArrangeOutcome(engine, "first", _ => TasksExecutionResult.Success([TaskExecutionSummary.Success("first", "Http")]));
@@ -159,13 +156,31 @@ public sealed class TaskCoordinatorTests
 
         await CreateCoordinator(engine, new ServiceCollection().BuildServiceProvider())
             .ExecuteWithDetailsAsync(SequentialDefinitions(), Guid.NewGuid(), TaskTrigger.OnExecute,
-                TaskExecutionOrigin.Flow, CreateContext(), [], skipJournalProbe);
+                TaskExecutionOrigin.Flow, CreateContext(), optionsRefiner: null);
 
         await engine.Received(2).ExecuteAsync(
             Arg.Any<OnExecuteTask>(), Arg.Any<Guid?>(), Arg.Any<TaskTrigger>(), Arg.Any<TaskExecutionOrigin>(),
             Arg.Any<ScriptContext>(),
-            Arg.Is<TaskEngineExecutionOptions>(o => o.ReportUnhandledFailureAsOutcome && o.SkipJournalProbe == skipJournalProbe),
+            Arg.Is<TaskEngineExecutionOptions>(o => o.ReportUnhandledFailureAsOutcome),
             Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// Single-commit hop, decision D3: a retry of a faulted hop runs EVERY task of the hook again — the coordinator
+    /// skips nothing, whatever an earlier attempt did.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteWithDetailsAsync_RunsEveryTaskOfTheHook()
+    {
+        var engine = Substitute.For<ITaskExecutionEngine>();
+        ArrangeOutcome(engine, "first", _ => TasksExecutionResult.Success([TaskExecutionSummary.Success("first", "Http")]));
+        ArrangeOutcome(engine, "second", _ => TasksExecutionResult.Success([TaskExecutionSummary.Success("second", "Http")]));
+
+        var result = await CreateCoordinator(engine, new ServiceCollection().BuildServiceProvider())
+            .ExecuteWithDetailsAsync(SequentialDefinitions(), Guid.NewGuid(), TaskTrigger.OnExecute,
+                TaskExecutionOrigin.Flow, CreateContext());
+
+        result.Value!.ExecutedTasks.Select(t => t.TaskKey).ShouldBe(["first", "second"]);
     }
 
     /// <summary>

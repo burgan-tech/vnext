@@ -51,11 +51,6 @@ public static class TaskExecutionActivityHelper
     public const string OperationResolve = "Task.Resolve";
 
     /// <summary>
-    /// Operation name for the journal-row creation/probe persist.
-    /// </summary>
-    public const string OperationJournalCreate = "Task.Journal.Create";
-
-    /// <summary>
     /// Operation name for the journal-row completion persist.
     /// </summary>
     public const string OperationJournalComplete = "Task.Journal.Complete";

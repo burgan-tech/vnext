@@ -801,27 +801,22 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Fact]
-    public void MirrorPersistedFault_CopiesTheFaultWithoutRaisingItsEventsAgain()
+    public void DiscardHop_ThrowsAwayTheFailedHopsWorkOutsideTheModel()
     {
-        // vnext#1252: the pipeline faults a reload; its own copy takes the persisted outcome, not the events.
-        var copy = InstanceFactory.CreateDefault();
-        copy.Busy();
-        var persisted = InstanceFactory.CreateDefault();
-        persisted.AddIncident(InstanceIncidentFactory.Create(
-            state: "review", transition: "approve", taskKey: null,
-            message: "mapping threw", errorCode: "Execution:200002", errorLayer: "Pipeline"));
-        persisted.Fault("test-domain");
-        var eventsBefore = copy.GetDomainEvents().Count;
+        // Single-commit hop: a failed hop leaves nothing on the aggregate for a later write to pick up.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableTaskJournal();
+        instance.TaskJournal!.Stage(new InstanceTask(Guid.NewGuid(), Guid.NewGuid(), "task-1", TaskTrigger.OnExecute, 1));
+        instance.AddIncident(InstanceIncidentFactory.Create(
+            state: "review", transition: "approve", taskKey: "task-1",
+            message: "boom", errorCode: "Execution:200002", errorLayer: "Task"));
+        instance.Fault("test-domain");
 
-        copy.MirrorPersistedFault(persisted);
+        instance.DiscardHop();
 
-        copy.Status.ShouldBe(InstanceStatus.Faulted);
-        copy.EffectiveStatus.ShouldBe(persisted.EffectiveStatus);
-        copy.CompletedAt.ShouldBe(persisted.CompletedAt);
-        copy.Duration.ShouldBe(persisted.Duration);
-        copy.ModifiedAt.ShouldBe(persisted.ModifiedAt);
-        copy.HasActiveIncident.ShouldBeTrue();
-        copy.GetDomainEvents().Count.ShouldBe(eventsBefore);
+        instance.TaskJournal.HasPending.ShouldBeFalse();
+        instance.GetPendingIncidents().ShouldBeEmpty();
+        instance.GetDomainEvents().ShouldBeEmpty();
     }
 
     [Fact]

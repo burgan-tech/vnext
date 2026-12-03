@@ -14,8 +14,13 @@ namespace BBT.Workflow.Execution.Persistence;
 /// <remarks>
 /// No transaction is open while the hop runs its tasks: the physical transaction is the flush itself.
 /// The Busy flag taken at admission, not a database lock, keeps a second writer out of the hop. What the flush wrote
-/// is taken into the aggregate (latest data row, rebased buffer, cleared journal) only after the commit, so a flush
-/// that fails leaves the hop's changes in memory and can be written again by the fault path.
+/// is taken into the aggregate (latest data row, rebased buffer, cleared journal) only after the commit.
+/// <para>
+/// A hop that FAILS is discarded (<see cref="DiscardAsync"/>): nothing of its work is written — no data, no state
+/// change. The fault then writes, in a transaction of its own (<see cref="CommitFaultAsync"/>), the instance Faulted at
+/// its last committed state, the failure's incident, the failed hop's record (unfinished, so retry re-runs it) and the
+/// journal rows of the tasks it ran (diagnostic evidence; a retry's write replaces them).
+/// </para>
 /// </remarks>
 public interface IHopCommitter
 {
@@ -51,4 +56,51 @@ public interface IHopCommitter
         Definitions.Workflow workflow,
         Func<CancellationToken, Task> restWrites,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Throws away a failed hop: every change it left on the flow's unit of work (the instance's state, key, tags, the
+    /// transition record, a SubFlow correlation — nothing tracked there is committed by that unit of work afterwards),
+    /// its data appends (the buffer rolls back to the last completed hop of the stage), its journal, incidents and events.
+    /// Returns what the fault writes in their place.
+    /// </summary>
+    /// <param name="instance">The failed hop's instance.</param>
+    /// <param name="record">
+    /// The hop's transition record, if it built one. It is handed to the fault only when it is not in the database yet
+    /// (a record a retry reused, or one a mid-hop save already wrote, is left as it is).
+    /// </param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    Task<DiscardedHop> DiscardAsync(
+        Instance instance,
+        InstanceTransition? record,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Writes a fault in ONE transaction: the data the stage still holds for its completed hops (a <c>history: none</c>
+    /// stage only — every other hop's data is written by its own flush), then <paramref name="fault"/> (reload the
+    /// instance and fault it; it sees that data), the failed hop's record and journal rows (replacing an earlier
+    /// attempt's rows) and the faulted instance with its incidents.
+    /// </summary>
+    /// <param name="hopInstance">The discarded hop's instance: owner of the stage's data buffer.</param>
+    /// <param name="discarded">What <see cref="DiscardAsync"/> returned.</param>
+    /// <param name="workflow">The instance's workflow definition.</param>
+    /// <param name="fault">Loads the instance to fault on this unit of work and faults it; returns it.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The faulted instance, as written.</returns>
+    Task<Instance> CommitFaultAsync(
+        Instance hopInstance,
+        DiscardedHop discarded,
+        Definitions.Workflow workflow,
+        Func<CancellationToken, Task<Instance>> fault,
+        CancellationToken cancellationToken = default);
 }
+
+/// <summary>What a discarded hop leaves for the fault that follows it (<see cref="IHopCommitter.DiscardAsync"/>).</summary>
+/// <param name="Record">The hop's transition record, not in the database yet; null when there is none to write.</param>
+/// <param name="JournalRows">The journal rows of the tasks the hop ran, the failing one included.</param>
+/// <param name="ReplacesRowsOf">The record whose earlier rows these replace (a retried hop); null otherwise.</param>
+/// <param name="Incidents">The incidents the hop recorded for its failure.</param>
+public sealed record DiscardedHop(
+    InstanceTransition? Record,
+    IReadOnlyList<InstanceTask> JournalRows,
+    Guid? ReplacesRowsOf,
+    IReadOnlyList<InstanceIncident> Incidents);

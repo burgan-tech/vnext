@@ -12,7 +12,7 @@ namespace BBT.Workflow.Instances;
 /// <summary>
 /// Base test class for testing IInstanceTaskRepository implementations.
 /// Runs against a real relational provider so set-based statements are actually translated —
-/// mock-level tests cannot catch an untranslatable SetProperty lambda.
+/// mock-level tests cannot catch an untranslatable set-based statement.
 /// </summary>
 public abstract class InstanceTaskRepositoryTests<TEntry> : DomainTestBase<TEntry>
     where TEntry : ModuleEntryPointBase, new()
@@ -22,58 +22,25 @@ public abstract class InstanceTaskRepositoryTests<TEntry> : DomainTestBase<TEntr
     protected IInstanceRepository InstanceRepository => GetRequiredService<IInstanceRepository>();
 
     /// <summary>
-    /// Pins that MarkCompletedAsync translates and writes every column the completion path
-    /// mutates. The JsonData members are OwnsOne-mapped, so the statement must target the owned
-    /// scalar (t.X.Json) — targeting the navigation itself fails translation at runtime.
+    /// A retried hop replaces the rows its faulted attempt left on the record: every row of that record goes, the
+    /// rows of the instance's other records stay.
     /// </summary>
     [Fact]
-    public async Task MarkCompletedAsync_ShouldPersistAllCompletionColumns()
+    public async Task DeleteByTransitionIdAsync_RemovesOnlyThatRecordsRows()
     {
         // Arrange
-        var transition = await CreateTestTransitionAsync();
-        var task = new InstanceTask(Guid.NewGuid(), transition.Id, "test-task", TaskTrigger.OnExecute, 1);
-        await Repository.InsertAsync(task, true);
-
-        // Act — mirror the completion path: request/invocation captured, then completed.
-        task.SetRequest(JsonData.CreateFrom("""{"input":1}"""));
-        task.SetInvocationResult(JsonData.CreateFrom("""{"statusCode":200}"""));
-        task.Completed(JsonData.CreateFrom("""{"output":2}"""), isBusinessSuccess: true);
-        await Repository.MarkCompletedAsync(task, CancellationToken.None);
-
-        // Assert — fresh no-tracking read so the values come from the database row.
-        var updated = await Repository.GetByIdAsReadOnlyAsync(task.Id);
-        updated.ShouldNotBeNull();
-        updated.Status.ShouldBe(TaskStatus.Completed);
-        updated.BusinessStatus.ShouldBe(BusinessStatus.Success);
-        updated.Request.Json.ShouldBe(task.Request.Json);
-        updated.Response.Json.ShouldBe(task.Response.Json);
-        updated.InvocationResult.Json.ShouldBe(task.InvocationResult.Json);
-        updated.FinishedAt.ShouldNotBeNull();
-        updated.Duration.ShouldNotBeNull();
-    }
-
-    /// <summary>
-    /// The faulted path shares MarkCompletedAsync — pins that a Faulted journal row persists its
-    /// status pair the same way.
-    /// </summary>
-    [Fact]
-    public async Task MarkCompletedAsync_ShouldPersistFaultedStatus()
-    {
-        // Arrange
-        var transition = await CreateTestTransitionAsync();
-        var task = new InstanceTask(Guid.NewGuid(), transition.Id, "test-task", TaskTrigger.OnExecute, 1);
-        await Repository.InsertAsync(task, true);
+        var retried = await CreateTestTransitionAsync();
+        var other = await CreateTestTransitionAsync();
+        await Repository.InsertAsync(new InstanceTask(Guid.NewGuid(), retried.Id, "task-1", TaskTrigger.OnExecute, 1), true);
+        await Repository.InsertAsync(new InstanceTask(Guid.NewGuid(), retried.Id, "task-2", TaskTrigger.OnEntry, 1), true);
+        await Repository.InsertAsync(new InstanceTask(Guid.NewGuid(), other.Id, "task-1", TaskTrigger.OnExecute, 1), true);
 
         // Act
-        task.Faulted("boom");
-        await Repository.MarkCompletedAsync(task, CancellationToken.None);
+        await Repository.DeleteByTransitionIdAsync(retried.Id, CancellationToken.None);
 
         // Assert
-        var updated = await Repository.GetByIdAsReadOnlyAsync(task.Id);
-        updated.ShouldNotBeNull();
-        updated.Status.ShouldBe(TaskStatus.Faulted);
-        updated.Response.Json.ShouldBe(task.Response.Json);
-        updated.FinishedAt.ShouldNotBeNull();
+        (await Repository.GetByTransitionIdAsync(retried.Id)).ShouldBeEmpty();
+        (await Repository.GetByTransitionIdAsync(other.Id)).ShouldHaveSingleItem();
     }
 
     /// <summary>

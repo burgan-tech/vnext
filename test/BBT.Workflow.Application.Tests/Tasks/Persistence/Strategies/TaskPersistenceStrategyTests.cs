@@ -1,13 +1,9 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
-using System.Threading.Tasks;
 using BBT.Aether.Results;
-using BBT.Aether.Uow;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Instances;
 using BBT.Workflow.Shared;
-using NSubstitute;
 using Shouldly;
 using Xunit;
 
@@ -19,27 +15,10 @@ namespace BBT.Workflow.Tasks.Persistence.Strategies;
 /// </summary>
 public class TaskPersistenceStrategyTests
 {
-    private readonly IInstanceTaskRepository _mockRepository;
-    private readonly InstanceTask _instanceTask;
-    private readonly IUnitOfWorkManager _unitOfWorkManager;
-    private readonly IUnitOfWork _unitOfWork;
+    private readonly InstanceTask _instanceTask =
+        new(Guid.NewGuid(), Guid.NewGuid(), "test-task", TaskTrigger.OnExecute, 1);
 
-    public TaskPersistenceStrategyTests()
-    {
-        _mockRepository = Substitute.For<IInstanceTaskRepository>();
-        _instanceTask = new InstanceTask(Guid.NewGuid(), Guid.NewGuid(), "test-task", TaskTrigger.OnExecute, 1);
-        _mockRepository.InsertAsync(
-                Arg.Any<InstanceTask>(),
-                Arg.Any<bool>(),
-                Arg.Any<CancellationToken>())
-            .Returns(call => call.Arg<InstanceTask>());
-        _unitOfWorkManager = Substitute.For<IUnitOfWorkManager>();
-        _unitOfWork = Substitute.For<IUnitOfWork>();
-        _unitOfWorkManager.Begin(Arg.Any<UnitOfWorkOptions>()).Returns(_unitOfWork);
-    }
-
-    private StandardTaskPersistenceStrategy CreateStandardStrategy() =>
-        new(_mockRepository, _unitOfWorkManager);
+    private static StandardTaskPersistenceStrategy CreateStandardStrategy() => new();
 
     [Fact]
     public void StandardTaskPersistenceStrategy_CanHandle_ShouldReturnTrueOnlyForFlowOrigin()
@@ -63,102 +42,17 @@ public class TaskPersistenceStrategyTests
     }
 
     [Fact]
-    public async Task StandardTaskPersistenceStrategy_HandleCreationAsync_ProbesButDoesNotInsert()
+    public void StandardTaskPersistenceStrategy_Completion_StagesTheRowAndLooksNothingUp()
     {
-        // One write per task: creation only resolves which entity the completion will write. A
-        // first execution leaves the caller's entity unwritten; the "busy" row is gone on purpose
-        // (it cost every task a second autocommit transaction, i.e. a second WAL fsync).
-        var strategy = CreateStandardStrategy();
-
-        var persisted = await strategy.HandleCreationAsync(
-            _instanceTask, TaskTrigger.OnExecute, 1, cancellationToken: CancellationToken.None);
-
-        persisted.ShouldBeSameAs(_instanceTask);
-        await _mockRepository.Received(1).FindByTransitionAndTaskAsync(
-            _instanceTask.TransitionId, _instanceTask.TaskId, TaskTrigger.OnExecute, 1, CancellationToken.None);
-        await _mockRepository.DidNotReceiveWithAnyArgs().InsertAsync(default!, default, default);
-        // No database transaction: the per-instance Busy/CAS mutex already serializes task
-        // execution, and InstanceTask raises no domain events for a transaction to coordinate.
-        _unitOfWorkManager.Received(1).Begin(Arg.Is<UnitOfWorkOptions>(options =>
-            options.Scope == UnitOfWorkScopeOption.RequiresNew && !options.IsTransactional));
-        await _unitOfWork.Received(1).CommitAsync(CancellationToken.None);
-    }
-
-    [Fact]
-    public async Task StandardTaskPersistenceStrategy_HandleCreationAsync_WithSkipLookup_TouchesNothing()
-    {
-        // A freshly inserted transition record cannot have journal rows, so the caller may skip
-        // the idempotency probe entirely — with no insert at creation either, the step is free.
-        var strategy = CreateStandardStrategy();
-
-        var persisted = await strategy.HandleCreationAsync(
-            _instanceTask, TaskTrigger.OnExecute, 1, skipLookup: true, cancellationToken: CancellationToken.None);
-
-        persisted.ShouldBeSameAs(_instanceTask);
-        await _mockRepository.DidNotReceiveWithAnyArgs().FindByTransitionAndTaskAsync(default, default!, default, default, default);
-        await _mockRepository.DidNotReceiveWithAnyArgs().InsertAsync(default!, default, default);
-        _unitOfWorkManager.DidNotReceiveWithAnyArgs().Begin(default!);
-    }
-
-    [Fact]
-    public async Task StandardTaskPersistenceStrategy_HandleCreationAsync_WhenJournalExists_ReusesIt()
-    {
-        var existing = new InstanceTask(
-            Guid.NewGuid(), _instanceTask.TransitionId, _instanceTask.TaskId, TaskTrigger.OnExecute, 1);
-        _mockRepository.FindByTransitionAndTaskAsync(
-                _instanceTask.TransitionId,
-                _instanceTask.TaskId,
-                TaskTrigger.OnExecute,
-                1,
-                CancellationToken.None)
-            .Returns(existing);
-        var strategy = CreateStandardStrategy();
-
-        var persisted = await strategy.HandleCreationAsync(
-            _instanceTask, TaskTrigger.OnExecute, 1, cancellationToken: CancellationToken.None);
-
-        persisted.ShouldBeSameAs(existing);
-        await _mockRepository.DidNotReceiveWithAnyArgs().InsertAsync(default!, default, default);
-        await _unitOfWork.Received(1).CommitAsync(CancellationToken.None);
-    }
-
-    [Fact]
-    public async Task StandardTaskPersistenceStrategy_Completion_FirstExecution_StagesAnInsertAndWritesNothing()
-    {
-        // The row is written by the hop's flush: completion only stages it, with its final state.
+        // The row is written by the hop's write: completion only stages it, with its final state. Nothing is probed —
+        // a retry re-runs every task and its write replaces the rows the faulted attempt left.
         var strategy = CreateStandardStrategy();
         var journal = new InstanceTaskJournal();
-        await strategy.HandleCreationAsync(
-            _instanceTask, TaskTrigger.OnExecute, 1, skipLookup: true, cancellationToken: CancellationToken.None);
         _instanceTask.Completed(new JsonData("{}"), isBusinessSuccess: true);
 
         strategy.HandleCompletion(_instanceTask, journal);
 
-        journal.Pending.ShouldHaveSingleItem().ShouldBe(new StagedTask(_instanceTask, ExistsInDatabase: false));
-        _mockRepository.ReceivedCalls().ShouldBeEmpty();
-        _unitOfWorkManager.DidNotReceiveWithAnyArgs().Begin(default!);
-    }
-
-    [Fact]
-    public async Task StandardTaskPersistenceStrategy_Completion_ReusedRow_StagesAnUpdate()
-    {
-        // A retry found the previous attempt's row: the flush updates it set-based, never a second insert.
-        var existing = new InstanceTask(
-            Guid.NewGuid(), _instanceTask.TransitionId, _instanceTask.TaskId, TaskTrigger.OnExecute, 1);
-        _mockRepository.FindByTransitionAndTaskAsync(
-                _instanceTask.TransitionId, _instanceTask.TaskId, TaskTrigger.OnExecute, 1, CancellationToken.None)
-            .Returns(existing);
-        var strategy = CreateStandardStrategy();
-        var journal = new InstanceTaskJournal();
-        var reused = await strategy.HandleCreationAsync(
-            _instanceTask, TaskTrigger.OnExecute, 1, cancellationToken: CancellationToken.None);
-        reused.Completed(new JsonData("{}"), isBusinessSuccess: true);
-
-        strategy.HandleCompletion(reused, journal);
-
-        journal.Pending.ShouldHaveSingleItem().ShouldBe(new StagedTask(existing, ExistsInDatabase: true));
-        await _mockRepository.DidNotReceiveWithAnyArgs().InsertAsync(default!, default, default);
-        await _mockRepository.DidNotReceiveWithAnyArgs().MarkCompletedAsync(default!, default);
+        journal.Pending.ShouldHaveSingleItem().ShouldBeSameAs(_instanceTask);
     }
 
     [Fact]
@@ -181,21 +75,6 @@ public class TaskPersistenceStrategyTests
         strategy.CanHandle(TaskExecutionOrigin.Function).ShouldBeTrue();
         strategy.CanHandle(TaskExecutionOrigin.Extension).ShouldBeTrue();
         strategy.CanHandle(TaskExecutionOrigin.Flow).ShouldBeFalse();
-    }
-
-    [Fact]
-    public async Task ExtensionTaskPersistenceStrategy_HandleCreationAsync_ShouldNotPersist()
-    {
-        // Arrange
-        var strategy = new ExtensionTaskPersistenceStrategy();
-
-        // Act
-        await strategy.HandleCreationAsync(
-            _instanceTask, TaskTrigger.OnExecute, 1, cancellationToken: CancellationToken.None);
-
-        // Assert
-        // No exception should be thrown and method should complete successfully
-        // No persistence operations should occur
     }
 
     [Fact]

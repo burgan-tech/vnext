@@ -60,8 +60,6 @@ public sealed class TaskCoordinatorResponseVariableKeyTests
             TaskTrigger.Extension,
             TaskExecutionOrigin.Extension,
             context,
-            completedTaskIds: [],
-            skipJournalProbe: false,
             optionsRefiner: (task, options) => options with { ResponseVariableKey = keyByTask[task] },
             cancellationToken: CancellationToken.None);
 
@@ -100,8 +98,6 @@ public sealed class TaskCoordinatorResponseVariableKeyTests
             TaskTrigger.Extension,
             TaskExecutionOrigin.Extension,
             context,
-            completedTaskIds: [],
-            skipJournalProbe: false,
             optionsRefiner: (_, options) => options with { ResponseVariableKey = "shared-extension-key" },
             cancellationToken: CancellationToken.None);
 
@@ -132,7 +128,7 @@ public sealed class TaskCoordinatorResponseVariableKeyTests
 
         var result = await coordinator.ExecuteWithDetailsAsync(
             definitions, Guid.NewGuid(), TaskTrigger.OnExecute, TaskExecutionOrigin.Flow, context,
-            completedTaskIds: []);
+            optionsRefiner: null);
 
         result.IsSuccess.ShouldBeTrue();
         observedOptions[def].ResponseVariableKey.ShouldBeNull();

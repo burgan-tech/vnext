@@ -554,8 +554,13 @@ public class TransitionPipeline
                 if (reservedForHandoff)
                     await _admissionService.ReleaseReservationAsync(context, cancellationToken);
 
-                // The hop itself completed; only its continuation could not be built.
-                await FlushFailedHopAsync(context, cancellationToken);
+                // The hop itself completed; only its continuation could not be built. The hop is written like any
+                // completed hop, then the chain ends.
+                var completedHop = await CommitHopAsync(
+                    context, ct => _hopCommitter.CommitAsync(context.Instance, context.Workflow, cancellationToken: ct), cancellationToken);
+                if (!completedHop.IsSuccess)
+                    return await FaultUncommittedHopAsync(context, completedHop.Error, cancellationToken);
+
                 return await FailChainAsync(context, continuationResult.Error, cancellationToken);
             }
 
@@ -673,9 +678,9 @@ public class TransitionPipeline
     }
 
     /// <summary>
-    /// Faults the instance after its hop's flush failed. The flush wrote nothing, so the fault is
-    /// recorded against the last committed state; the caller sees the same 200 + <c>F</c> as for any
-    /// other pipeline fault.
+    /// Faults the instance after its hop's flush failed. The flush wrote nothing, so the hop is discarded like any
+    /// failed hop and the fault is recorded against the last committed state; the caller sees the same 200 +
+    /// <c>F</c> as for any other pipeline fault.
     /// </summary>
     private async Task<Result<TransitionExecutionContext>> FaultUncommittedHopAsync(
         TransitionExecutionContext context,
@@ -686,32 +691,6 @@ public class TransitionPipeline
         Activity.Current.MarkFaultedOnLocalChain(error.Code, error.Message);
         await MarkInstanceFaultedAsync(context, error, cancellationToken);
         return Result<TransitionExecutionContext>.Ok(context);
-    }
-
-    /// <summary>
-    /// Writes what a failed hop changed before it failed — what the per-step saves used to commit as the
-    /// hop went — so the fault that follows reloads the instance as far as the hop got: the state it
-    /// moved to, the record of the hop (retry looks for it), the incident a task step recorded, the journal
-    /// rows of the tasks that ran and the data they produced (retry skips a task that succeeded, so its data
-    /// must be there). A <c>history: none</c> stage writes its buffered data here. Best effort, on its own
-    /// bounded token: the fault is written in its own unit of work regardless.
-    /// </summary>
-    /// <remarks>
-    /// PHASE 3 REMOVES (single-commit hop): a failed hop is discarded; the fault writes Faulted, the incident and
-    /// the failed-hop record in its own unit of work, and retry re-runs every task of the hop.
-    /// </remarks>
-    private async Task FlushFailedHopAsync(TransitionExecutionContext context, CancellationToken cancellationToken)
-    {
-        _ = cancellationToken;
-        using var compensation = CompensationCancellation.Create();
-        try
-        {
-            await _hopCommitter.CommitAsync(context.Instance, context.Workflow, cancellationToken: compensation.Token);
-        }
-        catch (Exception ex)
-        {
-            _logger.FailedHopFlushFailed(ex, context.InstanceId, context.TransitionKey);
-        }
     }
 
     /// <summary>
@@ -731,9 +710,9 @@ public class TransitionPipeline
     }
 
     /// <summary>
-    /// Ends a chain that cannot continue. A <c>history: none</c> instance (vnext#1006) is faulted with
-    /// its buffered data written (by the failed hop's flush) — returning the failure alone would leave it Busy with
-    /// nothing persisted. Every other instance keeps the existing behaviour: the failure is returned.
+    /// Ends a chain that cannot continue. A <c>history: none</c> instance (vnext#1006) is faulted with the data of its
+    /// stage's completed hops written by the fault — returning the failure alone would leave it Busy with nothing
+    /// persisted. Every other instance keeps the existing behaviour: the failure is returned.
     /// </summary>
     private async Task<Result<TransitionExecutionContext>> FailChainAsync(
         TransitionExecutionContext context,
@@ -755,8 +734,9 @@ public class TransitionPipeline
     /// <summary>
     /// The rest point of a <c>history: none</c> stage (vnext#1006). A stage that rests completed, with an open
     /// SubFlow, or under a non-owner settles normally; the rest's flush writes its buffer. Any
-    /// other rest is a non-Finish state the one-shot flow cannot leave: the instance is faulted with
-    /// <c>HistoryNoneNotTerminal</c> and its buffered data written. Returns true when it faulted.
+    /// other rest is a non-Finish state the one-shot flow cannot leave: the hop that got there completed, so it is
+    /// written (its state and the stage's data), and the instance is then faulted with <c>HistoryNoneNotTerminal</c>.
+    /// Returns true when it faulted.
     /// </summary>
     private async Task<bool> SettleHistoryNoneStageAsync(
         TransitionExecutionContext context,
@@ -773,6 +753,15 @@ public class TransitionPipeline
         var state = context.Instance.GetCurrentState;
         _logger.HistoryNoneStageFaulted(context.InstanceId, context.WorkflowKey, state);
         var error = WorkflowErrors.HistoryNoneNotTerminal(context.InstanceId, state);
+
+        var restingHop = await CommitHopAsync(
+            context, ct => _hopCommitter.CommitAsync(context.Instance, context.Workflow, cancellationToken: ct), cancellationToken);
+        if (!restingHop.IsSuccess)
+        {
+            await FaultUncommittedHopAsync(context, restingHop.Error, cancellationToken);
+            return true;
+        }
+
         Activity.Current.MarkFaultedOnLocalChain(error.Code, error.Message);
         await MarkInstanceFaultedAsync(context, error, cancellationToken);
         return true;
@@ -933,10 +922,12 @@ public class TransitionPipeline
     }
 
     /// <summary>
-    /// Marks the workflow instance as faulted. The fault flip is serialized under the short
-    /// status lock (best effort — on acquisition failure it proceeds unguarded, because leaving
-    /// a failed pipeline invisible is worse than a narrow double-write window).
-    /// The fault itself is written by <see cref="PersistFaultAsync"/>.
+    /// Marks the workflow instance as faulted. Whatever the failed hop did is discarded first — nothing of it is
+    /// written (single-commit hop): the instance stays at its last committed state and data. The fault flip is
+    /// serialized under the short status lock (best effort — on acquisition failure it proceeds unguarded, because
+    /// leaving a failed pipeline invisible is worse than a narrow double-write window). The fault itself is written by
+    /// <see cref="PersistFaultAsync"/>, and the run's <see cref="TransitionExecutionContext.Instance"/> becomes the
+    /// faulted instance it wrote, so the response shows what the database holds.
     /// </summary>
     private async Task MarkInstanceFaultedAsync(
         TransitionExecutionContext context,
@@ -958,9 +949,6 @@ public class TransitionPipeline
             "Instance.Fault", context.TransitionKey);
         activity.SetResultError(error.Code, error.Message);
 
-        // The hop's own changes first, outside the status lock: the reload below must see them.
-        await FlushFailedHopAsync(context, cancellationToken);
-
         await using var statusScope = await _statusLock.AcquireAsync(context.LockKey, cancellationToken);
 
         // Decided HERE, on the failed hop's own unit of work, not inside PersistFaultAsync's RequiresNew
@@ -969,18 +957,20 @@ public class TransitionPipeline
         // throws, and that answers "raise the event".
         var publishCleanup = await IsFaultCleanupNeededAsync(context, cancellationToken);
 
-        var (instance, commitContext) = await PersistFaultAsync(context, error, publishCleanup, cancellationToken);
+        // The failed hop is discarded: its tracked changes leave this unit of work (which commits after the fault),
+        // its data appends, journal, incidents and events leave the aggregate, and the work it queued for after the
+        // commit is dropped. What the fault writes in their place comes back.
+        var discarded = await _hopCommitter.DiscardAsync(context.Instance, UnwrittenRecordOf(context), cancellationToken);
+        context.Directives.ConsumeDeferredEvents();
+        context.Directives.ConsumePostCommitJobs();
+        context.Directives.ConsumeNextTransition();
 
-        // The aggregate the pipeline ran on still says what it said before the failure — Busy, or Active
-        // for an updateData or a cancel, neither of which flips it in memory. The sync response is built
-        // from it, so it answered Active for a Faulted instance (vnext#1252), and this unit of work's
-        // commit could write its stale status over the fault. Only after PersistFaultAsync: its unit of
-        // work has to be closed, or the alignment lands on that one's change tracker instead of ours.
-        if (!ReferenceEquals(instance, context.Instance))
-        {
-            context.Instance.MirrorPersistedFault(instance);
-            await _instanceRepository.AcceptPersistedStatusAsync(context.Instance, cancellationToken);
-        }
+        var (instance, commitContext) = await PersistFaultAsync(context, error, discarded, publishCleanup, cancellationToken);
+
+        // The aggregate the pipeline ran on holds the failed hop's in-memory work (a state it never committed, Busy, or
+        // Active for an updateData or a cancel) and is no longer tracked. The sync response is built from the
+        // context's instance (vnext#1252), so it becomes the faulted one, as written.
+        context.Instance = instance;
 
         // Faulted is a rest point the client observes, so the activation episode closes here —
         // after the commit, like every other rest point. Regardless of OwnsStatus: whatever this
@@ -1015,38 +1005,63 @@ public class TransitionPipeline
     }
 
     /// <summary>
-    /// Writes the fault in a unit of work of its own and returns the copy it faulted with the commit's
-    /// span context. Uses a RequiresNew scope so that any dirty state left on the current DbContext by the
-    /// failed pipeline step does not block SaveChanges.
+    /// Writes the fault in a unit of work of its own and returns the copy it faulted with the commit's span context.
+    /// Uses a RequiresNew scope: the flow's unit of work holds nothing of the discarded hop any more, and the fault is
+    /// one transaction (<see cref="IHopCommitter.CommitFaultAsync"/>) — the stage's data (<c>history: none</c>), the
+    /// reload faulted with the failure's incident, the failed hop's record and journal rows.
     /// </summary>
     private async Task<(Instance Faulted, ActivityContext Commit)> PersistFaultAsync(
         TransitionExecutionContext context,
         Error error,
+        DiscardedHop discarded,
         bool publishCleanup,
         CancellationToken cancellationToken)
     {
         await using var faultUow = _uowManager.Begin(
             new UnitOfWorkOptions { Scope = UnitOfWorkScopeOption.RequiresNew });
 
-        // Reload in the new scope so we operate on a clean, tracked entity. Narrow shape on
-        // purpose: Fault() walks the correlations for the child-fault cascade and puts LatestData
-        // in the event payload — FindWithAllCorrelationsAndDataAsync covers both as split queries,
-        // where FindAsync(id, includeDetails: true) produced one cartesian JOIN over
-        // DataList × Correlations.
+        var hopInstance = context.Instance;
+        var instance = await _hopCommitter.CommitFaultAsync(
+            hopInstance,
+            discarded,
+            context.Workflow,
+            ct => FaultReloadedAsync(context, hopInstance, error, discarded.Incidents, publishCleanup, ct),
+            cancellationToken);
+        return (instance, await CommitFaultAsync(faultUow, context.TransitionKey, cancellationToken));
+    }
+
+    /// <summary>
+    /// Reloads the instance on the fault's unit of work — its last committed state and data — records the failure's
+    /// incident on it and faults it.
+    /// </summary>
+    /// <remarks>
+    /// One failure, one incident: the incident the failed hop recorded (a boundary's verdict, an unhandled task
+    /// failure) is moved onto the reload. Only a failure that recorded nothing — a pipeline error with no task error
+    /// behind it (resource-lock conflict, chain depth, policy/schema rejections), a failed flush, an unhandled
+    /// non-blocking-failure fault — gets the fallback pipeline incident, and not when one is already active.
+    /// </remarks>
+    private async Task<Instance> FaultReloadedAsync(
+        TransitionExecutionContext context,
+        Instance hopInstance,
+        Error error,
+        IReadOnlyList<InstanceIncident> hopIncidents,
+        bool publishCleanup,
+        CancellationToken cancellationToken)
+    {
+        // Narrow shape on purpose: Fault() walks the correlations for the child-fault cascade and puts LatestData in
+        // the event payload — FindWithAllCorrelationsAndDataAsync covers both as split queries, where
+        // FindAsync(id, includeDetails: true) produced one cartesian JOIN over DataList × Correlations.
         var instance = await _instanceRepository.FindWithAllCorrelationsAndDataAsync(context.InstanceId, cancellationToken)
-                       ?? context.Instance;
+                       ?? hopInstance;
 
         // When an incident is already active it must be on the aggregate: Fault() copies it into the
         // upward InstanceSubFaultedEvent payload. No query when the flag is false.
         await _instanceRepository.LoadActiveIncidentsAsync(instance, cancellationToken);
 
-        // The fallback below is for failures that recorded NOTHING: pipeline errors with no task
-        // error behind them (resource-lock conflict, chain-depth, policy/schema rejections), the
-        // unhandled non-blocking-failure faults, and the rare case where a task step's own incident
-        // save failed. A task-level failure records and COMMITS its incident before returning Fail,
-        // so the reload above sees the flag and this branch is skipped — that commit ordering is
-        // what keeps one failure to one incident.
-        if (!instance.HasActiveIncident)
+        foreach (var incident in hopIncidents)
+            instance.AddIncident(incident);
+
+        if (hopIncidents.Count == 0 && !instance.HasActiveIncident)
         {
             var incident = InstanceIncidentFactory.Create(
                 state: instance.GetCurrentState,
@@ -1068,9 +1083,20 @@ public class TransitionPipeline
             subItemData: await _subItemDataResolver.ResolveOrStoredAsync(instance, cancellationToken),
             carriedHeaders: _carriedHeaderPolicy?.Capture(context.Headers),
             publishCleanup: publishCleanup || instance.GetTrackedResourceLocks().Count > 0);
-        await _instanceRepository.UpdateAsync(instance, true, cancellationToken);
-        return (instance, await CommitFaultAsync(faultUow, context.TransitionKey, cancellationToken));
+        return instance;
     }
+
+    /// <summary>
+    /// The failed hop's transition record, for the fault to write unfinished — the shape retry looks for. None for a
+    /// <c>history: none</c> flow, which keeps no record; a record already in the database is filtered out by the
+    /// committer.
+    /// </summary>
+    private static InstanceTransition? UnwrittenRecordOf(TransitionExecutionContext context)
+        => !context.Workflow.SuppressesHistory
+           && context.Items.TryGetValue(WellKnownItems.InstanceTransition, out var item)
+           && item is InstanceTransition record
+            ? record
+            : null;
 
     /// <summary>
     /// Commits the fault under its own span and returns that span's context, which the activation episode

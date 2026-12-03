@@ -187,20 +187,6 @@ public abstract class InstanceTransitionRepositoryTests<TEntry> : DomainTestBase
         (await Repository.FailOpenAsync(instance.Id, CancellationToken.None)).ShouldBe(0);
     }
 
-    [Fact]
-    public async Task ForgetAsync_OfARecordWhoseSaveFailed_LeavesNothingForTheNextSave()
-    {
-        var instance = await CreateTestInstanceAsync("forget-key");
-        var record = NewTransition(instance.Id, "failed-hop");
-        await Repository.InsertAsync(record, false);
-
-        await Repository.ForgetAsync(record);
-        await InstanceRepository.UpdateAsync(instance, true);
-
-        await ForgetTrackedEntitiesAsync();
-        (await Repository.FindAsync(record.Id)).ShouldBeNull();
-    }
-
     private static InstanceTransition NewTransition(Guid instanceId, string transitionKey) =>
         InstanceTransition.Create(
             Guid.NewGuid(),

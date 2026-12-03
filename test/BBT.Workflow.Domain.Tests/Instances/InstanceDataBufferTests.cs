@@ -141,6 +141,53 @@ public class InstanceDataBufferTests
         remote.RequiresHistoryNoneChild().ShouldBeTrue();
     }
 
+    [Fact]
+    public void Rollback_WithoutACheckpoint_DropsEverythingTheFailedHopAppended()
+    {
+        // Single-commit hop: a failed hop is discarded — its appends never reach a write.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        Accept(instance, """{"a":1}""", "1.0.0", VersionStrategy.IncreasePatch);
+
+        instance.DataBuffer!.Rollback();
+
+        instance.DataBuffer.HasPendingChanges.ShouldBeFalse();
+        instance.DataBuffer.PendingRow.ShouldBeNull();
+        instance.DataBuffer.ResolveVersion("1.0.0").ShouldBe("1.0.0");
+    }
+
+    [Fact]
+    public void Rollback_KeepsTheCompletedHopsOfAHistoryNoneStage()
+    {
+        // A history: none stage checkpoints at the end of each inline hop: a later hop that fails loses only its own
+        // appends, and the fault still writes the data of the hops that completed.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        var completed = Accept(instance, """{"a":1}""", "1.0.0", VersionStrategy.IncreaseMinor);
+        instance.DataBuffer!.Checkpoint();
+        Accept(instance, """{"a":1,"b":2}""", "1.1.0", VersionStrategy.IncreaseMajor);
+
+        instance.DataBuffer.Rollback();
+
+        instance.DataBuffer.PendingRow.ShouldBeSameAs(completed);
+        instance.DataBuffer.AccumulatedDelta!.Json.ShouldBe(completed.Data.Json);
+        instance.DataBuffer.ResolveVersion("1.0.0").ShouldBe("1.1.0");
+    }
+
+    [Fact]
+    public void MarkFlushed_ClearsTheCheckpoint()
+    {
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        Accept(instance, """{"a":1}""", "1.0.0");
+        instance.DataBuffer!.Checkpoint();
+
+        instance.DataBuffer.MarkFlushed(null);
+        instance.DataBuffer.Rollback();
+
+        instance.DataBuffer.HasPendingChanges.ShouldBeFalse();
+    }
+
     private static ExtraPropertyDictionary Stamp(string? history, string flowType)
     {
         var md = new ExtraPropertyDictionary { [DomainConsts.MetaDataKeys.FlowType] = flowType };

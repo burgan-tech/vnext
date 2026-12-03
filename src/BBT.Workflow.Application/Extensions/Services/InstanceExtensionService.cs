@@ -296,8 +296,6 @@ public sealed class InstanceExtensionService(
             TaskTrigger.Extension,
             TaskExecutionOrigin.Extension,
             scriptContext,
-            completedTaskIds: [],
-            skipJournalProbe: false,
             optionsRefiner: (task, options) =>
             {
                 // TryGetValue, not the indexer: a task not found here would be a caller bug

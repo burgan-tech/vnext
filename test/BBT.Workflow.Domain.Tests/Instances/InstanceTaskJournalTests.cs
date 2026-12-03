@@ -21,7 +21,7 @@ public class InstanceTaskJournalTests
         instance.EnableDataBuffering();
 
         var branch = instance.CreateSnapshot();
-        branch.TaskJournal!.Stage(NewTask(Guid.NewGuid(), "task-1"), existsInDatabase: false);
+        branch.TaskJournal!.Stage(NewTask(Guid.NewGuid(), "task-1"));
 
         branch.TaskJournal.ShouldBeSameAs(instance.TaskJournal);
         branch.DataBuffer.ShouldBeSameAs(instance.DataBuffer);
@@ -35,13 +35,13 @@ public class InstanceTaskJournalTests
         var transitionId = Guid.NewGuid();
 
         await Task.WhenAll(Enumerable.Range(1, 50).Select(order => Task.Run(
-            () => journal.Stage(NewTask(transitionId, $"task-{order}", order), existsInDatabase: false))));
+            () => journal.Stage(NewTask(transitionId, $"task-{order}", order)))));
 
         journal.Pending.Count.ShouldBe(50);
     }
 
     [Fact]
-    public void A_retried_occurrence_replaces_its_row_and_keeps_the_database_flag()
+    public void A_retried_occurrence_replaces_its_row()
     {
         // The engine's in-hop retry stages the same occurrence (ExecutionKey) again: one row, the last attempt's.
         var journal = new InstanceTaskJournal();
@@ -49,10 +49,40 @@ public class InstanceTaskJournalTests
         var firstAttempt = NewTask(transitionId, "task-1");
         var secondAttempt = NewTask(transitionId, "task-1");
 
-        journal.Stage(firstAttempt, existsInDatabase: true);
-        journal.Stage(secondAttempt, existsInDatabase: false);
+        journal.Stage(firstAttempt);
+        journal.Stage(secondAttempt);
 
-        journal.Pending.ShouldHaveSingleItem().ShouldBe(new StagedTask(secondAttempt, ExistsInDatabase: true));
+        journal.Pending.ShouldHaveSingleItem().ShouldBeSameAs(secondAttempt);
+    }
+
+    [Fact]
+    public void A_retried_hop_replaces_the_rows_of_its_record_once()
+    {
+        // A retry re-runs every task on the faulted hop's record: its write replaces the rows the faulted attempt
+        // left, and only that write — the replacement leaves the journal with it.
+        var journal = new InstanceTaskJournal();
+        var record = Guid.NewGuid();
+        journal.ReplaceRowsOf(record);
+        journal.HasPending.ShouldBeTrue();
+        var rows = journal.Pending;
+
+        journal.MarkWritten(rows, journal.ReplacesRowsOf);
+
+        journal.ReplacesRowsOf.ShouldBeNull();
+        journal.HasPending.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Discard_empties_the_journal_and_its_replacement()
+    {
+        var journal = new InstanceTaskJournal();
+        journal.Stage(NewTask(Guid.NewGuid(), "task-1"));
+        journal.ReplaceRowsOf(Guid.NewGuid());
+
+        journal.Discard();
+
+        journal.Pending.ShouldBeEmpty();
+        journal.ReplacesRowsOf.ShouldBeNull();
     }
 
     [Fact]
@@ -62,15 +92,15 @@ public class InstanceTaskJournalTests
         var transitionId = Guid.NewGuid();
         var written = NewTask(transitionId, "task-1");
         var other = NewTask(transitionId, "task-2", 2);
-        journal.Stage(written, existsInDatabase: false);
-        journal.Stage(other, existsInDatabase: false);
+        journal.Stage(written);
+        journal.Stage(other);
         var flushed = journal.Pending;
 
         var restaged = NewTask(transitionId, "task-2", 2);
-        journal.Stage(restaged, existsInDatabase: false);
-        journal.MarkWritten(flushed);
+        journal.Stage(restaged);
+        journal.MarkWritten(flushed, replacedRowsOf: null);
 
-        journal.Pending.ShouldHaveSingleItem().Task.ShouldBeSameAs(restaged);
+        journal.Pending.ShouldHaveSingleItem().ShouldBeSameAs(restaged);
     }
 
     private static InstanceTask NewTask(Guid transitionId, string key, int order = 1)

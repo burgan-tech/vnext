@@ -144,8 +144,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
             .Returns(Result<ITaskExecutor>.Fail(new Error("500", "no executor registered")));
 
         var strategy = Substitute.For<ITaskPersistenceStrategy>();
-        strategy.HandleCreationAsync(Arg.Any<InstanceTask>(), Arg.Any<TaskTrigger>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(callInfo => callInfo.Arg<InstanceTask>());
         strategy.When(s => s.HandleCompletion(Arg.Any<InstanceTask>(), Arg.Any<InstanceTaskJournal?>()))
             .Do(_ => throw new InvalidOperationException("no journal to stage on"));
         UsePersistenceStrategy(strategy);
@@ -270,7 +268,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
         result.IsSuccess.ShouldBeTrue();
 
         var names = spans.Spans.Select(a => a.OperationName).ToList();
-        names.ShouldContain("Task.Journal.Create");
         names.ShouldContain("Task.Journal.Complete");
 
         var execute = spans.Spans.Single(a => a.OperationName == "Task.Execute.mock-api");
@@ -429,8 +426,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
             .Returns(Result<ITaskExecutor>.Ok(executor));
 
         var strategy = Substitute.For<ITaskPersistenceStrategy>();
-        strategy.HandleCreationAsync(Arg.Any<InstanceTask>(), Arg.Any<TaskTrigger>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(callInfo => callInfo.Arg<InstanceTask>());
         UsePersistenceStrategy(strategy);
 
         var onExecute = OnExecuteTask.Create(1, definitionTask, ScriptCode.FromNative(string.Empty));
@@ -447,9 +442,9 @@ public sealed class TaskExecutionEngineTests : IDisposable
 
         result.IsSuccess.ShouldBeTrue();
         await _taskFactory.DidNotReceiveWithAnyArgs().CreateExecutionTaskAsync(default!, default);
-        await strategy.Received().HandleCreationAsync(
-            Arg.Is<InstanceTask>(t => t.TaskId == "fan-out-docs#3"),
-            TaskTrigger.OnEntry, 1, Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        strategy.Received().HandleCompletion(
+            Arg.Is<InstanceTask>(t => t.TaskId == "fan-out-docs#3" && t.TaskTrigger == TaskTrigger.OnEntry && t.Order == 1),
+            Arg.Any<InstanceTaskJournal?>());
 
         // The prepared instance — not a factory-loaded one — is what actually reached the executor.
         await executor.Received(1).ExecuteAsync(
@@ -720,84 +715,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
     }
 
     /// <summary>
-    /// Production regression: <c>Npgsql.PostgresException 23505</c> on
-    /// <c>UX_InstanceTasks_ExecutionKey</c> ("online_document_subprocess", FanOut-driven same-domain
-    /// subprocesses with a per-item Retry boundary on a fresh transition record). Attempt 1 legitimately
-    /// skips the journal idempotency probe (<see cref="TaskEngineExecutionOptions.SkipJournalProbe"/> is
-    /// true for a transition record this pipeline run just inserted, so no prior row can exist). But the
-    /// engine forwarded that SAME <see cref="TaskEngineExecutionOptions"/> instance, unchanged, into every
-    /// retry attempt — so the retry also skipped the probe and re-inserted a journal row keyed on the same
-    /// <c>ExecutionKey</c> (SHA256 of transitionId+taskId+trigger+order), colliding with attempt 1's
-    /// row under the filtered unique index. Both <see cref="TaskEngineExecutionOptions.SkipJournalProbe"/> and
-    /// <see cref="ITaskPersistenceStrategy.HandleCreationAsync"/>'s <c>skipLookup</c> parameter document
-    /// that only the FIRST attempt may skip the probe — from the retry onward the probe must run, since
-    /// it is what finds and reuses the previous attempt's row instead of inserting a duplicate.
-    /// </summary>
-    [Fact]
-    public async Task ExecuteAsync_WhenRetrying_Should_Restore_TheJournalProbe()
-    {
-        var task = WorkflowTaskFactory.CreateHttpTask("mock-api");
-        _taskFactory.CreateExecutionTaskAsync(Arg.Any<IReference>(), Arg.Any<CancellationToken>())
-            .Returns(Result<WorkflowTask>.Ok(task));
-
-        var executor = Substitute.For<ITaskExecutor>();
-        var callCount = 0;
-        executor.ExecuteAsync(Arg.Any<TaskExecutorContext>(), Arg.Any<CancellationToken>())
-            .Returns(_ =>
-            {
-                callCount++;
-                return callCount == 1
-                    ? Result<StandardTaskResponse>.Fail(new Error("500", "transient boom"))
-                    : Result<StandardTaskResponse>.Ok(new StandardTaskResponse
-                    {
-                        IsSuccess = true,
-                        StatusCode = 200,
-                        Data = new Dictionary<string, object> { ["result"] = "ok" }
-                    });
-            });
-        _executorRegistry.GetExecutor(Arg.Any<TaskType>())
-            .Returns(Result<ITaskExecutor>.Ok(executor));
-
-        var skipLookupCalls = new List<bool>();
-        var strategy = Substitute.For<ITaskPersistenceStrategy>();
-        strategy.HandleCreationAsync(Arg.Any<InstanceTask>(), Arg.Any<TaskTrigger>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(callInfo =>
-            {
-                skipLookupCalls.Add(callInfo.ArgAt<bool>(3));
-                return Task.FromResult(callInfo.Arg<InstanceTask>());
-            });
-        UsePersistenceStrategy(strategy);
-
-        // Wildcard Retry rule with no delay/jitter: exactly one retry (two attempts total),
-        // without the test actually sleeping.
-        var errorBoundary = ErrorBoundary.Builder()
-            .OnErrorRetry(new RetryPolicy
-            {
-                MaxRetries = 1,
-                InitialDelay = TimeSpan.FromMilliseconds(1),
-                UseJitter = false
-            })
-            .Build();
-
-        var onExecute = OnExecuteTask.Create(1, task, ScriptCode.FromNative(string.Empty), errorBoundary);
-
-        // The fresh-transition-record option: attempt 1 is allowed to skip the probe.
-        var options = new TaskEngineExecutionOptions { SkipJournalProbe = true };
-
-        var result = await CreateEngine().ExecuteAsync(
-            onExecute, Guid.NewGuid(), TaskTrigger.OnExecute, TaskExecutionOrigin.Flow,
-            CreateScriptContext(), options, CancellationToken.None);
-
-        result.IsSuccess.ShouldBeTrue("the retry should succeed on the second attempt");
-        skipLookupCalls.Count.ShouldBe(2, "one journal-creation call per attempt");
-        skipLookupCalls[0].ShouldBeTrue(
-            "attempt 1 is the only one that can know no journal row exists yet - the perf win must survive");
-        skipLookupCalls[1].ShouldBeFalse(
-            "from the retry onward the probe must return - it is what finds and reuses attempt 1's row " +
-            "instead of inserting a second one under the same ExecutionKey (UX_InstanceTasks_ExecutionKey)");
-    }
-
-    /// <summary>
     /// B8 regression: the audit request stored on <see cref="InstanceTask.Request"/> carries a task
     /// REFERENCE (key/version/domain/flow/type), not the full task definition. Guards against a
     /// regression back to embedding the whole <see cref="WorkflowTask"/> (including mapping/config)
@@ -860,69 +777,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
     }
 
     /// <summary>
-    /// Production regression (UX_InstanceTasks_ExecutionKey 23505): the fresh-transition-record
-    /// guarantee only covers the FIRST attempt. The error-aware retry loop re-executes the same
-    /// (TransitionId, TaskId) identity, so every retry attempt must run the journal idempotency
-    /// probe again (skipLookup=false) and reuse attempt #1's row — keeping the skip would insert
-    /// a second row with the same ExecutionKey.
-    /// </summary>
-    [Fact]
-    public async Task ExecuteAsync_WithFreshTransitionRecordAndRetry_ShouldProbeJournalOnRetryAttempts()
-    {
-        var task = WorkflowTaskFactory.CreateHttpTask("mock-api");
-        _taskFactory.CreateExecutionTaskAsync(Arg.Any<IReference>(), Arg.Any<CancellationToken>())
-            .Returns(Result<WorkflowTask>.Ok(task));
-
-        var executor = Substitute.For<ITaskExecutor>();
-        executor.ExecuteAsync(Arg.Any<TaskExecutorContext>(), Arg.Any<CancellationToken>())
-            .Returns(Result<StandardTaskResponse>.Fail(new Error("500", "transient boom")));
-        _executorRegistry.GetExecutor(Arg.Any<TaskType>())
-            .Returns(Result<ITaskExecutor>.Ok(executor));
-
-        var strategy = new SkipLookupRecordingPersistenceStrategy();
-        UsePersistenceStrategy(strategy);
-
-        var errorBoundary = ErrorBoundary.WithRules(new ErrorHandlerRule
-        {
-            Action = ErrorAction.Retry,
-            ErrorCodes = ["*"],
-            Priority = 1,
-            RetryPolicy = new RetryPolicy { MaxRetries = 1, UseJitter = false, InitialDelay = TimeSpan.Zero }
-        });
-        var onExecute = OnExecuteTask.Create(1, task, ScriptCode.FromNative(string.Empty), errorBoundary);
-
-        await CreateEngine().ExecuteAsync(
-            onExecute, Guid.NewGuid(), TaskTrigger.OnEntry, TaskExecutionOrigin.Flow,
-            CreateScriptContext(), TaskEngineExecutionOptions.FreshTransitionRecord, CancellationToken.None);
-
-        // Attempt #1 may skip the probe (fresh record); every retry attempt must probe and reuse.
-        strategy.SkipLookupCalls.Count.ShouldBe(2);
-        strategy.SkipLookupCalls[0].ShouldBeTrue();
-        strategy.SkipLookupCalls[1].ShouldBeFalse();
-    }
-
-    /// <summary>
-    /// Test double recording the <c>skipLookup</c> argument of every creation persist, so the
-    /// fresh-record retry regression test can pin the per-attempt probe decision.
-    /// </summary>
-    private sealed class SkipLookupRecordingPersistenceStrategy : ITaskPersistenceStrategy
-    {
-        public List<bool> SkipLookupCalls { get; } = [];
-
-        public bool CanHandle(TaskExecutionOrigin origin) => true;
-
-        public Task<InstanceTask> HandleCreationAsync(InstanceTask instanceTask, TaskTrigger taskTrigger, int order, bool skipLookup = false, CancellationToken cancellationToken = default)
-        {
-            SkipLookupCalls.Add(skipLookup);
-            return Task.FromResult(instanceTask);
-        }
-
-        public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
-        {
-        }
-    }
-
-    /// <summary>
     /// Test double that counts the staged completions and keeps the last staged row.
     /// </summary>
     private sealed class TrackingPersistenceStrategy : ITaskPersistenceStrategy
@@ -932,8 +786,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
 
         public bool CanHandle(TaskExecutionOrigin origin) => true;
 
-        public Task<InstanceTask> HandleCreationAsync(InstanceTask instanceTask, TaskTrigger taskTrigger, int order, bool skipLookup = false, CancellationToken cancellationToken = default)
-            => Task.FromResult(instanceTask);
 
         public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
         {
@@ -953,8 +805,6 @@ public sealed class TaskExecutionEngineTests : IDisposable
 
         public bool CanHandle(TaskExecutionOrigin origin) => true;
 
-        public Task<InstanceTask> HandleCreationAsync(InstanceTask instanceTask, TaskTrigger taskTrigger, int order, bool skipLookup = false, CancellationToken cancellationToken = default)
-            => Task.FromResult(instanceTask);
 
         public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
             => CompletedInstanceTask = instanceTask;

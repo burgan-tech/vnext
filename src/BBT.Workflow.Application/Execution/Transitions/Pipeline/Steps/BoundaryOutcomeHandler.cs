@@ -19,10 +19,10 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 /// - Abort/Unhandled without transition: Returns Fail so instance is marked Faulted
 /// </remarks>
 /// <remarks>
-/// <b>The caller persists what this records.</b> Every method here only mutates the aggregate; the
-/// step MUST save immediately afterwards. The pipeline's fault path reloads the instance in its own
-/// unit of work and skips its fallback incident only when the committed <c>HasActiveIncident</c>
-/// column says one exists — recording without saving is what made an abort produce two incidents.
+/// <b>Only the aggregate is changed here.</b> An incident recorded for an outcome that keeps the hop going
+/// (continue, reroute) is committed by the hop's flush. An outcome that fails the hop (abort, unhandled) discards
+/// the hop, and the pipeline's fault write takes the recorded incident from the failed hop onto the instance it
+/// faults — so one failure leaves one incident, with no save in between.
 /// </remarks>
 public static class BoundaryOutcomeHandler
 {

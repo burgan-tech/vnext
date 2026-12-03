@@ -16,7 +16,7 @@ namespace BBT.Workflow.Tasks.Coordinator;
 /// overwrite a <see cref="TaskEngineExecutionOptions.JournalTaskKey"/> the caller already set, the
 /// way FanOut sets its own "key#index" — has no way to be triggered through
 /// <see cref="TaskCoordinator"/>'s public API: the coordinator always builds its base options from
-/// <see cref="TaskEngineExecutionOptions.Default"/>/<see cref="TaskEngineExecutionOptions.FreshTransitionRecord"/>,
+/// <see cref="TaskEngineExecutionOptions.Default"/>,
 /// both of which carry a null <c>JournalTaskKey</c>. This test pins the rule at the layer that
 /// actually enforces it, as a defensive guarantee for any future caller that passes options with a
 /// key already set.
@@ -66,7 +66,7 @@ public sealed class TaskCoordinatorGroupEngineOptionsTests
         {
             OnExecuteTask.Create(1, WorkflowTaskFactory.CreateHttpTask("remote-task"), ScriptCode.FromNative(string.Empty)),
         };
-        var baseOptions = TaskEngineExecutionOptions.FreshTransitionRecord;
+        var baseOptions = TaskEngineExecutionOptions.Default with { ReportUnhandledFailureAsOutcome = true };
 
         var resolved = TaskCoordinator.ResolveGroupEngineOptions(groupTasks, baseOptions);
 
