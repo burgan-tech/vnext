@@ -31,7 +31,7 @@ behaviour or improve it without configuration:
    **Superseded (single-commit hop, phase 2):** the task journal is now written by the hop's flush, in
    the same synchronous transaction as the hop's state and data; `AsynchronousCommit` is no longer read
    (deprecation `config-workflow-execution-bookkeeping-asynchronous-commit`). Do not add the key to the
-   chart; drop it where it was added.
+   chart; drop it where it was added. Handoff: [single-commit-hop-task-data](single-commit-hop-task-data.md).
 
 Source of truth: `vnext-meta/unreleased/http-client-pool-and-terminal-lock-wait.json`,
 `instance-data-append-pipelining.json`, `bookkeeping-commits.json`; `docs/runtime/task-invocation-routing.md`.

@@ -13,6 +13,9 @@ status: pending
 
 ## What changed in the runtime
 
+> Updated by [single-commit-hop-task-data](single-commit-hop-task-data.md) (one data version per hop;
+> the task journal is written by the hop's flush).
+
 - **`functions/tasks` no longer lists a task while it is running.** The task journal row is written
   once, at completion, with its final `status` (`completed` | `faulted`), business status, payloads
   and timings. Rows with `waiting` / `busy` exist only for tasks journaled by older runtimes. Source of
