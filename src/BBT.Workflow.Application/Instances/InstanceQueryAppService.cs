@@ -155,6 +155,23 @@ public sealed class InstanceQueryAppService(
     {
         runtimeInfoProvider.Check(input.Domain);
 
+        // A latest-data read's ETag is computed from the instance row alone (InstanceGetFingerprint, the data term
+        // being its DataSequence), so an If-None-Match match is answered 304 from one projection: no data row, no
+        // aggregate, no extension run, no build. A pinned-version read keeps the body-hash ETag: an older-line write
+        // changes its body without moving the instance row.
+        var transaction = Activity.Current;
+        var isLatestRequest = InstanceDataVersionComparer.IsRequestingLatest(input.Version);
+        if (isLatestRequest && !string.IsNullOrEmpty(input.IfNoneMatch)
+            && await TryAnswerInstanceNotModifiedAsync(input, cancellationToken) is { } fastPath)
+        {
+            InstanceReadActivityHelper.SetReadOutcome(
+                transaction, InstanceReadKinds.Instance, InstanceReadActivityHelper.FastPathNotModified);
+            return fastPath;
+        }
+
+        InstanceReadActivityHelper.SetReadOutcome(
+            transaction, InstanceReadKinds.Instance, InstanceReadActivityHelper.FastPathBuild);
+
         using var read = InstanceReadActivityHelper.StartRead(InstanceReadKinds.Instance, // skipcq: CS-W1100 — held for its scope; disposing ends the read span
             input.Domain, input.Workflow);
 
@@ -166,7 +183,7 @@ public sealed class InstanceQueryAppService(
 
                     // Row security (vnext#1107) is decided before the body, extensions, ETag and 304: an instance
                     // the caller may not see answers exactly the missing-instance 404.
-                    if (await CheckGetRowSecurityAsync(input, instance, read, cancellationToken) is { } rowSecurityError)
+                    if (await CheckGetRowSecurityAsync(input, instance.Id, read, cancellationToken) is { } rowSecurityError)
                     {
                         return ConditionalResult<GetInstanceOutput>.Fail(rowSecurityError);
                     }
@@ -194,7 +211,10 @@ public sealed class InstanceQueryAppService(
                     response.Metadata.Incident = BuildIncidentInfo(instance, input.Domain, input.Workflow);
                     var entityEtag = instance.LatestData?.ETag ?? string.Empty;
                     response.EntityEtag = entityEtag;
-                    var representationEtag = representationEtagService.Generate(response);
+                    var representationEtag = (isLatestRequest
+                            ? await ComputeInstanceEtagAsync(input, InstanceGetFingerprint.FromInstance(instance), cancellationToken)
+                            : null)
+                        ?? representationEtagService.Generate(response);
 
                     if (!string.IsNullOrEmpty(input.IfNoneMatch) && representationEtag.MatchesIfNoneMatch(input.IfNoneMatch))
                     {
@@ -205,6 +225,41 @@ public sealed class InstanceQueryAppService(
                     return ConditionalResult<GetInstanceOutput>.Success(response);
                 },
                 onFailure: error => ConditionalResult<GetInstanceOutput>.Fail(error));
+    }
+
+    /// <summary>
+    /// The instance GET's 304 fast path: one instance-row projection, the fingerprint ETag, and — on a match — row
+    /// security before the 304 (it needs only the id). Null when the read must take the full path: no such instance
+    /// (the full path answers the 404), roles that did not resolve, or an ETag that does not match.
+    /// </summary>
+    private async Task<ConditionalResult<GetInstanceOutput>?> TryAnswerInstanceNotModifiedAsync(
+        GetInstanceInput input, CancellationToken cancellationToken)
+    {
+        var fingerprint = await instanceRepository.GetInstanceFingerprintAsync(input.Instance, cancellationToken);
+        if (fingerprint is null)
+            return null;
+
+        var etag = await ComputeInstanceEtagAsync(input, fingerprint, cancellationToken);
+        if (etag is null || !etag.MatchesIfNoneMatch(input.IfNoneMatch))
+            return null;
+
+        if (await CheckGetRowSecurityAsync(input, fingerprint.Id, read: null, cancellationToken) is { } rowSecurityError)
+            return ConditionalResult<GetInstanceOutput>.Fail(rowSecurityError);
+
+        logger.InstanceGetEtagNotModified(input.Instance);
+        return ConditionalResult<GetInstanceOutput>.NotModified();
+    }
+
+    /// <summary>
+    /// The latest-data GET ETag for <paramref name="fingerprint"/> under the caller's resolved roles (memoized for the
+    /// request, so the fast path and the full path resolve them once). Null when the roles did not resolve: the full
+    /// path then falls back to the body hash, and the fast path does not answer.
+    /// </summary>
+    private async Task<string?> ComputeInstanceEtagAsync(
+        GetInstanceInput input, InstanceGetFingerprint fingerprint, CancellationToken cancellationToken)
+    {
+        var roles = await callerRoleResolver.ResolveRolesAsync(input.Headers, cancellationToken);
+        return roles.IsSuccess ? dataFunctionCache.ComputeInstanceEtag(input, roles.Value, fingerprint) : null;
     }
 
     public async Task<Result<InstanceListWithGroupsResponse<GetInstanceOutput>>> GetInstanceListAsync(
@@ -507,7 +562,7 @@ public sealed class InstanceQueryAppService(
     /// and on its latest data, whatever <c>?version=</c> the body is read at.
     /// </summary>
     private async Task<Error?> CheckGetRowSecurityAsync(
-        GetInstanceInput input, Instance instance, Activity? read, CancellationToken ct)
+        GetInstanceInput input, Guid instanceId, Activity? read, CancellationToken ct)
     {
         if (rowSecurityService is null || !input.ApplyRowSecurity)
             return null;
@@ -531,9 +586,9 @@ public sealed class InstanceQueryAppService(
                 ?? (flowResult.IsSuccess ? WorkflowErrors.InstanceNotFound(input.Instance) : flowResult.Error),
             { Outcome: RowSecurityOutcome.NotConfigured or RowSecurityOutcome.Unrestricted } => null,
             { Outcome: RowSecurityOutcome.Filtered, Predicate: { } predicate }
-                when await instanceRepository.IsVisibleAsync(instance.Id, predicate, schemaContext, ct) => null,
+                when await instanceRepository.IsVisibleAsync(instanceId, predicate, schemaContext, ct) => null,
             // No rows, a false probe, or a Filtered decision without a predicate (never planned): fail closed.
-            _ => ExcludedOrDenied(decision, input, instance, read)
+            _ => ExcludedOrDenied(decision, input, instanceId, read)
         };
     }
 
@@ -543,12 +598,12 @@ public sealed class InstanceQueryAppService(
     /// logged; a no-rows decision keeps the <c>denied-*</c> tag the service wrote. Either way the answer is the
     /// missing-instance error.
     /// </summary>
-    private Error ExcludedOrDenied(RowSecurityDecision decision, GetInstanceInput input, Instance instance, Activity? read)
+    private Error ExcludedOrDenied(RowSecurityDecision decision, GetInstanceInput input, Guid instanceId, Activity? read)
     {
         if (decision.Outcome == RowSecurityOutcome.Filtered)
         {
             InstanceReadActivityHelper.SetRowSecurityExcluded(read ?? Activity.Current);
-            logger.RowSecurityInstanceExcluded(input.Domain, input.Workflow, instance.Id.ToString());
+            logger.RowSecurityInstanceExcluded(input.Domain, input.Workflow, instanceId.ToString());
         }
 
         return WorkflowErrors.InstanceNotFound(input.Instance);

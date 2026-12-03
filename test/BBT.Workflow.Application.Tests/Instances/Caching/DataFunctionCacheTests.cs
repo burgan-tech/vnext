@@ -352,4 +352,91 @@ public class DataFunctionCacheTests
         off.ComputeEtag(input, fingerprint).ShouldNotBe(on.ComputeEtag(input, fingerprint));
         off.BuildKey(input).ShouldStartWith("data-fn:v4-nomask:");
     }
+
+    // ── Instance GET ETag ────────────────────────────────────────────────────
+
+    private static GetInstanceInput CreateGetInput(string[]? extensions = null, string? language = null) => new()
+    {
+        Domain = TestDomain,
+        Workflow = TestWorkflow,
+        Instance = TestInstance,
+        Extensions = extensions,
+        Headers = language is null ? null : new Dictionary<string, string?> { ["Accept-Language"] = language }
+    };
+
+    private static InstanceGetFingerprint CreateGetFingerprint()
+    {
+        var instance = Instance.Create(Guid.Parse("8e5c3b02-4c1e-4a55-9e0b-0b8b3b1f6a11"), TestWorkflow, "1.0.0", "key-1");
+        instance.CreatedAt = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        return InstanceGetFingerprint.FromInstance(instance) with { DataSequence = 7 };
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_IsDeterministic_AndRolesOrderInsensitive()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+
+        var etag = sut.ComputeInstanceEtag(CreateGetInput(), ["b", "a"], fingerprint);
+
+        etag.Length.ShouldBe(32);
+        sut.ComputeInstanceEtag(CreateGetInput(), ["a", "b"], fingerprint with { Tags = [.. fingerprint.Tags] }).ShouldBe(etag);
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_ChangesWithEveryBodyTerm()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+        var input = CreateGetInput();
+        var baseline = sut.ComputeInstanceEtag(input, ["maker"], fingerprint);
+
+        InstanceGetFingerprint[] variants =
+        [
+            fingerprint with { DataSequence = 8 },
+            fingerprint with { DataSequence = null },
+            fingerprint with { HasActiveIncident = true },
+            fingerprint with { CurrentState = "review" },
+            fingerprint with { EffectiveState = "review" },
+            fingerprint with { Status = InstanceStatus.Busy },
+            fingerprint with { EffectiveStatus = InstanceStatus.Busy },
+            fingerprint with { CurrentStateType = Definitions.StateType.Intermediate },
+            fingerprint with { Stage = "s1" },
+            fingerprint with { ModifiedAt = new DateTime(2026, 1, 3, 0, 0, 0, DateTimeKind.Utc) },
+            fingerprint with { CompletedAt = new DateTime(2026, 1, 3, 0, 0, 0, DateTimeKind.Utc) },
+            fingerprint with { Duration = TimeSpan.FromSeconds(3) },
+            fingerprint with { ModifiedBy = "user-2" },
+            fingerprint with { Tags = ["t1"] },
+            fingerprint with { FlowVersion = "1.1.0" },
+            fingerprint with { Key = "key-2" }
+        ];
+
+        foreach (var variant in variants)
+            sut.ComputeInstanceEtag(input, ["maker"], variant).ShouldNotBe(baseline, variant.ToString());
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_ChangesWithTheCallerScope_AndTheMaskingSwitch()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+        var baseline = sut.ComputeInstanceEtag(CreateGetInput(), ["maker"], fingerprint);
+
+        sut.ComputeInstanceEtag(CreateGetInput(), ["checker"], fingerprint).ShouldNotBe(baseline);
+        sut.ComputeInstanceEtag(CreateGetInput(extensions: ["ext-a"]), ["maker"], fingerprint).ShouldNotBe(baseline);
+        sut.ComputeInstanceEtag(CreateGetInput(language: "tr-TR"), ["maker"], fingerprint).ShouldNotBe(baseline);
+        CreateSut(maskingEnabled: false).ComputeInstanceEtag(CreateGetInput(), ["maker"], fingerprint).ShouldNotBe(baseline);
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_DoesNotLetAFreeTextTermShiftIntoTheNext()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+
+        sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { CreatedBy = "a|b", CreatedByBehalfOf = "c" })
+            .ShouldNotBe(sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { CreatedBy = "a", CreatedByBehalfOf = "b|c" }));
+        sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { Tags = ["a,b"] })
+            .ShouldNotBe(sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { Tags = ["a", "b"] }));
+    }
 }

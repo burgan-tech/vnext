@@ -4729,6 +4729,14 @@ public static partial class WorkflowLogs
         this ILogger logger,
         string instance);
 
+    [LoggerMessage(
+        EventId = 20526,
+        Level = LogLevel.Debug,
+        Message = "Instance GET ETag unchanged for instance {Instance}; returning 304 from the instance-row projection")]
+    public static partial void InstanceGetEtagNotModified(
+        this ILogger logger,
+        string instance);
+
     /// <summary>
     /// Logs when an instance with an active SubFlow answered 304: the parent part of the composed
     /// ETag matched and the child's data function answered 304 to the child part.

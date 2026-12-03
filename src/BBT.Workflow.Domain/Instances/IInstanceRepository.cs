@@ -97,13 +97,21 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Projects the data-function validation fingerprint (latest data row's ETag + flow version)
-    /// for the instance matching the identifier (GUID or key) in a single projection query.
-    /// The latest ETag read is an index-only probe (<c>UX_InstancesData_Instance_IsLatest</c>
-    /// includes ETag). Identifier resolution mirrors <see cref="FindByIdentifierAsReadOnlyAsync"/>.
-    /// Returns null when no instance matches.
+    /// Projects the data-function validation fingerprint (the instance row's DataSequence + flow version)
+    /// for the instance matching the identifier (GUID or key) in a single projection query on
+    /// <c>Instances</c>; no data row is read. Identifier resolution mirrors
+    /// <see cref="FindByIdentifierAsReadOnlyAsync"/>. Returns null when no instance matches.
     /// </summary>
     Task<InstanceDataFingerprint?> GetDataFingerprintAsync(string identifier,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Projects every instance-row column the single instance GET body is built from
+    /// (<see cref="InstanceGetFingerprint"/>) in one query on <c>Instances</c>: no data row, no correlations.
+    /// Feeds the GET's 304 fast path. Identifier resolution mirrors <see cref="FindByIdentifierAsReadOnlyAsync"/>.
+    /// Returns null when no instance matches.
+    /// </summary>
+    Task<InstanceGetFingerprint?> GetInstanceFingerprintAsync(string identifier,
         CancellationToken cancellationToken = default);
 
     /// <summary>

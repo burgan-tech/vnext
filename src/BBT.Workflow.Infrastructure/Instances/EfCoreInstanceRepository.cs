@@ -1398,6 +1398,79 @@ public sealed class EfCoreInstanceRepository(
             i.EffectiveState,
             i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)));
 
+    /// <inheritdoc />
+    public async Task<InstanceGetFingerprint?> GetInstanceFingerprintAsync(
+        string identifier,
+        CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var compiled = CompiledFingerprintQueries.For(context);
+
+        if (Guid.TryParse(identifier, out var instanceId))
+        {
+            var byId = await compiled.GetById(context, instanceId, cancellationToken);
+            if (byId is not null)
+                return byId;
+        }
+
+        return await compiled.GetByKey(context, identifier, cancellationToken);
+    }
+
+    /// <summary>
+    /// Core instance-GET fingerprint projection over an instance queryable: the uncompiled twin of
+    /// <see cref="CompiledFingerprintQueries.GetById"/> / <see cref="CompiledFingerprintQueries.GetByKey"/>, run by the
+    /// integration tests. Both use <see cref="GetFingerprintProjection"/>, so they cannot diverge.
+    /// </summary>
+    internal static async Task<InstanceGetFingerprint?> QueryInstanceFingerprintAsync(
+        IQueryable<Instance> query,
+        string identifier,
+        CancellationToken cancellationToken)
+    {
+        if (Guid.TryParse(identifier, out var instanceId))
+        {
+            var byId = await query.Where(i => i.Id == instanceId).Select(GetFingerprintProjection)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (byId is not null)
+                return byId;
+        }
+
+        return await query.Where(i => i.Key == identifier).OrderByDescending(i => i.CreatedAt)
+            .Select(GetFingerprintProjection)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// The one projection behind the instance-GET fingerprint, term for term the values
+    /// <see cref="InstanceGetFingerprint.FromInstance"/> takes from a loaded aggregate.
+    /// </summary>
+    private static readonly System.Linq.Expressions.Expression<Func<Instance, InstanceGetFingerprint>> GetFingerprintProjection =
+        i => new InstanceGetFingerprint(
+            i.Id,
+            i.Key,
+            i.Flow,
+            i.FlowVersion,
+            i.Tags,
+            i.CurrentState,
+            i.EffectiveState,
+            i.Status,
+            i.EffectiveStatus,
+            i.Type,
+            i.EffectiveStateType,
+            i.EffectiveStateSubType,
+            i.CurrentStateType,
+            i.CurrentStateSubType,
+            i.Stage,
+            i.CompletedAt,
+            i.Duration,
+            i.CreatedAt,
+            i.ModifiedAt,
+            i.CreatedBy,
+            i.CreatedByBehalfOf,
+            i.ModifiedBy,
+            i.ModifiedByBehalfOf,
+            i.HasActiveIncident,
+            i.DataSequence);
+
     /// <summary>
     /// Compiled forms of the poll-path fingerprint queries. A compiled query skips the
     /// per-execution LINQ translation and query-cache lookup — worthwhile only here, on the
@@ -1470,6 +1543,23 @@ public sealed class EfCoreInstanceRepository(
                         i.HasActiveIncident,
                         i.LongPollAckToken != null,
                         i.DataSequence))
+                    .FirstOrDefault());
+
+        public readonly Func<WorkflowDbContext, Guid, CancellationToken, Task<InstanceGetFingerprint?>> GetById =
+            EF.CompileAsyncQuery((WorkflowDbContext context, Guid id, CancellationToken ct) =>
+                context.Set<Instance>()
+                    .AsNoTracking()
+                    .Where(i => i.Id == id)
+                    .Select(GetFingerprintProjection)
+                    .FirstOrDefault());
+
+        public readonly Func<WorkflowDbContext, string, CancellationToken, Task<InstanceGetFingerprint?>> GetByKey =
+            EF.CompileAsyncQuery((WorkflowDbContext context, string key, CancellationToken ct) =>
+                context.Set<Instance>()
+                    .AsNoTracking()
+                    .Where(i => i.Key == key)
+                    .OrderByDescending(i => i.CreatedAt)
+                    .Select(GetFingerprintProjection)
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, Guid, CancellationToken, Task<InstanceDataFingerprint?>> DataById =
