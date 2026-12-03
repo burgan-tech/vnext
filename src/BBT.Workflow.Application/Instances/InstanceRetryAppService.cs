@@ -271,9 +271,10 @@ public sealed class InstanceRetryAppService(
             return await RetryFaultedInstanceWithActiveSubFlowAsync(instance, instance.Subflow!, input, cancellationToken);
         }
 
-        // Standard path: Load workflow -> Find incomplete transition -> Unfault -> Execute
+        // Standard path: Load workflow -> Find incomplete transition -> Refuse a body that cannot be merged -> Unfault -> Execute
         return await LoadWorkflowAsync(input, instance, cancellationToken)
             .BindAsync(data => FindIncompleteTransitionAsync(data.Instance, data.Workflow, cancellationToken))
+            .BindAsync(data => Task.FromResult(RefuseNonObjectRetryBody(data, input)))
             .BindAsync(data => UnfaultAndPersistAsync(data, cancellationToken))
             .BindAsync(data => ExecuteRetryAsync(data, input, cancellationToken));
     }
@@ -329,6 +330,12 @@ public sealed class InstanceRetryAppService(
                 $"Instance {input.Instance} is not in faulted state. Current status: {instance.Status.Code}",
                 input.Instance));
         }
+
+        // A non-object body would be refused by the child's own retry — after the parent below is already unfaulted with
+        // its incident resolved. The parent cannot see whether the child's failed transition maps its body, so it refuses
+        // any non-object body here, before touching anything; a mapped child takes such a body by its own retry endpoint.
+        if (NonObjectBodyKind(input) is { } kind)
+            return Result<RetryInstanceOutput>.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
 
         // Child exists and is Faulted: unfault the parent — committed before the child retry runs,
         // exactly as before — then delegate exactly as the always-had-a-child path does.
@@ -729,6 +736,32 @@ public sealed class InstanceRetryAppService(
 
         return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Ok((instance, workflow, transition));
     }
+
+    /// <summary>
+    /// A retry body is merged into the instance data like any other hop's (the pipeline validates it, after the
+    /// unfault): a body that is not a JSON object, for a transition without a mapping, is refused HERE — before the
+    /// unfault commits and resolves the incidents — so the refusal leaves the instance Faulted and retryable instead of
+    /// unfaulted with nothing run (same rule and code as intake, <c>Instance:100058</c>).
+    /// </summary>
+    internal static Result<(Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition)> RefuseNonObjectRetryBody(
+        (Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition) data,
+        RetryInstanceInput input)
+    {
+        if (NonObjectBodyKind(input) is not { } kind
+            || data.Workflow.FindTransitionInState(data.Transition.TransitionId, data.Transition.FromState)?.HasDataMapping == true)
+        {
+            return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Ok(data);
+        }
+
+        return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
+    }
+
+    /// <summary>The JSON kind of a retry body that is not an object (array, string, number, boolean); null otherwise.</summary>
+    internal static System.Text.Json.JsonValueKind? NonObjectBodyKind(RetryInstanceInput input)
+        => input.Data?.Attributes is { ValueKind: not (System.Text.Json.JsonValueKind.Object
+                or System.Text.Json.JsonValueKind.Null or System.Text.Json.JsonValueKind.Undefined) } body
+            ? body.ValueKind
+            : null;
 
     /// <summary>
     /// Unfault the instance and persist the change.

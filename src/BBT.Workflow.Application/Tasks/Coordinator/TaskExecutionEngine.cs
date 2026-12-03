@@ -737,6 +737,40 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // own duration never holds a connection, a transaction or the instance row lock.
         var delta = options.SuppressDataApply ? null : MaterializeOutputDelta(response, taskTrigger, origin, context);
 
+        // Instance data stays a JSON object (InstanceDataWriteService refuses anything else). A JSON null output
+        // carries nothing to merge, and neither does a non-object body of a response that already failed: its own
+        // failure (status, category — what error boundaries key on) flows on to step 11 unchanged. Any other non-object
+        // output is this task's failure — recorded on its journal row and handed to its error boundary like a business
+        // failure — never a whole-document write.
+        if (delta is { JsonElement.ValueKind: JsonValueKind.Null or JsonValueKind.Undefined }
+            || (!response.IsSuccess && delta is { JsonElement.ValueKind: not JsonValueKind.Object }))
+            delta = null;
+        else if (delta is { JsonElement.ValueKind: not JsonValueKind.Object } refusedOutput)
+        {
+            var refusal = WorkflowErrors.TaskOutputNotAnObject(task.Key, refusedOutput.JsonElement.ValueKind);
+            await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
+                refusal.Message, cancellationToken);
+
+            var outputError = _errorFactory.CreateFromError(
+                refusal, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds)
+                with { StackTrace = failureTrace };
+            TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, outputError.ErrorMessage, taskTypeStr);
+
+            return Result<TasksExecutionResult>.Ok(new TasksExecutionResult
+            {
+                IsSuccess = false,
+                HasFailedTasks = true,
+                FailedTaskKeys = [task.Key],
+                FailedTask = onExecuteTask,
+                TaskError = outputError,
+                BoundaryAction = null, // resolved by the engine's boundary loop, as for a business failure
+                IsBusinessFailure = true,
+                ExecutedTasks = [],
+                TotalExecutionDurationMs = (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
+                Response = options.CaptureResponse ? response : null
+            });
+        }
+
         // Journal response: built only when it is persisted, and reusing the already-materialized
         // Data delta instead of serializing response.Data a second time.
         var responseJson = capturesJournal

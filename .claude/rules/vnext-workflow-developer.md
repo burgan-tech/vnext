@@ -365,6 +365,8 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 
 - Immutable, SemVer-versioned: task results → Patch, schema additions → Minor, breaking → Major.
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
+- Instance data is always a JSON object (`Instance:100058`): intake refuses a non-object body unless the transition maps
+  it, and every write path refuses a non-object output. Full guide: `docs/domain/instance-data-merge-concept.md`.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
 - `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; data is buffered
   (`InstanceDataBuffer`, outside the EF navigation) and flushed at Finish, SubFlow handoff or fault; a

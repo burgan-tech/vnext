@@ -60,6 +60,21 @@ is no replace mode, no per-transition opt-out, no schema-level flag
   stale `documents` array in any body silently deletes items a concurrent writer added.
   If two writers touch the same array, serialize them at the workflow level or model the
   collection as a keyed object.
+- **The body must be a JSON object.** Instance data is a JSON object, and a body is merged into
+  it key by key. A body that is an array, a string, a number or a boolean has no keys to merge, so
+  a transition or start **without a mapping** refuses it before admission with **400
+  `Instance:100058`** and nothing is touched (`TransitionValidationService`). Before this guard,
+  such a body replaced the whole document (`{"attributes": [1, 2, 3]}` left the instance with the
+  data `[1, 2, 3]`) or faulted the instance under a master schema. A top-level non-object body
+  sent without `x-vnext-payload-mode: raw` cannot be bound to the envelope and gets the same 400.
+  A transition with a mapping (script or declarative `output` block) still takes any JSON body: the
+  mapping builds the object that is written. Outputs follow the same rule: a task output (or its output
+  mapping) that is not an object fails that task — its error boundary decides, an unhandled one faults
+  the instance (`TaskExecutionEngine`; a response that already failed keeps its own failure); a
+  transition mapping that returns one fails the step; a start mapping fails the start with 400 (with
+  `history: none` it runs in the start hop and faults the instance). The write funnel keeps the
+  invariant for every writer (`InstanceDataWriteService` refuses a non-object delta), and a JSON `null`
+  output writes nothing. A retry with a non-object body is refused before the instance is unfaulted.
 
 A per-transition `bodyMode: merge | input-only` opt-out has been asked for and is an open
 design question — `input-only` interacts with the full-merge invariant above (every version
@@ -86,6 +101,9 @@ at a SubFlow handoff or on a fault) — one `InstancesData` row per instance wit
 ## Failure Modes
 
 - Invalid JSON schema input fails before unsafe data is persisted.
+- A non-object body for a transition, start or retry without a mapping is a 400 (`Instance:100058`);
+  a non-object task or mapping output fails that task or step with the same code. Instance data never
+  stops being a JSON object.
 - Duplicate version sequence is guarded by database uniqueness.
 - Out-of-order readers should use ETag or `VersionNo` rather than timestamps alone.
 - Scripts that mutate a copied `ScriptContext` must apply changes back to the live

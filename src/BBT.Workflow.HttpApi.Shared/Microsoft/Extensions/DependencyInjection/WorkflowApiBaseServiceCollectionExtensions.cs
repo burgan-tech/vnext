@@ -623,6 +623,8 @@ public static class WorkflowApiBaseServiceCollectionExtensions
             opt.Map(WorkflowErrorCodes.EncryptionKeyUnavailable, HttpStatusCode.ServiceUnavailable);
             opt.Map(WorkflowErrorCodes.EncryptionSchemaUnavailable, HttpStatusCode.ServiceUnavailable);
             opt.Map(WorkflowErrorCodes.EncryptedValueReserved, HttpStatusCode.BadRequest);
+            // A write that is not a JSON object (request body or mapping/task output): it would replace the whole document.
+            opt.Map(WorkflowErrorCodes.InstanceDataNotAnObject, HttpStatusCode.BadRequest);
             // x-storage file offload: binding failure is transient (503); a malformed node is the caller's error.
             opt.Map(WorkflowErrorCodes.FileStoreUnavailable, HttpStatusCode.ServiceUnavailable);
             // Rule-based selection that read the caller's roles while the role provider was down: transient.

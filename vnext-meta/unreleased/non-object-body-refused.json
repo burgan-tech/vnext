@@ -1,0 +1,20 @@
+{
+  "releaseNote": {
+    "summary": "A request body that is not a JSON object (array, string, number, boolean) no longer replaces an instance's whole data: it is refused with 400 Instance:100058 unless the transition has a mapping.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "non-object-body-refused",
+      "type": "behavior",
+      "component": "api",
+      "path": "PATCH …/instances/{instance}/transitions/{transitionKey}, POST …/instances/start, POST …/instances/{instance}/retry",
+      "since": "next",
+      "severity": "warning",
+      "title": "A non-object request body is refused instead of replacing the instance data",
+      "description": "Instance data is a JSON object that a request body is merged into key by key. A body that was an array, a string, a number or a boolean had no keys to merge and was stored as the whole document: a transition or start without a mapping that received {\"attributes\": [1, 2, 3]} (or [1, 2, 3] with x-vnext-payload-mode: raw) left the instance with the data [1, 2, 3] and every other field gone, or faulted the instance when the flow has a master schema. Such a body is now refused before admission with 400 Instance:100058 and nothing is touched; a retry with such a body is refused before the instance is unfaulted, so it stays Faulted and retryable (a parent retried for a faulted SubFlow child refuses any non-object body, since it cannot see the child's mapping). A top-level non-object body sent without x-vnext-payload-mode: raw answered 500 and now answers 400 with the same code. A transition with a mapping (a script or a declarative output block) still takes any JSON body. Outputs: a task output (or its output mapping) that is not an object now fails that task (its error boundary decides; an unhandled one faults the instance) instead of replacing the data; a transition mapping that returns one fails the step; a start mapping that returns one fails the start with 400 (with history: none it runs in the start hop and faults the instance); a failed task response keeps its own failure; a JSON null output writes nothing. Not breaking: the old behaviour destroyed the instance's data, so no valid client or flow depended on it. During a rolling deploy, an async transition accepted by an older pod before the upgrade was not shape-checked; if it carries a non-object body for an unmapped transition it now faults the instance at the data write instead of replacing the data.",
+      "action": "Clients: send the values inside an object. Flow authors: a transition that must take an array gets a mapping that builds the object it writes; a mapping or task output must return an object (check flows whose mappings return lists)."
+    }
+  ]
+}

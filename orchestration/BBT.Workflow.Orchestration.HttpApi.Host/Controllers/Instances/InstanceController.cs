@@ -162,6 +162,9 @@ public sealed class InstanceController(
         var httpContext = httpContextAccessor.HttpContext;
         var headers = httpContext?.Request.Headers ?? new HeaderDictionary();
 
+        if (UnbindableBody(headers, body) is { } refusedBody)
+            return InstanceResponseActionResultMapper.ToActionResult(Result<StartInstanceOutput>.Fail(refusedBody), HttpContext);
+
         CreateInstanceDto request;
         if (PayloadModeDetector.IsStandard(headers, body))
         {
@@ -200,6 +203,18 @@ public sealed class InstanceController(
         return InstanceResponseActionResultMapper.ToActionResult(
             result, HttpContext, async: (result.IsSuccess ? result.Value?.ExecutedAsync : null) ?? !sync);
     }
+
+    /// <summary>
+    /// A body that is not a JSON object and is read as a standard payload — no <c>x-vnext-payload-mode: raw</c> header
+    /// says it is free-form — cannot be bound to the envelope: an array or a scalar is neither <c>{ "attributes": … }</c>
+    /// nor business data. Answered as a 400 here instead of failing in the binder as a 500. A raw-mode non-object body
+    /// goes on to intake, where a transition without a mapping refuses it (it would replace the whole instance data).
+    /// </summary>
+    internal static Error? UnbindableBody(IHeaderDictionary headers, JsonElement? body)
+        => body is { ValueKind: not (JsonValueKind.Object or JsonValueKind.Null or JsonValueKind.Undefined) } element
+           && PayloadModeDetector.IsStandard(headers, body)
+            ? WorkflowErrors.RequestBodyNotAnObject(element.ValueKind)
+            : null;
 
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/sub/instances/start")]
@@ -843,6 +858,9 @@ public sealed class InstanceController(
     {
         var httpContext = httpContextAccessor.HttpContext;
         var headers = httpContext?.Request.Headers ?? new HeaderDictionary();
+
+        if (UnbindableBody(headers, body) is { } refusedBody)
+            return InstanceResponseActionResultMapper.ToActionResult(Result<TransitionOutput>.Fail(refusedBody), HttpContext);
 
         TransitionDataInput? data;
         if (body is null)

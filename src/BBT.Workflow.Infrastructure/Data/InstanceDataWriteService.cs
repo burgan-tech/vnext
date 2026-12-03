@@ -112,6 +112,13 @@ public sealed class InstanceDataWriteService(
         Definitions.Workflow? workflow,
         bool touchInstance)
     {
+        // Instance data is a JSON object every write is merged into key by key. A non-object delta (a mapping or task
+        // output that returned an array, a string, a number or a boolean) would be written as the whole document
+        // (JsonCanonicalizer's non-object branch, and the raw first row): refused before anything is read or locked.
+        // A JSON null carries nothing to merge — it is the empty object, the same as no output at all (a null never
+        // clears a key). Client bodies never get here: intake refuses them with the same code (TransitionValidationService).
+        delta = RequireObjectDelta(instance.Id, delta);
+
         // Before the gate: the master schema is loaded once (validation, x-encryption and x-storage all read it), and
         // the x-storage offload runs here — no binding I/O under the instance gate or the row lock, and the buffered
         // (history: none) path below never sees the bytes either.
@@ -134,6 +141,18 @@ public sealed class InstanceDataWriteService(
             instance, delta, versionStrategy, schema, cancellationToken,
             afterPersist: inSameTransaction, touchInstance: touchInstance);
     }
+
+    /// <summary>
+    /// The delta as an object: itself when it is one, the empty object for a JSON null, otherwise
+    /// <see cref="InstanceDataNotAnObjectException"/> (nothing is read, locked or written).
+    /// </summary>
+    internal static JsonData RequireObjectDelta(Guid instanceId, JsonData delta)
+        => delta.JsonElement.ValueKind switch
+        {
+            System.Text.Json.JsonValueKind.Object => delta,
+            System.Text.Json.JsonValueKind.Null or System.Text.Json.JsonValueKind.Undefined => JsonData.Empty,
+            var kind => throw new InstanceDataNotAnObjectException(instanceId, kind)
+        };
 
     /// <inheritdoc />
     public async Task<InstanceData?> FlushAsync(

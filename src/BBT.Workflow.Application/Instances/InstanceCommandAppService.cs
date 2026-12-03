@@ -28,6 +28,7 @@ using BBT.Workflow.Files;
 using BBT.Workflow.Headers;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Definitions.Timer;
+using BBT.Workflow.ExceptionHandling;
 using Dapr.Jobs.Models;
 using BBT.Workflow.Scripting;
 using BBT.Workflow.SubFlow;
@@ -468,21 +469,33 @@ public sealed class InstanceCommandAppService(
                 // output block's `user` is the starting caller.
                 actor: Shared.ExecutionActor.User,
                 cancellationToken: cancellationToken)
-            .TapAsync(async mappedData =>
+            .BindAsync(async mappedData =>
             {
                 // history: none (vnext#1006) writes no initial row: the start transition maps the same
                 // payload again in the pipeline, where the data is buffered until the single write.
                 if (mappedData != null && !data.Workflow.SuppressesHistory)
                 {
-                    await instanceDataWriteService.AppendAsync(
-                        data.Instance,
-                        new JsonData(mappedData),
-                        data.Workflow.StartTransition.VersionStrategy,
-                        cancellationToken,
-                        data.Workflow);
+                    try
+                    {
+                        await instanceDataWriteService.AppendAsync(
+                            data.Instance,
+                            new JsonData(mappedData),
+                            data.Workflow.StartTransition.VersionStrategy,
+                            cancellationToken,
+                            data.Workflow);
+                    }
+                    catch (InstanceDataNotAnObjectException refused)
+                    {
+                        // A start mapping that returned an array or a scalar: the start fails as a Result, like a
+                        // mapping failure, so every caller (a SubFlow start job included) gets a failed start, the
+                        // uncommitted creation rolls back, and nothing is written.
+                        return Result<(Definitions.Workflow, Instance)>.Fail(
+                            Error.Validation(refused.Code ?? WorkflowErrorCodes.InstanceDataNotAnObject, refused.Message));
+                    }
                 }
-            })
-            .MapAsync(_ => data);
+
+                return Result<(Definitions.Workflow, Instance)>.Ok(data);
+            });
     }
 
     /// <summary>

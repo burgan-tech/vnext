@@ -119,8 +119,10 @@ public static class JsonCanonicalizer
             }
             else
             {
-                // Unreached by the domain's real usage (PlanAppend always passes objects) — kept
-                // for defensiveness, mirrors legacy's raw (un-Expando'd) passthrough + sort-only.
+                // A non-object delta would become the whole document here. InstanceDataWriteService refuses one
+                // before it plans an append (RequireObjectDelta) and transition intake refuses a non-object body, so
+                // the write path no longer reaches this branch; kept for byte parity with legacy's raw
+                // (un-Expando'd) passthrough + sort-only.
                 WriteSortedRaw(writer, delta);
             }
         }
