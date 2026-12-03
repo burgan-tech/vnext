@@ -195,7 +195,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
         services.AddScoped<IWorkflowOutputMappingService, WorkflowOutputMappingService>();
         services.AddScoped<ISubflowOutputMappingService, SubflowOutputMappingService>();
         services.AddScoped<ISubItemTerminalGuard, SubItemTerminalGuard>();
-        // SubProcess pending-relation record (Workflow:SubProcess:PendingCorrelationTtlSeconds, default 120 s): a
+        // SubProcess pending-relation record (Workflow:SubProcess:PendingCorrelationTtlSeconds, default 210 s): a
         // terminal delivery that outruns the parent's commit is redelivered while the record lives.
         services.AddOptions<BBT.Workflow.SubFlow.PendingCorrelation.SubProcessOptions>()
             .BindConfiguration(BBT.Workflow.SubFlow.PendingCorrelation.SubProcessOptions.SectionName)

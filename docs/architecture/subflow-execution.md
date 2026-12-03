@@ -102,7 +102,7 @@ receiver (`SubflowStateService`) that finds no correlation row used to drop the 
 stayed open for good. So, before the start, the executor records the pending relation
 (`IPendingSubItemCorrelationStore`, record `PendingSubItemCorrelation`: parent id, child id, correlation id, type,
 parent state, child domain/flow/version) in the system cache (`IDistributedCacheService`, Redis in a deployment)
-for `Workflow:SubProcess:PendingCorrelationTtlSeconds` (default 120 s). Nothing removes it — its expiry does (one
+for `Workflow:SubProcess:PendingCorrelationTtlSeconds` (default 210 s). Nothing removes it — its expiry does (one
 `SET` per SubProcess start; a failed write is logged, 40143, and the start proceeds).
 
 | Correlation row | Pending record | Receiver |
@@ -116,11 +116,12 @@ for `Workflow:SubProcess:PendingCorrelationTtlSeconds` (default 120 s). Nothing 
 defaults (1 min, 5) the inbox attempts a delivery at t ≈ 0, 60, 180, 420 and 900 s after its first one (the fifth
 failure dead-letters); the post-commit relay tries once at ≈ 0 and only logs a failure. The record's age at an
 attempt is t + d, where d = time from the record write (just before the start) to the first delivery — the child's
-own run plus outbox/broker latency. With the default 120 s the attempts at ≈ 0 and ≈ 60 s are covered (while
-60 + d < 120); the one at ≈ 180 s finds no record and drops. So the guard covers a parent hop that commits within
-about one minute of the child's first terminal delivery. Covering the third attempt (≈ 180 s) needs a TTL above
-180 + d — about 210 s with a 30 s margin; the fourth (≈ 420 s) about 450 s. A TTL beyond ≈ 900 s turns a stray delivery
-into a dead letter instead of a drop. A parent that never commits (its hop was discarded) or a delivery for a
+own run plus outbox/broker latency. The default 210 s (user decision 2026-12-03) covers the attempts at ≈ 0, ≈ 60 and
+≈ 180 s while 180 + d < 210: the guard covers a parent hop that commits within about three minutes of the child's
+first terminal delivery. Still dropped: a delivery whose parent has not committed by the ≈ 180 s attempt (the next,
+≈ 420 s, finds the record expired), and any delivery whose d exceeds about 30 s at the third attempt (a child that
+ran long — by then its parent has normally committed). Covering the fourth attempt (≈ 420 s) would need about 450 s;
+a TTL beyond ≈ 900 s turns a stray delivery into a dead letter instead of a drop. A parent that never commits (its hop was discarded) or a delivery for a
 relation that never existed cannot loop: the record expires and the delivery is dropped. The `GET` runs only on a
 delivery that found no row.
 

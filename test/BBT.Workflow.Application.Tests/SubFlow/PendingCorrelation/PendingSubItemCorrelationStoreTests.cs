@@ -11,7 +11,7 @@ using Xunit;
 namespace BBT.Workflow.Application.Tests.SubFlow.PendingCorrelation;
 
 /// <summary>
-/// The pending-relation record lives for the configured time only (D5: 120 s by default, no cleanup call): its expiry
+/// The pending-relation record lives for the configured time only (D5: 210 s by default, no cleanup call): its expiry
 /// is what bounds the redelivery of a delivery that outran the parent's commit.
 /// </summary>
 public sealed class PendingSubItemCorrelationStoreTests
@@ -21,11 +21,11 @@ public sealed class PendingSubItemCorrelationStoreTests
     private readonly TimeProvider _time = new FixedTime(Now);
 
     [Fact]
-    public void TheDefaultTimeToLiveIs120Seconds()
-        => new SubProcessOptions().PendingCorrelationTtlSeconds.ShouldBe(120);
+    public void TheDefaultTimeToLiveIs210Seconds()
+        => new SubProcessOptions().PendingCorrelationTtlSeconds.ShouldBe(210);
 
     [Theory]
-    [InlineData(120)]
+    [InlineData(210)]
     [InlineData(30)]
     public async Task Record_WritesOneEntryThatExpiresAfterTheConfiguredTime(int ttlSeconds)
     {
@@ -51,7 +51,7 @@ public sealed class PendingSubItemCorrelationStoreTests
         var key = PendingSubItemCorrelationStore.KeyOf(parentId, subId);
         _cache.GetAsync<PendingSubItemCorrelation>(key, Arg.Any<CancellationToken>())
             .Returns(new PendingSubItemCorrelation(), (PendingSubItemCorrelation?)null);
-        var store = CreateStore(120);
+        var store = CreateStore(210);
 
         (await store.IsPendingAsync(parentId, subId)).ShouldBeTrue();
         (await store.IsPendingAsync(parentId, subId)).ShouldBeFalse(); // expired

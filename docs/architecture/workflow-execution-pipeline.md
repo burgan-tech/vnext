@@ -255,7 +255,9 @@ between the hop's flush and the stage commit leaves an active `InstanceJobs` row
 never fires and a long-poll pause has no fallback. That window ends at the stage commit exactly as before Phase 4
 (then the `InstanceJobs` row was even durable earlier, at step 90); nothing re-arms such a row today — the arming
 poller only arms existing `BackgroundJobs` rows, the stranded-Busy recovery runs only from a firing transition job.
-Closing it needs the scheduler row in the flush transaction (the outbox-atomicity decision) or a recovery probe. A reader of the hop's own unit of work that
+It closes with the outbox-atomicity work (decision 2026-12-03, option A: an Aether transactional section, so the
+scheduler row and the outbox rows commit in the hop's flush transaction); by the same decision no recovery sweep is
+added in the meantime. A reader of the hop's own unit of work that
 must count the hop's jobs before the flush — the terminal-cleanup probe of a Finish state that armed a timer —
 counts the staged rows too (`IInstanceJobRepository.AnyActiveExceptAsync`).
 
