@@ -304,7 +304,8 @@ into the flush — a failed hop's discard cannot undo them:
   change set at that point (a hop failing after it — Finish, Finalize — is partly written), and
   `CancelScheduledJobsStep` marks the source state's timers processed set-based (a hop failing after it rests in
   its source state with those timers gone);
-- the SubProcess correlation written by `SubProcessTaskExecutor`.
+- the SubProcess correlation written by `SubProcessTaskExecutor` (`autoSave` on the hop's DbContext: like the job row,
+  it saves the hop change set at that point);
 
 The outbox rows are **not** part of the flush: they live in `MessagingDbContext` (`sys_queues`), a
 different DbContext, and are still staged by `TransitionRunner` after the chain, in a commit of their own.
