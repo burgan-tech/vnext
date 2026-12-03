@@ -155,6 +155,9 @@ public sealed class HopCommitter(
     {
         var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
 
+        // Describes THIS flush only (a hop that writes no data must not inherit an earlier hop's verdict).
+        instance.DataBuffer?.RecordFlushHead(false);
+
         // A history: none stage writes its data once, at the end of the stage — not between its inline hops.
         var writesData = instance.DataBuffer is { HasPendingChanges: true }
                          && !(continuesInline && workflow.SuppressesHistory);

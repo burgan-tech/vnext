@@ -184,6 +184,7 @@ public class TransitionPipeline
         context.IsPreReserved = workflowContext.IsPreReserved;
         context.SubflowChainReserved = workflowContext.SubflowChainReserved;
         context.InitialDataPersisted = workflowContext.InitialDataPersisted;
+        context.HoldsContinuationClaim = workflowContext.HoldsContinuationClaim;
         // Exactly FileAdmission's skip condition (whatever the profile), taken while the instance is still as
         // the request found it: when it holds, context.Data is never swapped here, so the caller's sync response
         // reads no hop input (a workflow output block's `input` is null, never inline file bytes).
@@ -369,7 +370,8 @@ public class TransitionPipeline
     {
         var context = initialContext;
         var hop = 0;
-        var continuationClaimHeld = false;
+        // A gate winner handed over by IParkedGateRecheck arrives holding the claim; released below like our own.
+        var continuationClaimHeld = initialContext.HoldsContinuationClaim;
 
         try
         {
@@ -647,8 +649,63 @@ public class TransitionPipeline
                 context, _stateNotificationScheduler, _logger, cancellationToken);
         }
 
+        context.GateRecheck = DecideGateRecheck(context, hadNextTransition);
         return Result<TransitionExecutionContext>.Ok(context);
     }
+
+    /// <summary>
+    /// Whether the gate of the state this run rests in has to be looked at again once the run has committed
+    /// (<see cref="ParkedGateRecheck"/>). Costs nothing here: the runner makes the one read.
+    /// </summary>
+    /// <remarks>
+    /// Two sides, one rule — the writer that commits second rechecks:
+    /// <list type="bullet">
+    /// <item>The owner that PARKS the gate (Busy kept at a state with automatic transitions, none satisfied): its rule
+    /// ran on the data it held. If its flush merged onto a head that moved during the hop, or the head moves before
+    /// the recheck reads it, an updateData's data landed that the rule never saw.</item>
+    /// <item>A non-owning <c>updateData</c>: it evaluated the automatic transitions of the state it LOADED, but its
+    /// data write found the instance in another state (read under the row lock) — a chain moved it meanwhile. The gate
+    /// of that state never saw this updateData's data unless its own recheck catches it, so this side asks too.</item>
+    /// </list>
+    /// </remarks>
+    private static ParkedGateRecheck? DecideGateRecheck(TransitionExecutionContext context, bool hadNextTransition)
+    {
+        if (context.OwnsStatus)
+        {
+            var parked = !hadNextTransition
+                         && context.Instance.IsBusy
+                         && context.Instance.CurrentState is { } restState
+                         && HasRecheckableGate(context.Workflow, restState);
+            if (!parked)
+                return null;
+
+            var dataMoved = context.Instance.DataBuffer?.FlushedOntoMovedHead == true;
+            return new ParkedGateRecheck(
+                context.Instance.CurrentState!,
+                dataMoved ? null : context.Instance.LatestData?.ETag,
+                dataMoved,
+                RequestingTransitionKey: null);
+        }
+
+        if (context.IsUpdateDataTransition()
+            && context.Instance.StateAtLastDataWrite is { } persistedState
+            && !string.Equals(persistedState, context.Current?.Key, StringComparison.Ordinal)
+            && HasRecheckableGate(context.Workflow, persistedState))
+        {
+            return new ParkedGateRecheck(persistedState, null, DataMoved: true, context.TransitionKey);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A state whose parked Busy a recheck may take over: it has automatic transitions and is not an AiAgent state
+    /// (rule-less exits there must never fire without an in-hop decision).
+    /// </summary>
+    private static bool HasRecheckableGate(Definitions.Workflow workflow, string stateKey)
+        => workflow.States.FirstOrDefault(s => string.Equals(s.Key, stateKey, StringComparison.Ordinal)) is { } state
+           && state.StateType != Definitions.StateType.AiAgent
+           && state.AutoTransitions.Any();
 
     /// <summary>
     /// Runs the hop's flush and turns a failure into a <see cref="Result"/>: a flush that throws is a hop

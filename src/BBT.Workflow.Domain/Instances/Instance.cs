@@ -489,6 +489,28 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     public InstanceTaskJournal? TaskJournal => _taskJournal;
 
     /// <summary>
+    /// The <c>CurrentState</c> the instance row held when this aggregate's latest direct data write took the row lock
+    /// — read in the lock statement itself, so it is the committed state at the moment of the write, not the state
+    /// this aggregate was loaded in. Null until such a write. Outside the EF model. An <c>updateData</c> compares it
+    /// with the state it evaluated its automatic transitions in: different means a chain moved the instance during
+    /// the updateData, and the gate of the state it is actually in has to be rechecked.
+    /// </summary>
+    public string? StateAtLastDataWrite => _dataWriteNote.State;
+
+    /// <summary>
+    /// Records <see cref="StateAtLastDataWrite"/>; called by the data writer under the row lock. Shared with every
+    /// snapshot, so a write a task branch makes on its snapshot is seen by the aggregate that runs the hop.
+    /// </summary>
+    public void NoteStateAtDataWrite(string? currentState) => _dataWriteNote.State = currentState;
+
+    private DataWriteNote _dataWriteNote = new();
+
+    private sealed class DataWriteNote
+    {
+        public volatile string? State;
+    }
+
+    /// <summary>
     /// Switches this aggregate to buffered data appends; idempotent, so an inline follow-up hop keeps the buffer.
     /// The current latest row becomes the buffer's base.
     /// </summary>
@@ -740,6 +762,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         // Shared by reference: every branch appends against one in-memory head and stages into one journal.
         snapshot._dataBuffer = _dataBuffer;
         snapshot._taskJournal = _taskJournal;
+        snapshot._dataWriteNote = _dataWriteNote;
 
         return snapshot;
     }

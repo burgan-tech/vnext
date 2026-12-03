@@ -170,6 +170,19 @@ public sealed class InstanceDataBuffer
     };
 
     /// <summary>
+    /// True once a flush found the persisted head moved since the hop loaded its base (a concurrent
+    /// <c>updateData</c> or sub-item write) and merged the hop's delta on top of it: the content the hop's rules were
+    /// evaluated on is then older than what was written. Read at a parking rest to recheck the gate.
+    /// </summary>
+    public bool FlushedOntoMovedHead { get; private set; }
+
+    /// <summary>
+    /// Records whether this flush merged onto a head that moved during the hop (see <see cref="FlushedOntoMovedHead"/>).
+    /// Every hop flush sets it, so it always describes the latest flush, never an earlier hop of the chain.
+    /// </summary>
+    public void RecordFlushHead(bool moved) => FlushedOntoMovedHead = moved;
+
+    /// <summary>
     /// Rebases the buffer after a flush: <paramref name="persisted"/> (null when the flush wrote no row
     /// because nothing changed) becomes the base, and the pending state is cleared.
     /// </summary>

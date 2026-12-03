@@ -270,6 +270,42 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
     }
 
     /// <summary>
+    /// The parked-gate recheck reads two signals the data writer leaves behind under the row lock, at no extra command:
+    /// the hop's flush records that it merged onto a head that moved during the hop, and a direct append (updateData)
+    /// records the state the instance row was in at its write — the committed state, not the one it was loaded in.
+    /// </summary>
+    [Fact]
+    public async Task The_writer_records_a_moved_head_at_the_flush_and_the_committed_state_at_a_direct_append()
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var hop = await LoadHopInstanceAsync(db, instanceId);
+        await CreateWriter(db).AppendAsync(hop, new JsonData("""{"task":"done"}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+
+        // An updateData loaded in "draft"; a chain then commits "gate" before the updateData writes its data.
+        await using var other = CreateContext();
+        var updateData = await other.Instances.Include(i => i.DataList).SingleAsync(i => i.Id == instanceId);
+        await using (var chain = CreateContext())
+        {
+            await chain.Instances.Where(i => i.Id == instanceId)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.CurrentState, "gate"));
+        }
+        await CreateWriter(other).AppendAsync(updateData, new JsonData("""{"stamp":true}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+
+        updateData.CurrentState.ShouldBe("draft");
+        updateData.StateAtLastDataWrite.ShouldBe("gate");
+
+        await committer.CommitAsync(hop, Flow);
+        hop.DataBuffer!.FlushedOntoMovedHead.ShouldBeTrue();
+
+        // The next flush describes itself only: nothing moved under it.
+        await CreateWriter(db).AppendAsync(hop, new JsonData("""{"task":"again"}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        await committer.CommitAsync(hop, Flow);
+        hop.DataBuffer!.FlushedOntoMovedHead.ShouldBeFalse();
+    }
+
+    /// <summary>
     /// The row lock is held by the flush transaction: a concurrent updateData that arrives while the flush is
     /// open waits for its commit and then writes on top of the hop's version.
     /// </summary>
