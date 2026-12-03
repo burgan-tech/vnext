@@ -335,13 +335,13 @@ public sealed class TransitionExecutionContext
         //
         // The row may already be in the live list without being its head: when the live aggregate is tracked by the
         // context the snapshot's write used, EF relationship fixup adds the row to the list and nothing more — the
-        // previous head keeps IsLatest in memory and DataSequence still names it, so LatestData would stay on the data
-        // from before the task. A row newer than the live head (sequences only grow) is accepted then too.
+        // previous head keeps IsLatest in memory and DataSequence still names it. LatestData already resolves the newer
+        // row (highest-sequence IsLatest row); accepting it here also puts DataSequence and the in-memory IsLatest flags
+        // back in step. A row newer than the live head (sequences only grow) is accepted then too.
         var snapshotLatest = scriptInstance.LatestData;
         if (snapshotLatest is not null
             && (Instance.DataList.All(data => data.Id != snapshotLatest.Id)
-                || (snapshotLatest.Id != Instance.LatestData?.Id
-                    && snapshotLatest.Sequence > (Instance.DataSequence ?? 0))))
+                || snapshotLatest.Sequence > (Instance.DataSequence ?? 0)))
         {
             Instance.AcceptPersistedData(snapshotLatest.CreateSnapshot());
             Data = Instance.Data;

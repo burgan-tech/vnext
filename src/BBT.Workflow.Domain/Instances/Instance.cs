@@ -658,10 +658,20 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     }
 
     /// <summary>
-    /// _dataList append-only'dir (Add yalnız ctor/CreateSnapshot/AcceptPersistedData'da; Remove yok —
-    /// keşifle doğrulandı), bu yüzden liste SAYISI değişmediyse latest satır da değişmemiştir:
-    /// sıralama+Attributes maliyeti erişim başına değil, append başına ödenir.
+    /// The head row: the <c>IsLatest</c> row with the highest <see cref="InstanceData.Sequence"/>. Memoized per list
+    /// count and <see cref="DataSequence"/>: rows are only ever added (never removed), and every change of the head
+    /// either adds a row or moves <see cref="DataSequence"/>.
     /// </summary>
+    /// <remarks>
+    /// Rows reach the list through <see cref="AcceptPersistedData"/> AND, on a tracked aggregate, through EF: relationship
+    /// fixup when the write service attaches a row written through another aggregate (a script snapshot) sharing the
+    /// DbContext, and identity resolution when a tracked query re-reads the instance with its data. Those paths add the
+    /// row and nothing else — the previous head keeps <c>IsLatest</c> in memory and <see cref="DataSequence"/> still
+    /// names it. The highest sequence among the <c>IsLatest</c> rows is the head regardless: every row that takes
+    /// <c>IsLatest</c> is inserted with the instance's highest sequence + 1 under the row lock, and a row written below
+    /// the head never carries <c>IsLatest</c>. The comparer decides only when no row has a sequence (an older cached
+    /// shape, a hand-built test row).
+    /// </remarks>
     private InstanceData? LatestRowLocked()
     {
         if (_dataBuffer?.PendingRow is { } pending)
@@ -669,9 +679,14 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
 
         if (_dataMemoCount != _dataList.Count || _dataMemoSequence != DataSequence)
         {
-            // A single-instance read trusts the instance row: the head is the row DataSequence names. The comparer
-            // decides only for an aggregate built without the column (an older cached shape, a hand-built test row).
-            _latestRowMemo = (DataSequence is { } head ? _dataList.FirstOrDefault(d => d.IsLatest && d.Sequence == head) : null)
+            InstanceData? head = null;
+            foreach (var row in _dataList)
+            {
+                if (row.IsLatest && row.Sequence > (head?.Sequence ?? 0))
+                    head = row;
+            }
+
+            _latestRowMemo = head
                              ?? _dataList.OrderByDescending(x => x, InstanceDataVersionComparer.Instance).FirstOrDefault();
             _dataMemoCount = _dataList.Count;
             _dataMemoSequence = DataSequence;

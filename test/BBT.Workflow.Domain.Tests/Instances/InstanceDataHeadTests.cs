@@ -6,7 +6,7 @@ namespace BBT.Workflow.Instances;
 
 /// <summary>
 /// The numeric version parts the write service stores beside <c>Version</c>, and the aggregate trusting the instance
-/// row's <c>DataSequence</c> to name its head.
+/// row and the highest-sequence <c>IsLatest</c> row to name its head.
 /// </summary>
 public class InstanceDataHeadTests
 {
@@ -88,6 +88,30 @@ public class InstanceDataHeadTests
         instance.DataSequence.ShouldBe(2);
         (instance.DataMajor, instance.DataMinor, instance.DataPatch).ShouldBe((1, 0, 0));
         instance.LatestData.ShouldBeSameAs(head);
+    }
+
+    /// <summary>
+    /// A row EF puts into a tracked aggregate's list by itself (relationship fixup after the write service attached a row
+    /// written through a script snapshot, or identity resolution on a tracked re-query) arrives without
+    /// <c>AcceptPersistedData</c>: the previous head keeps <c>IsLatest</c> in memory and <c>DataSequence</c> still names it.
+    /// The head is the newer row all the same.
+    /// </summary>
+    [Fact]
+    public void LatestData_is_the_newest_latest_row_even_when_EF_attached_it_behind_DataSequence()
+    {
+        var instance = InstanceFactory.CreateDefault();
+        instance.AcceptPersistedData(
+            new InstanceData(Guid.NewGuid(), instance.Id, "1.2.0", new JsonData("{\"count\":2}"), true) { Sequence = 1 });
+        instance.LatestData.ShouldNotBeNull();
+        var attached = new InstanceData(Guid.NewGuid(), instance.Id, "1.2.1", new JsonData("{\"count\":3}"), true) { Sequence = 2 };
+
+        var list = (System.Collections.Generic.List<InstanceData>)typeof(Instance)
+            .GetField("_dataList", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(instance)!;
+        list.Add(attached);
+
+        instance.DataSequence.ShouldBe(1);
+        instance.LatestData.ShouldBeSameAs(attached);
     }
 
     [Fact]
