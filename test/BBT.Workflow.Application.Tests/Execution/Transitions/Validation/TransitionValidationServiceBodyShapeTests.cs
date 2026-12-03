@@ -31,6 +31,12 @@ namespace BBT.Workflow.Execution.Validation;
 /// </summary>
 public class TransitionValidationServiceBodyShapeTests
 {
+    private static readonly JsonSerializerOptions DefinitionOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    };
+
     private readonly ITransitionSpecification _policy = Substitute.For<ITransitionSpecification>();
     private readonly IJsonSchemaValidator _schemaValidator = Substitute.For<IJsonSchemaValidator>();
     private readonly ITransitionSchemaResolver _schemaResolver = Substitute.For<ITransitionSchemaResolver>();
@@ -113,7 +119,7 @@ public class TransitionValidationServiceBodyShapeTests
     {
         var transition = JsonSerializer.Deserialize<Transition>(
             """{ "key": "edit", "target": "state1", "triggerType": 0, "versionStrategy": "Patch", "output": { "set": { "count": "1" } } }""",
-            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+            DefinitionOptions)!;
         transition.HasDataMapping.ShouldBeTrue();
 
         (await _service.ValidateAsync(CreateContext("[1, 2, 3]", transition), CancellationToken.None)).IsSuccess.ShouldBeTrue();
@@ -206,11 +212,7 @@ public class TransitionValidationServiceBodyShapeTests
               "sharedTransitions": [], "extensions": [],
               "updateData": { "key": "update", "target": "$self", "triggerType": "Manual", "versionStrategy": "Minor", "labels": [] },
               "startTransition": {"key": "start", "from": null, "target": "state1", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null} }
-            """, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-        })!;
+            """, DefinitionOptions)!;
         workflow.SetReference(new Reference("test-workflow", "test-domain", "sys-flows", "1.0.0"));
         var context = CreateContext("[1, 2, 3]", workflow.UpdateData, workflow: workflow, transitionKey: "update");
         WithActiveSubFlow(context);
@@ -236,11 +238,7 @@ public class TransitionValidationServiceBodyShapeTests
               "states": [ { "key": "state1", "type": "P", "transitions": [] } ],
               "sharedTransitions": [], "extensions": [],
               "startTransition": {"key": "start", "from": null, "target": "state1", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null} }
-            """, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-        })!;
+            """, DefinitionOptions)!;
         workflow.SetReference(new Reference("test-workflow", "test-domain", "sys-flows", "1.0.0"));
         return workflow;
     }

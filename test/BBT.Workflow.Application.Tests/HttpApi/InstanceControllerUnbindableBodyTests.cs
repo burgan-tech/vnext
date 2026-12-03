@@ -17,7 +17,7 @@ public class InstanceControllerUnbindableBodyTests
 {
     private static JsonElement? Body(string json) => JsonDocument.Parse(json).RootElement;
 
-    private static IHeaderDictionary Headers(string? mode = null)
+    private static HeaderDictionary Headers(string? mode = null)
     {
         var headers = new HeaderDictionary();
         if (mode is not null)
