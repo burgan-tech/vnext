@@ -54,8 +54,9 @@ instance and the record (rest point: the guarded Busy release runs first). `upda
 funnel. **A failed hop is discarded** (`IHopCommitter.DiscardAsync`: change tracker cleared, buffer rolled back,
 directives' events/post-commit jobs dropped); the fault writes Faulted + ONE incident + the unfinished record +
 the hop's journal rows in its own transaction (`CommitFaultAsync`). A task step never saves; retry re-runs every
-task (no skip, no journal probe). Remaining mid-hop commits and the outbox gap:
-`docs/architecture/workflow-execution-pipeline.md` § Hop flush.
+task (no skip, no journal probe). A job row is staged, its enqueue deferred past the flush
+(`DeferJobArmUntilFlushed`); a SubProcess correlation goes on `HopDataView.RunningHopOf`. Never `autoSave` mid-hop.
+Step 39 and the outbox gap: `docs/architecture/workflow-execution-pipeline.md` § Hop flush.
 
 **Epilogue order is Auto → Schedule.** When Auto picked a winner (`Directives.NextTransition` set),
 `ScheduleTransitionsStep` arms no timer. Do not reintroduce "arm, then cancel on the next hop".
@@ -343,6 +344,8 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   `HasActiveCorrelationForSameState` read `S` only — correct, not narrow; do not widen them to `P`.
 - `S`: completion → output mapping → `ResumePipelineAsync` from `ClearBusyOnResumeStep` (79).
   `P`: correlation complete, no parent resume. On resume failure the correlation is reverted in a new UoW.
+- `P` row missing + pending record (TTL-only, no cleanup) → 503 redelivery, else drop:
+  `docs/architecture/subflow-execution.md#subprocess-pending-correlation`.
 - Runtime child start and descended retry force `sync=true` (the proxy forward uses the parent's mode, § Sync vs Async); all set `SuppressResponseEnrichment` (identity-only answer) —
   never read attributes off a sub-start or forward response. A sync one still carries
   `currentState`/`effectiveState`, copied from the pipeline's instance — never a reload (`docs/runtime/execution-type.md`).

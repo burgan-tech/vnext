@@ -89,8 +89,39 @@ deleting it is a separate change.
 **A SubProcess is started by its own task**: `SubProcessTask` (`TaskType.SubProcess = 14`). That
 executor starts the child and creates the correlation itself —
 `SubProcessTaskExecutor.CreateCorrelationAsync` builds an `InstanceCorrelation` stamped
-`SubFlowType.SubProcess` and calls `AddCorrelation` on the tracked parent. That is the only sanctioned
-path to a `P` relationship.
+`SubFlowType.SubProcess` and calls `AddCorrelation` — inside a transition hop on the running hop's aggregate
+(`HopDataView.RunningHopOf`), so the hop's flush writes it and a discarded hop leaves none; outside a hop (a
+function or extension task list) on the tracked parent, saved at once. That is the only sanctioned path to a `P`
+relationship.
+
+### SubProcess pending correlation
+
+The child is started — and may finish — before the parent's hop commits the correlation row. A terminal
+receiver (`SubflowCompletionService`, `SubflowFaultService`, `SubflowCancellationService`) or the sub-state
+receiver (`SubflowStateService`) that finds no correlation row used to drop the delivery, and the correlation then
+stayed open for good. So, before the start, the executor records the pending relation
+(`IPendingSubItemCorrelationStore`, record `PendingSubItemCorrelation`: parent id, child id, correlation id, type,
+parent state, child domain/flow/version) in the system cache (`IDistributedCacheService`, Redis in a deployment)
+for `Workflow:SubProcess:PendingCorrelationTtlSeconds` (default 120 s). Nothing removes it — its expiry does (one
+`SET` per SubProcess start; a failed write is logged, 40143, and the start proceeds).
+
+| Correlation row | Pending record | Receiver |
+| --- | --- | --- |
+| found | — | settles as before |
+| missing | present | `SubItemCorrelationPendingException` → 503 `Instance:100057`; the inbox redelivers (log 40142) |
+| missing | absent or expired | drops the delivery, as before |
+
+**Bounded.** Redelivery is paced by the Aether inbox (`RetryBaseDelay × 2^(n-1)`, `MaxRetryCount`; worker defaults
+1 min and 5); the primary post-commit relay only logs its failure. With the defaults a delivery that outran the
+commit is retried at about +1 min, when the row is normally there; one that still finds no row after the record
+expired is dropped, so neither a parent that never commits (its hop was discarded) nor a stray event loops. The
+`GET` runs only on a delivery that found no row.
+
+**Cross-domain.** The record is written and read on the PARENT's runtime: the executor runs in the parent's hop,
+and every sub-item event names the parent's domain and instance, so the receiver is the parent domain's
+Orchestration (relay or inbox). The child's runtime never touches it, and the key holds only the two instance ids.
+Every replica of the parent's runtime must share the cache (Redis); with a per-process cache a replica that did
+not start the child sees no record and drops the delivery, as before.
 
 **Correlation version**: `SubFlowVersion` on the correlation holds the child's RESOLVED version, taken
 from the `flowVersion` of the start response, not the authored reference (`1.0` or `latest`). An older

@@ -1,0 +1,58 @@
+---
+product: vnext-helm-charts
+milestone: v0.0.109
+status: pending
+---
+
+# Single-commit hop: SubProcess pending-correlation TTL — Handoff for vnext-helm-charts
+
+## Context
+
+- vNext PR: not opened yet (single-commit hop Phase 4, stacked on the Phase 3 PR)
+- Milestone: v0.0.109
+
+## What changed in the runtime
+
+A SubProcess task now records the relation it is about to create in the system cache (Redis) before it
+starts the child, so a child that finishes before its parent's transition commits is redelivered instead
+of dropped. The record lives for a configurable time and is never removed explicitly.
+
+New key: `Workflow:SubProcess:PendingCorrelationTtlSeconds` (env
+`Workflow__SubProcess__PendingCorrelationTtlSeconds`), integer seconds, default `120`, must be positive
+(startup fails otherwise). Read by the Orchestration host (writer: the SubProcess task; readers: the
+sub-item terminal and state-change receivers).
+
+Source of truth: `vnext-meta/unreleased/single-commit-hop-cross-request-guards.json` (feature
+`subProcessPendingCorrelationGuard`), `docs/architecture/subflow-execution.md` § SubProcess pending
+correlation.
+
+## What this product must do
+
+- Expose the key as an optional value for the Orchestration deployment (for example
+  `orchestration.subProcess.pendingCorrelationTtlSeconds`), rendered only when set; unset means the
+  runtime default `120`.
+- Document in `RESOURCE_TUNING.md`: keep it above the longest time a parent transition runs from a
+  SubProcess start to its commit; raising it lengthens how long a stray terminal delivery is redelivered
+  (bounded by the inbox retry budget, `Aether:Inbox:MaxRetryCount` / `RetryBaseDelay`).
+- The guard needs one cache shared by every Orchestration replica of a domain — the chart's default Redis
+  system cache. No change if the chart already wires Redis for the system cache.
+
+## Contract and examples
+
+```yaml
+orchestration:
+  env:
+    - name: Workflow__SubProcess__PendingCorrelationTtlSeconds
+      value: "120"
+```
+
+## Acceptance
+
+- `helm template` with the value unset renders no `Workflow__SubProcess__PendingCorrelationTtlSeconds`.
+- With the value set it renders the env var on the Orchestration container only.
+- `RESOURCE_TUNING.md` describes the key and its relation to the inbox retry settings.
+
+## Out of scope
+
+- Inbox retry settings themselves (unchanged).
+- Execution, Inbox and Outbox workers: they do not read the key.
