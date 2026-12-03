@@ -2,16 +2,16 @@ namespace BBT.Workflow.Instances;
 
 /// <summary>
 /// Lightweight projection of the columns that determine whether a cached data-function
-/// response is still valid: the latest data row's ETag (a new ULID on every latest-line
-/// data write) plus the bound flow version (a migration can change x-roles field filtering
-/// and extension definitions without a data write). Loaded via a single-row projection —
-/// the latest ETag read is an index-only probe on <c>UX_InstancesData_Instance_IsLatest</c>.
+/// response is still valid: the instance row's <c>DataSequence</c> (it moves on every write that
+/// moves the data head) plus the bound flow version (a migration can change x-roles field filtering
+/// and extension definitions without a data write). Loaded via a single-row projection of the
+/// <c>Instances</c> row — no <c>InstancesData</c> read.
 /// </summary>
 /// <param name="Id">Identifier of the instance row actually resolved for the requested identifier.
 /// Compared inside the ETag hash so a newer row reusing the same key invalidates cached answers.</param>
 /// <param name="Key">Instance business key.</param>
-/// <param name="LatestDataEtag">ETag of the IsLatest instance-data row; null when the instance
-/// has no data rows yet.</param>
+/// <param name="DataSequence">Sequence of the head data row (<c>Instances.DataSequence</c>); null
+/// when the instance has no data rows yet.</param>
 /// <param name="FlowVersion">Bound flow version.</param>
 /// <param name="EffectiveState">Externally exposed state column — the schema function's
 /// transition resolution is state-dependent (equals CurrentState when no active subflow).</param>
@@ -20,7 +20,7 @@ namespace BBT.Workflow.Instances;
 public sealed record InstanceDataFingerprint(
     Guid Id,
     string? Key,
-    string? LatestDataEtag,
+    long? DataSequence,
     string? FlowVersion,
     string? EffectiveState,
     bool HasActiveSubFlow)
@@ -32,7 +32,7 @@ public sealed record InstanceDataFingerprint(
     public static InstanceDataFingerprint FromInstance(Instance instance) =>
         new(instance.Id,
             instance.Key,
-            instance.LatestData?.ETag,
+            instance.DataSequence,
             instance.FlowVersion,
             instance.EffectiveState,
             instance.HasActiveSubFlow);

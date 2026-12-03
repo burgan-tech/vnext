@@ -14,7 +14,7 @@ namespace BBT.Workflow.Instances;
 /// is persisted IMMEDIATELY.</description></item>
 /// </list>
 /// Either way the row's whole identity is computed UNDER the per-instance database row lock from the authoritative
-/// head: <see cref="InstanceData.VersionNo"/> = head + 1, <see cref="InstanceData.Version"/> = head version + strategy,
+/// head: <see cref="InstanceData.Sequence"/> = the instance's highest sequence + 1, <see cref="InstanceData.Version"/> = head version + strategy,
 /// and the no-change dedup hash from the merged content.
 /// </summary>
 /// <remarks>

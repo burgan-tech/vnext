@@ -29,8 +29,8 @@ public class RoleGrantEvaluatorBenchmarks
     private static readonly MethodInfo AcceptPersistedData = typeof(Instance)
         .GetMethod("AcceptPersistedData", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-    private static readonly PropertyInfo VersionNo = typeof(InstanceData)
-        .GetProperty(nameof(InstanceData.VersionNo))!;
+    private static readonly PropertyInfo Sequence = typeof(InstanceData)
+        .GetProperty(nameof(InstanceData.Sequence))!;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -56,7 +56,7 @@ public class RoleGrantEvaluatorBenchmarks
         var row = (InstanceData)InstanceDataConstructor.Invoke([
             Guid.NewGuid(), _instance.Id, "1.0.0", new JsonData(PayloadFactory.Json(DataKb)), true
         ]);
-        VersionNo.SetValue(row, 1L);
+        Sequence.SetValue(row, 1L);
         AcceptPersistedData.Invoke(_instance, [row]);
 
         _transitions = new List<Transition>(Transitions);

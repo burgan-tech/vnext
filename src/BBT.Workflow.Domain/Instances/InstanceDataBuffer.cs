@@ -115,8 +115,8 @@ public sealed class InstanceDataBuffer
         {
             var row = new InstanceData(Guid.NewGuid(), instanceId, version, content, dataHash, isLatest: true)
             {
-                // Informational only: the persisted row's ordinal is assigned at flush.
-                VersionNo = (_pendingRow ?? _baseRow)?.VersionNo + 1 ?? 1
+                // Informational only: the persisted row's sequence is assigned at flush.
+                Sequence = (_pendingRow ?? _baseRow)?.Sequence + 1 ?? 1
             };
             _pendingRow = row;
             _accumulatedDelta = accumulatedDelta;

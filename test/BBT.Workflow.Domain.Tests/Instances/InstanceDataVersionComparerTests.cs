@@ -287,9 +287,9 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Fact]
-    public void Compare_ShouldCompareByVersionNo_WhenVersionsAreEqual()
+    public void Compare_ShouldCompareBySequence_WhenVersionsAreEqual()
     {
-        // Arrange — same version line, ascending VersionNo (write-service assignment order)
+        // Arrange — same version line, ascending Sequence (write-service assignment order)
         var instance = InstanceFactory.CreateDefault();
         var data1 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "1.0.0");
         var data2 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0");
@@ -302,14 +302,14 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Fact]
-    public void Compare_ShouldPrioritizeVersion_OverVersionNo()
+    public void Compare_ShouldPrioritizeVersion_OverSequence()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
-        // Version 2.0.0 written first (lowest VersionNo)
+        // Version 2.0.0 written first (lowest Sequence)
         var data1 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":1}"), "2.0.0");
 
-        // Version 1.0.0 rows written later (higher VersionNo)
+        // Version 1.0.0 rows written later (higher Sequence)
         instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":2}"), "1.0.0");
         instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":3}"), "1.0.0");
         var data4 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":4}"), "1.0.0");
@@ -333,14 +333,14 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
         // Act
         var sorted = list.OrderBy(x => x, _comparer).ToList();
 
-        // Assert - Sorted by version first, then by VersionNo within the same version
+        // Assert - Sorted by version first, then by Sequence within the same version
         Assert.Equal(
             new[] { v1First.Id, v1Second.Id, v1Third.Id, v2First.Id, v2Second.Id },
             sorted.Select(d => d.Id).ToArray());
     }
 
     [Fact]
-    public void Compare_WithDescending_ShouldRespectVersionAndVersionNo()
+    public void Compare_WithDescending_ShouldRespectVersionAndSequence()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
@@ -353,7 +353,7 @@ public class InstanceDataVersionComparerTests : DomainTestBase<DomainEntryPoint>
         // Act
         var sorted = list.OrderByDescending(x => x, _comparer).ToList();
 
-        // Assert - Descending: highest version first, highest VersionNo within same version
+        // Assert - Descending: highest version first, highest Sequence within same version
         Assert.Equal(
             new[] { v2Second.Id, v2First.Id, v1Second.Id, v1First.Id },
             sorted.Select(d => d.Id).ToArray());

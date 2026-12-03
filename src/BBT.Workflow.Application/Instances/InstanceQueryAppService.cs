@@ -1626,11 +1626,11 @@ public sealed class InstanceQueryAppService(
                     }
 
                     // Same fingerprint the fast path projects. Pinned-version requests hash the
-                    // RESOLVED row's ETag instead of the latest one (a write into that version line
-                    // creates a new row with a new ULID).
+                    // RESOLVED row's Sequence instead of the head's (a write into that version line
+                    // creates a new row with a new Sequence).
                     var responseFingerprint = isLatestRequest
                         ? InstanceDataFingerprint.FromInstance(instance)
-                        : new InstanceDataFingerprint(instance.Id, instance.Key, instanceData?.ETag,
+                        : new InstanceDataFingerprint(instance.Id, instance.Key, instanceData?.Sequence,
                             instance.FlowVersion, instance.EffectiveState, instance.HasActiveSubFlow);
 
                     // Two identities, two questions — see IDataFunctionCache. The representation

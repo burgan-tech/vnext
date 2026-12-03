@@ -142,9 +142,11 @@ public sealed class RegistryLatestDataQueryTests : IAsyncLifetime
         ctx.Entry(instance).Property(i => i.Status).CurrentValue = status;
 
         var enteredAt = createdAt;
+        var sequence = 0L;
         foreach (var (version, json, isLatest) in rows)
         {
-            var data = new InstanceData(Guid.NewGuid(), instance.Id, version, new JsonData(json), isLatest);
+            var data = new InstanceData(Guid.NewGuid(), instance.Id, version, new JsonData(json), isLatest)
+                { Sequence = ++sequence };
             enteredAt = enteredAt.AddSeconds(1);
             ctx.InstancesData.Add(data);
             ctx.Entry(data).Property(d => d.EnteredAt).CurrentValue = enteredAt;

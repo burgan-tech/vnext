@@ -90,8 +90,11 @@ public sealed class StateFunctionCache(
     /// the transition's view binding (#1266); before it, a transition outside an active subflow
     /// always answered <c>true</c> and a parent-added shared transition always <c>false</c>. The value
     /// comes from the flow version, so only the change in what the field means needed invalidating.
+    /// v16 added <see cref="InstanceStateFingerprint.DataSequence"/> to the material: the body's
+    /// <c>entityEtag</c> is the head data row's, and a data-only write left the cached body (and its
+    /// stale <c>entityEtag</c>) valid behind a 304.
     /// </remarks>
-    private const string ResponseShapeVersion = "v15";
+    private const string ResponseShapeVersion = "v16";
 
     private const string KeyPrefix = $"state-fn:{ResponseShapeVersion}:";
 
@@ -158,7 +161,9 @@ public sealed class StateFunctionCache(
             fingerprint.HasActiveIncident.ToString(),
             // The interaction block is present exactly while an ack token is armed. A resume clears
             // the token in a later commit than its status flip, so status alone cannot cover it.
-            fingerprint.IsAwaitingLongPollAck.ToString()
+            fingerprint.IsAwaitingLongPollAck.ToString(),
+            // The body carries the head row's entityEtag: a data-only write must invalidate it (v16).
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty
         ]);
 
         return Convert.ToHexStringLower(

@@ -1706,11 +1706,10 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Fact]
-    public void VersionNo_ShouldGrowPerVersionLine()
+    public void Sequence_ShouldFollowTheInstanceWriteOrder()
     {
-        // Arrange — VersionNo is line-scoped: a 1-based ordinal WITHIN one semantic Version
-        // string. A new version string starts its own line at 1; same-version rows continue
-        // their line regardless of what other lines did in between.
+        // Arrange — Sequence is the instance's write order, whatever the version string: a lower
+        // version written later still gets the next number.
         var instance = InstanceFactory.CreateDefault();
 
         // Act
@@ -1720,14 +1719,14 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
         var v1_2 = instance.SeedDataWithVersion(Guid.NewGuid(), JsonData.CreateFrom("{\"v\":4}"), "1.0.0");
 
         // Assert
-        Assert.Equal(1, v1_0.VersionNo);
-        Assert.Equal(2, v1_1.VersionNo);
-        Assert.Equal(1, v2_0.VersionNo);
-        Assert.Equal(3, v1_2.VersionNo);
+        Assert.Equal(1, v1_0.Sequence);
+        Assert.Equal(2, v1_1.Sequence);
+        Assert.Equal(3, v2_0.Sequence);
+        Assert.Equal(4, v1_2.Sequence);
     }
 
     [Fact]
-    public void GetVersionHistory_ShouldReturnAllEntriesForVersion_OrderedByVersionNo()
+    public void GetVersionHistory_ShouldReturnAllEntriesForVersion_OrderedBySequence()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();
@@ -1746,7 +1745,7 @@ public class InstanceTests : DomainTestBase<DomainEntryPoint>
     }
 
     [Fact]
-    public void GetLatestDataForVersion_ShouldReturnHighestVersionNo()
+    public void GetLatestDataForVersion_ShouldReturnHighestSequence()
     {
         // Arrange
         var instance = InstanceFactory.CreateDefault();

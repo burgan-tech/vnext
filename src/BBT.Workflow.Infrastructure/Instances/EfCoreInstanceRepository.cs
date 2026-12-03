@@ -49,8 +49,8 @@ public sealed class EfCoreInstanceRepository(
         // Default (legacy) load pulls the full InstanceData history. With latest-only loading
         // enabled (WorkflowExecution:LatestOnlyInstanceLoading), only the IsLatest row is
         // included: the full-merge model makes it self-sufficient for pipeline merges, script
-        // context and polling (it carries the complete state, the highest version and the
-        // highest VersionNo of its own version line). History-dependent callers must use
+        // context and polling (it carries the complete state and is the row Instances.DataSequence
+        // names). History-dependent callers must use
         // FindByIdentifierWithFullHistoryAsync / FindByIdentifierWithFullDataAsync — aggregates
         // materialized through the identifier finders are marked partially loaded and fail fast
         // on history reads. ChildCorrelations are always filtered to active-only.
@@ -1281,7 +1281,8 @@ public sealed class EfCoreInstanceRepository(
             i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
             i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
             i.HasActiveIncident,
-            i.LongPollAckToken != null));
+            i.LongPollAckToken != null,
+            i.DataSequence));
 
     /// <inheritdoc />
     public async Task<InstanceExecutionSnapshot?> GetExecutionSnapshotAsync(
@@ -1366,7 +1367,7 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// Core data-fingerprint projection over an instance queryable. Internal so integration tests
     /// can run the exact production query against a real database without composing the repository.
-    /// The latest-data ETag subquery is served index-only by UX_InstancesData_Instance_IsLatest.
+    /// The data term is the instance row's DataSequence: no InstancesData read.
     /// </summary>
     internal static async Task<InstanceDataFingerprint?> QueryDataFingerprintAsync(
         IQueryable<Instance> query,
@@ -1392,7 +1393,7 @@ public sealed class EfCoreInstanceRepository(
         query.Select(i => new InstanceDataFingerprint(
             i.Id,
             i.Key,
-            i.DataList.Where(d => d.IsLatest).Select(d => d.ETag).FirstOrDefault(),
+            i.DataSequence,
             i.FlowVersion,
             i.EffectiveState,
             i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)));
@@ -1444,7 +1445,8 @@ public sealed class EfCoreInstanceRepository(
                         i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
                         i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
                         i.HasActiveIncident,
-                        i.LongPollAckToken != null))
+                        i.LongPollAckToken != null,
+                        i.DataSequence))
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, string, CancellationToken, Task<InstanceStateFingerprint?>> StateByKey =
@@ -1466,7 +1468,8 @@ public sealed class EfCoreInstanceRepository(
                         i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
                         i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
                         i.HasActiveIncident,
-                        i.LongPollAckToken != null))
+                        i.LongPollAckToken != null,
+                        i.DataSequence))
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, Guid, CancellationToken, Task<InstanceDataFingerprint?>> DataById =
@@ -1477,7 +1480,7 @@ public sealed class EfCoreInstanceRepository(
                     .Select(i => new InstanceDataFingerprint(
                         i.Id,
                         i.Key,
-                        i.DataList.Where(d => d.IsLatest).Select(d => d.ETag).FirstOrDefault(),
+                        i.DataSequence,
                         i.FlowVersion,
                         i.EffectiveState,
                         i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)))
@@ -1492,7 +1495,7 @@ public sealed class EfCoreInstanceRepository(
                     .Select(i => new InstanceDataFingerprint(
                         i.Id,
                         i.Key,
-                        i.DataList.Where(d => d.IsLatest).Select(d => d.ETag).FirstOrDefault(),
+                        i.DataSequence,
                         i.FlowVersion,
                         i.EffectiveState,
                         i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)))
@@ -1626,7 +1629,7 @@ public sealed class EfCoreInstanceRepository(
         return await context.InstancesData
             .AsNoTracking()
             .Where(d => d.InstanceId == instanceId && d.Version == resolved)
-            .OrderByDescending(d => d.VersionNo)
+            .OrderByDescending(d => d.Sequence)
             .FirstOrDefaultAsync(cancellationToken);
     }
 
@@ -1671,7 +1674,7 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// Loads the one active data row of <paramref name="key"/> stored under exactly
     /// <paramref name="version"/>. Several rows can share a version string (each version line has its own
-    /// <c>VersionNo</c> sequence), so the highest ordinal wins — the most recent write of that version,
+    /// <c>Sequence</c>), so the highest sequence wins — the most recent write of that version,
     /// chosen the same way on every call.
     /// </summary>
     private async Task<InstanceAndDataModel?> FindActiveDataByExactVersionAsync(string key, string version,
@@ -1685,7 +1688,7 @@ public sealed class EfCoreInstanceRepository(
                 d => d.InstanceId,
                 (i, d) => new { Instance = i, Data = d })
             .Where(x => x.Data.Version == version)
-            .OrderByDescending(x => x.Data.VersionNo)
+            .OrderByDescending(x => x.Data.Sequence)
             .Select(x => new InstanceAndDataModel
             {
                 Instance = x.Instance,
@@ -1754,7 +1757,7 @@ public sealed class EfCoreInstanceRepository(
             .Where(d => newestInstanceId.Contains(d.InstanceId))
             .OrderByDescending(d => d.IsLatest)
             .ThenByDescending(d => d.EnteredAt)
-            .ThenByDescending(d => d.VersionNo)
+            .ThenByDescending(d => d.Sequence)
             .FirstOrDefaultAsync(cancellationToken);
     }
 

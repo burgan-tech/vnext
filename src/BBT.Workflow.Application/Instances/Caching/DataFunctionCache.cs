@@ -84,7 +84,7 @@ public sealed class DataFunctionCache(
         var material = string.Join('|',
             Generation,
             fingerprint.Id,
-            fingerprint.LatestDataEtag ?? string.Empty,
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             fingerprint.EffectiveState ?? string.Empty,
             fingerprint.FlowVersion ?? string.Empty,
             BuildCallerHash(input));
@@ -101,7 +101,7 @@ public sealed class DataFunctionCache(
         var material = string.Join('|',
             Generation,
             fingerprint.Id,
-            fingerprint.LatestDataEtag ?? string.Empty,
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             fingerprint.FlowVersion ?? string.Empty,
             BuildCallerHash(input));
 

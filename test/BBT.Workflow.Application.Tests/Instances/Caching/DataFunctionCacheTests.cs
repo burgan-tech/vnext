@@ -56,7 +56,7 @@ public class DataFunctionCacheTests
 
     private static InstanceDataFingerprint CreateFingerprint() =>
         new(Guid.Parse("22222222-2222-2222-2222-222222222222"), "test-key",
-            "01JD2G4YV0EXAMPLEULID0000A", "1.0.0", "review", HasActiveSubFlow: false);
+            41L, "1.0.0", "review", HasActiveSubFlow: false);
 
     [Fact]
     public void Options_Defaults_AreEnabledWith60SecondDefaultTtl()
@@ -99,14 +99,14 @@ public class DataFunctionCacheTests
         var baseline = sut.ComputeEtag(input, fingerprint);
 
         sut.ComputeEtag(input, fingerprint with { Id = Guid.NewGuid() }).ShouldNotBe(baseline);
-        sut.ComputeEtag(input, fingerprint with { LatestDataEtag = "01JD2G4YV0OTHERULID000000" }).ShouldNotBe(baseline);
+        sut.ComputeEtag(input, fingerprint with { DataSequence = 42L }).ShouldNotBe(baseline);
         sut.ComputeEtag(input, fingerprint with { FlowVersion = "2.0.0" }).ShouldNotBe(baseline);
         sut.ComputeEtag(input, fingerprint with { EffectiveState = "approved" }).ShouldNotBe(baseline);
     }
 
     /// <summary>
     /// The case the state component exists for: a transition that writes no instance data. The data
-    /// row is untouched, so <c>LatestDataEtag</c> is identical and every other component is equal —
+    /// row is untouched, so <c>DataSequence</c> is identical and every other component is equal —
     /// only the state moved. Without it in the material the two reads share an ETag and the second
     /// is answered 304, handing the caller the previous state's enrichment (observed in the field as
     /// a client replaying the previous state's nextTransition and being rejected).
@@ -120,7 +120,7 @@ public class DataFunctionCacheTests
         var afterHop = beforeHop with { EffectiveState = "approved" };
 
         // Same instance, same data row, same flow version, same caller — only the state differs.
-        afterHop.LatestDataEtag.ShouldBe(beforeHop.LatestDataEtag);
+        afterHop.DataSequence.ShouldBe(beforeHop.DataSequence);
 
         sut.ComputeEtag(input, afterHop).ShouldNotBe(sut.ComputeEtag(input, beforeHop));
     }
@@ -155,7 +155,7 @@ public class DataFunctionCacheTests
         var baseline = sut.ComputeDataEtag(input, fingerprint);
 
         sut.ComputeDataEtag(input, fingerprint with { Id = Guid.NewGuid() }).ShouldNotBe(baseline);
-        sut.ComputeDataEtag(input, fingerprint with { LatestDataEtag = "01JD2G4YV0OTHERULID000000" }).ShouldNotBe(baseline);
+        sut.ComputeDataEtag(input, fingerprint with { DataSequence = 42L }).ShouldNotBe(baseline);
         sut.ComputeDataEtag(input, fingerprint with { FlowVersion = "2.0.0" }).ShouldNotBe(baseline);
         sut.ComputeDataEtag(CreateInput(roles: ["admin"]), fingerprint).ShouldNotBe(baseline);
     }
@@ -333,7 +333,7 @@ public class DataFunctionCacheTests
         var fingerprint = CreateFingerprint();
         var v2 = sut.ComputeEtag(input, fingerprint);
         var callerHash = sut.BuildKey(input).Split(':')[^1];
-        var v1Material = string.Join('|', fingerprint.Id, fingerprint.LatestDataEtag, fingerprint.FlowVersion, callerHash);
+        var v1Material = string.Join('|', fingerprint.Id, fingerprint.DataSequence, fingerprint.FlowVersion, callerHash);
         var v1 = Convert.ToHexStringLower(
             System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(v1Material)))[..32];
 

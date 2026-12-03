@@ -172,7 +172,7 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
 
     /// <summary>
     /// The data row <see cref="Instance.FindData"/> would return for <paramref name="version"/> (resolved as in
-    /// <see cref="FindDataVersionAsync"/>; the highest <see cref="InstanceData.VersionNo"/> of that version),
+    /// <see cref="FindDataVersionAsync"/>; the highest <see cref="InstanceData.Sequence"/> of that version),
     /// loaded alone and no-tracking — one body, never the history. Returns <c>null</c> when nothing matches.
     /// </summary>
     Task<InstanceData?> FindDataByVersionAsync(Guid instanceId, string? version,

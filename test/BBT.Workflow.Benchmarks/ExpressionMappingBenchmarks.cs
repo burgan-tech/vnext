@@ -81,8 +81,8 @@ public class ExpressionMappingBenchmarks
     private static readonly MethodInfo AcceptPersistedData = typeof(Instance)
         .GetMethod("AcceptPersistedData", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-    private static readonly PropertyInfo VersionNo = typeof(InstanceData)
-        .GetProperty(nameof(InstanceData.VersionNo))!;
+    private static readonly PropertyInfo Sequence = typeof(InstanceData)
+        .GetProperty(nameof(InstanceData.Sequence))!;
 
     private ScriptContext _context = null!;
     private ScriptEngine _engine = null!;
@@ -107,7 +107,7 @@ public class ExpressionMappingBenchmarks
         var row = (InstanceData)InstanceDataConstructor.Invoke([
             Guid.NewGuid(), instance.Id, "1.0.0", new JsonData(json), true
         ]);
-        VersionNo.SetValue(row, 1L);
+        Sequence.SetValue(row, 1L);
         AcceptPersistedData.Invoke(instance, [row]);
         _context = new ScriptContext.Builder(NullLogger<ScriptContext>.Instance)
             .SetInstance(instance)
@@ -221,7 +221,7 @@ internal static class DeclarativeBench
             binder: null, [typeof(Guid), typeof(Guid), typeof(string), typeof(JsonData), typeof(bool)], modifiers: null)!;
     private static readonly MethodInfo Accept = typeof(Instance)
         .GetMethod("AcceptPersistedData", BindingFlags.Instance | BindingFlags.NonPublic)!;
-    private static readonly PropertyInfo VersionNoProp = typeof(InstanceData).GetProperty(nameof(InstanceData.VersionNo))!;
+    private static readonly PropertyInfo SequenceProp = typeof(InstanceData).GetProperty(nameof(InstanceData.Sequence))!;
 
     public static MappingBlock Block(string stampExpression = "now") => new(
         "$.body.customer", "$.customer",
@@ -235,7 +235,7 @@ internal static class DeclarativeBench
     {
         var instance = Instance.Create(Guid.NewGuid(), "bench-flow", "1.0.0", "bench-key");
         var row = (InstanceData)InstanceDataCtor.Invoke([Guid.NewGuid(), instance.Id, "1.0.0", new JsonData(json), true]);
-        VersionNoProp.SetValue(row, 1L);
+        SequenceProp.SetValue(row, 1L);
         Accept.Invoke(instance, [row]);
         var scriptContext = new ScriptContext.Builder(NullLogger<ScriptContext>.Instance)
             .SetInstance(instance)

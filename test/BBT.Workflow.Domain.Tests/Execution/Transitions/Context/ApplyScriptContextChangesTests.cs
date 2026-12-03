@@ -28,7 +28,7 @@ public class ApplyScriptContextChangesTests
         var persisted = new InstanceData(
             Guid.NewGuid(), live.Id, "1.2.2", new JsonData("{\"task\":\"result\"}"), true)
         {
-            VersionNo = 2
+            Sequence = 2
         };
         scriptContext.Instance!.AcceptPersistedData(persisted);
 
@@ -50,7 +50,7 @@ public class ApplyScriptContextChangesTests
         var live = CreateInstanceWithLatest("1.2.1");
         var scriptContext = CreateScriptContextSnapshot(live);
         var persisted = new InstanceData(Guid.NewGuid(), live.Id, "1.2.2",
-            new JsonData($$"""{"email":"{{token}}"}"""), "seeded", true) { VersionNo = 2 };
+            new JsonData($$"""{"email":"{{token}}"}"""), "seeded", true) { Sequence = 2 };
         scriptContext.Instance!.AcceptPersistedData(persisted);
 
         var context = CreateContext(live);
@@ -84,7 +84,7 @@ public class ApplyScriptContextChangesTests
         scriptContext.Instance!.AcceptPersistedData(new InstanceData(
             Guid.NewGuid(), live.Id, "1.2.2", new JsonData("{\"task\":1}"), true)
         {
-            VersionNo = 2
+            Sequence = 2
         });
 
         var context = CreateContext(live);
@@ -99,7 +99,7 @@ public class ApplyScriptContextChangesTests
         instance.AcceptPersistedData(new InstanceData(
             Guid.NewGuid(), instance.Id, version, new JsonData("{\"seed\":true}"), true)
         {
-            VersionNo = 1
+            Sequence = 1
         });
         return instance;
     }

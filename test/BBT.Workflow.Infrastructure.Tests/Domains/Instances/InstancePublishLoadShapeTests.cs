@@ -194,7 +194,7 @@ public sealed class InstancePublishLoadShapeTests : IAsyncLifetime
 
         row.ShouldNotBeNull();
         row!.Version.ShouldBe("1.1.0");
-        row.VersionNo.ShouldBe(2); // the highest VersionNo of the line, as FindData picks
+        row.Sequence.ShouldBe(3); // the later write of the line, as FindData picks
         row.Data.Json.ShouldContain("1.1.0#2");
         ctx.Entry(row).State.ShouldBe(EntityState.Detached);
         recorder.Commands.Count.ShouldBe(2); // version strings, then the one row
@@ -204,8 +204,8 @@ public sealed class InstancePublishLoadShapeTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// One instance with one open correlation and four data rows: 1.0.0, 1.1.0 (VersionNo 1 and 2) and
-    /// 1.2.0 (latest).
+    /// One instance with one open correlation and four data rows: 1.0.0, 1.1.0 (written twice, bodies #1 and #2)
+    /// and 1.2.0 (latest), in write order (Sequence 1..4).
     /// </summary>
     private async Task<Instance> SeedAsync(string key, string[]? versions = null)
     {
@@ -221,7 +221,7 @@ public sealed class InstancePublishLoadShapeTests : IAsyncLifetime
             var body = $"{{\"v\":\"{version}#{no}\"}}";
             instance.AcceptPersistedData(
                 new InstanceData(Guid.NewGuid(), instance.Id, version, new JsonData(body), i == rows.Count - 1)
-                    { VersionNo = no });
+                    { Sequence = i + 1 });
         }
 
         instance.AddCorrelation(InstanceCorrelation.Create(

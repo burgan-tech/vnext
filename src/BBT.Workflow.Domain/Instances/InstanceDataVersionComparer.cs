@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 namespace BBT.Workflow.Instances;
 
 /// <summary>
-/// Compares InstanceData first by semantic version, then by history sequence for entries with the same version.
+/// Compares InstanceData first by semantic version, then by write order (<see cref="InstanceData.Sequence"/>) for entries with the same version.
 /// Supports both simple versions (1.0.0) and extended format (MAJOR.MINOR.PATCH[-PRERELEASE]-pkg.PKG_VERSION+PKG_NAME).
 /// </summary>
 /// <remarks>
@@ -62,12 +62,11 @@ public partial class InstanceDataVersionComparer : IComparer<InstanceData>
         // First compare by version
         var versionComparison = CompareVersionStrings(x.Version, y.Version);
 
-        // If versions are equal, compare by VersionNo — the line-scoped ordinal the write
-        // service assigns under the row lock (1-based within one Version string). Every
-        // persisted row carries one; rows without an identity no longer exist.
+        // If versions are equal, the later write wins: Sequence is the per-instance write order the
+        // write service assigns under the row lock. Every persisted row carries one.
         if (versionComparison == 0)
         {
-            return x.VersionNo.CompareTo(y.VersionNo);
+            return x.Sequence.CompareTo(y.Sequence);
         }
 
         return versionComparison;

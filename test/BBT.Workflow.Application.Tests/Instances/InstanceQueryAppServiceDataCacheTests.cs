@@ -418,7 +418,7 @@ public class InstanceQueryAppServiceDataCacheTests : IDisposable
         var instance = CreateInstanceWithoutData();
         SetupFullPathMocks(instance);
         EnableCache();
-        SetupFingerprint(instance.Id, latestDataEtag: null);
+        SetupFingerprint(instance.Id, dataSequence: null);
 
         var result = await _service.GetInstanceDataAsync(CreateInput(instance.Id.ToString()), CancellationToken.None);
 
@@ -825,10 +825,10 @@ public class InstanceQueryAppServiceDataCacheTests : IDisposable
     }
 
     private void SetupFingerprint(
-        Guid instanceId, string? latestDataEtag = "01JD2G4YV0EXAMPLEULID0000A", bool hasActiveSubFlow = false) =>
+        Guid instanceId, long? dataSequence = null, bool hasActiveSubFlow = false) =>
         _instanceRepository
             .GetDataFingerprintAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
-            .Returns(new InstanceDataFingerprint(instanceId, "test-key", latestDataEtag, TestVersion, "review", hasActiveSubFlow));
+            .Returns(new InstanceDataFingerprint(instanceId, "test-key", dataSequence, TestVersion, "review", hasActiveSubFlow));
 
     private void SetupCachedEntry(out Caching.DataFunctionCacheEntry entry, string etag = "data-etag-current")
     {

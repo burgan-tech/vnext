@@ -26,8 +26,8 @@ public class ParallelBranchWithInstanceBenchmarks
     private static readonly MethodInfo AcceptPersistedData = typeof(Instance)
         .GetMethod("AcceptPersistedData", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-    private static readonly PropertyInfo VersionNo = typeof(InstanceData)
-        .GetProperty(nameof(InstanceData.VersionNo))!;
+    private static readonly PropertyInfo Sequence = typeof(InstanceData)
+        .GetProperty(nameof(InstanceData.Sequence))!;
 
     private ScriptContext _context = null!;
 
@@ -53,7 +53,7 @@ public class ParallelBranchWithInstanceBenchmarks
                 new JsonData(payloadJson),
                 true
             ]);
-            VersionNo.SetValue(row, 1L);
+            Sequence.SetValue(row, 1L);
             AcceptPersistedData.Invoke(instance, [row]);
         }
 

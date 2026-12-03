@@ -446,11 +446,11 @@ public static partial class WorkflowLogs
     [LoggerMessage(
         EventId = 10143,
         Level = LogLevel.Debug,
-        Message = "Stale latest InstanceData row demoted for instance {InstanceId} before inserting VersionNo {VersionNo}")]
+        Message = "Stale latest InstanceData row demoted for instance {InstanceId} before inserting Sequence {Sequence}")]
     public static partial void InstanceDataStaleLatestDemoted(
         this ILogger logger,
         Guid instanceId,
-        long versionNo);
+        long sequence);
 
     /// <summary>
     /// Logs when an InstanceData write statement was cancelled by statement_timeout.

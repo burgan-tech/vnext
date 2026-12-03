@@ -1192,7 +1192,7 @@ public class TransitionPipelineTests
 
         result.IsSuccess.ShouldBeTrue();
         context.GateRecheck.ShouldBe(new ParkedGateRecheck(
-            "gate", context.Instance.LatestData?.ETag, DataMoved: false, RequestingTransitionKey: null));
+            "gate", context.Instance.DataSequence, DataMoved: false, RequestingTransitionKey: null));
     }
 
     [Fact]
