@@ -11,6 +11,43 @@ namespace BBT.Workflow.Instances;
 public class InstanceDataHeadTests
 {
     [Theory]
+    [InlineData("1.0.0-pkg.1.17.0+account", 1, 0, 0)]
+    [InlineData("3.1.4+build.7", 3, 1, 4)]
+    [InlineData("01.2", 1, 2, null)]
+    [InlineData("1.20", 1, 20, null)]
+    [InlineData("12", 12, null, null)]
+    public void Candidates_require_the_numbers_the_request_names(string requested, int major, int? minor, int? patch) =>
+        InstanceDataVersionNumbers.CandidatesFor(requested)
+            .ShouldBe(new InstanceDataVersionCandidates(major, minor, patch));
+
+    [Fact]
+    public void Candidates_of_an_artifact_add_its_package_fallback()
+    {
+        var candidates = InstanceDataVersionNumbers.CandidatesFor("00.01.417");
+
+        candidates.ShouldBe(new InstanceDataVersionCandidates(0, 1, 417, @"-pkg\.0*0\.0*1\.0*417"));
+        System.Text.RegularExpressions.Regex.IsMatch("1.0.0-pkg.00.01.417+onboarding", candidates.PackagePattern!).ShouldBeTrue();
+        System.Text.RegularExpressions.Regex.IsMatch("1.0.0-pkg.0.1.418", candidates.PackagePattern!).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("draft")]
+    [InlineData("v1.0.0")]
+    [InlineData("1.0.0.4")]
+    public void Candidates_of_a_request_without_numbers_are_the_rows_without_numbers(string requested) =>
+        InstanceDataVersionNumbers.CandidatesFor(requested).ShouldBe(InstanceDataVersionCandidates.UnnumberedOnly);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("latest")]
+    [InlineData("1234567890.0.0")]
+    [InlineData("1234567890.0.0-pkg.1.0.0")]
+    [InlineData("1234567890.1")]
+    [InlineData("1234567890")]
+    public void Candidates_are_every_row_when_the_numbers_cannot_decide(string? requested) =>
+        InstanceDataVersionNumbers.CandidatesFor(requested).ShouldBe(InstanceDataVersionCandidates.All);
+
+    [Theory]
     [InlineData("1.0.0", 1, 0, 0)]
     [InlineData("10.20.30", 10, 20, 30)]
     [InlineData("1.2.3-alpha.1", 1, 2, 3)]

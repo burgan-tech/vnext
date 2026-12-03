@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -167,14 +168,14 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
         await _instanceRepository.Received(1)
             .FindByIdentifierAsReadOnlyAsync(instance.Id.ToString(), Arg.Any<CancellationToken>());
         await _instanceRepository.DidNotReceive()
-            .FindByIdentifierWithFullHistoryAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+            .FindDataByVersionAsync(Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task GetInstanceAsync_WithSpecificVersion_UsesFullHistoryPath()
+    public async Task GetInstanceAsync_WithSpecificVersion_ReadsThatVersionsRowAlone()
     {
         var instance = CreateInstanceWithMultipleVersions();
-        SetupFullHistoryMock(instance);
+        SetupPinnedVersionMock(instance);
         SetupFlowMock(instance);
 
         var input = new GetInstanceInput
@@ -188,11 +189,11 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
         var result = await _service.GetInstanceAsync(input, CancellationToken.None);
 
         result.Result.IsSuccess.ShouldBeTrue();
-        result.Result.Value!.Attributes.ShouldNotBeNull();
+        System.Text.Json.JsonSerializer.Serialize(result.Result.Value!.Attributes).ShouldContain("older-value");
         await _instanceRepository.Received(1)
-            .FindByIdentifierWithFullHistoryAsync(instance.Id.ToString(), Arg.Any<CancellationToken>());
-        await _instanceRepository.DidNotReceive()
-            .FindByIdentifierAsReadOnlyAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+            .FindByIdentifierAsReadOnlyAsync(instance.Id.ToString(), Arg.Any<CancellationToken>());
+        await _instanceRepository.Received(1)
+            .FindDataByVersionAsync(instance.Id, OlderVersion, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -216,14 +217,14 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
         await _instanceRepository.Received(1)
             .FindByIdentifierAsReadOnlyAsync(instance.Id.ToString(), Arg.Any<CancellationToken>());
         await _instanceRepository.DidNotReceive()
-            .FindByIdentifierWithFullHistoryAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+            .FindDataByVersionAsync(Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task GetInstanceDataAsync_WithSpecificVersion_UsesFullHistoryPath()
+    public async Task GetInstanceDataAsync_WithSpecificVersion_ReadsThatVersionsRowAlone()
     {
         var instance = CreateInstanceWithMultipleVersions();
-        SetupFullHistoryMock(instance);
+        SetupPinnedVersionMock(instance);
         SetupFlowMock(instance);
 
         var input = new GetInstanceDataInput
@@ -237,9 +238,9 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
         var result = await _service.GetInstanceDataAsync(input, CancellationToken.None);
 
         result.Result.IsSuccess.ShouldBeTrue();
-        result.Result.Value!.Data.ShouldNotBeNull();
+        System.Text.Json.JsonSerializer.Serialize(result.Result.Value!.Data).ShouldContain("older-value");
         await _instanceRepository.Received(1)
-            .FindByIdentifierWithFullHistoryAsync(instance.Id.ToString(), Arg.Any<CancellationToken>());
+            .FindDataByVersionAsync(instance.Id, OlderVersion, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -263,7 +264,7 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
         await _instanceRepository.Received(1)
             .FindByIdentifierAsReadOnlyAsync(instance.Id.ToString(), Arg.Any<CancellationToken>());
         await _instanceRepository.DidNotReceive()
-            .FindByIdentifierWithFullHistoryAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+            .FindDataByVersionAsync(Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
@@ -303,11 +304,13 @@ public class InstanceQueryAppServiceVersionTests : IDisposable
             .Returns(instance);
     }
 
-    private void SetupFullHistoryMock(Instance instance)
+    /// <summary>A pinned read loads the instance latest-only and reads the requested version's row alone.</summary>
+    private void SetupPinnedVersionMock(Instance instance)
     {
+        SetupReadOnlyMock(instance);
         _instanceRepository
-            .FindByIdentifierWithFullHistoryAsync(instance.Id.ToString(), Arg.Any<CancellationToken>())
-            .Returns(instance);
+            .FindDataByVersionAsync(instance.Id, OlderVersion, Arg.Any<CancellationToken>())
+            .Returns(instance.DataList.Single(d => d.Version == OlderVersion));
     }
 
     private void SetupFlowMock(Instance instance)

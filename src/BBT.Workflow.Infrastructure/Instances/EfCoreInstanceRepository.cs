@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using BBT.Workflow.Logging;
 using System.Text;
 using BBT.Workflow.ExceptionHandling;
@@ -51,7 +52,7 @@ public sealed class EfCoreInstanceRepository(
         // included: the full-merge model makes it self-sufficient for pipeline merges, script
         // context and polling (it carries the complete state and is the row Instances.DataSequence
         // names). History-dependent callers must use
-        // FindByIdentifierWithFullHistoryAsync / FindByIdentifierWithFullDataAsync — aggregates
+        // FindDataByVersionAsync / FindByIdentifierWithFullDataAsync — aggregates
         // materialized through the identifier finders are marked partially loaded and fail fast
         // on history reads. ChildCorrelations are always filtered to active-only.
         var query = await base.WithDetailsAsync();
@@ -1593,39 +1594,6 @@ public sealed class EfCoreInstanceRepository(
     }
 
     /// <inheritdoc />
-    public async Task<Instance?> FindByIdentifierWithFullHistoryAsync(string identifier,
-        CancellationToken cancellationToken = default)
-    {
-        // Read-only query for history enumeration. Uses AsNoTracking since the caller
-        // only reads; WithDetailsAsync is not used here to keep the query detached.
-        var dbSet = await GetDbSetAsync();
-        var query = dbSet
-            .Include(i => i.DataList)
-            .Include(i => i.ChildCorrelations.Where(c => !c.IsCompleted))
-            .AsNoTracking()
-            .AsSplitQuery();
-
-        if (Guid.TryParse(identifier, out var instanceId))
-        {
-            var response = await query
-                .FirstOrDefaultAsync(
-                    p => p.Id == instanceId,
-                    cancellationToken);
-            if (response != null)
-            {
-                return response;
-            }
-        }
-
-        // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
-        // keeps the fallback deterministic by returning the most recent instance for the key.
-        return await query
-            .Where(p => p.Key == identifier)
-            .OrderByDescending(p => p.CreatedAt)
-            .FirstOrDefaultAsync(cancellationToken);
-    }
-
-    /// <inheritdoc />
     public async Task<Instance?> FindByIdentifierWithFullDataAsync(string? identifier,
         CancellationToken cancellationToken = default)
     {
@@ -1695,14 +1663,38 @@ public sealed class EfCoreInstanceRepository(
         CancellationToken cancellationToken = default)
     {
         var context = await GetDbContextAsync();
-        var versions = await context.InstancesData
-            .AsNoTracking()
-            .Where(d => d.InstanceId == instanceId)
+        var rows = context.InstancesData.AsNoTracking().Where(d => d.InstanceId == instanceId);
+
+        // The numbers narrow the candidates in SQL; FindBestMatch still decides among them, so the answer is the one
+        // over every stored version (InstanceDataVersionNumbers.CandidatesFor).
+        var versions = await Narrow(rows, InstanceDataVersionNumbers.CandidatesFor(version))
             .Select(d => d.Version)
             .Distinct()
             .ToListAsync(cancellationToken);
 
         return InstanceDataVersionComparer.FindBestMatch(versions, version);
+
+        static IQueryable<InstanceData> Narrow(IQueryable<InstanceData> rows, InstanceDataVersionCandidates candidates)
+        {
+            if (candidates.IsAll)
+                return rows;
+
+            if (candidates.Major is not { } major)
+                return rows.Where(d => d.Major == null);
+
+            if (candidates.Minor is not { } minor)
+                return rows.Where(d => d.Major == null || d.Major == major);
+
+            if (candidates.Patch is not { } patch)
+                return rows.Where(d => d.Major == null || (d.Major == major && d.Minor == minor));
+
+            if (candidates.PackagePattern is not { } package)
+                return rows.Where(d => d.Major == null || (d.Major == major && d.Minor == minor && d.Patch == patch));
+
+            return rows.Where(d => d.Major == null
+                                   || (d.Major == major && d.Minor == minor && d.Patch == patch)
+                                   || Regex.IsMatch(d.Version, package));
+        }
     }
 
     /// <inheritdoc />

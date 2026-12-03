@@ -208,7 +208,7 @@ public class InstanceQueryAppServiceHistoryTests : IDisposable
 
         // Transition history reads no stored data version: the instance is loaded latest-only.
         await _instanceRepository.DidNotReceiveWithAnyArgs()
-            .FindByIdentifierWithFullHistoryAsync(default!, default);
+            .FindDataByVersionAsync(default, default, default);
     }
 
     [Fact]

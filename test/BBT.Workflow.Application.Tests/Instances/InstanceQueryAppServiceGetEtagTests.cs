@@ -95,7 +95,6 @@ public sealed class InstanceQueryAppServiceGetEtagTests : IDisposable
         foreach (var identifier in new[] { _instance.Id.ToString(), _instance.Key! })
         {
             _repo.FindByIdentifierAsReadOnlyAsync(identifier, Arg.Any<CancellationToken>()).Returns(_instance);
-            _repo.FindByIdentifierWithFullHistoryAsync(identifier, Arg.Any<CancellationToken>()).Returns(_instance);
             _repo.GetInstanceFingerprintAsync(identifier, Arg.Any<CancellationToken>())
                 .Returns(_ => InstanceGetFingerprint.FromInstance(_instance));
         }
@@ -175,6 +174,8 @@ public sealed class InstanceQueryAppServiceGetEtagTests : IDisposable
         var input = Input();
         input.Version = "1.0.0";
         input.IfNoneMatch = "\"body-hash\"";
+        _repo.FindDataByVersionAsync(_instance.Id, "1.0.0", Arg.Any<CancellationToken>())
+            .Returns(_instance.DataList.Single(d => d.Version == "1.0.0"));
 
         var r = await CreateService().GetInstanceAsync(input);
 

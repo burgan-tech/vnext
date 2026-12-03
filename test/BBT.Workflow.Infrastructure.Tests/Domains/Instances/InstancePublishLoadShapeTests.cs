@@ -153,6 +153,71 @@ public sealed class InstancePublishLoadShapeTests : IAsyncLifetime
         resolved.ShouldBe(expected);
     }
 
+    /// <summary>Stored versions of every shape the resolver distinguishes, numbered and not.</summary>
+    private static readonly string[] MixedVersions =
+    [
+        "1.0.0", "1.0.0-pkg.1.17.0+account", "1.0.0-pkg.1.18.0+account", "1.0.0-pkg.00.01.417+onboarding",
+        "1.0.0-alpha.1-pkg.1.0.0", "1.0.0-alpha.1", "1.2.0", "1.2.3-pkg.2.0.0+core", "1.2.3-pkg.2.0.0+customer",
+        "01.2.0", "1.20.0", "2.0.0-pkg.0.1.417", "12.0.0", "1.2", "1", "draft", "v1.0.0", "1.0.0.4",
+        "1.0.0-PKG.1.0.0", "1234567890.0.0", "3.1.4+build.7"
+    ];
+
+    [Theory]
+    [InlineData("1.0.0")]
+    [InlineData("1.0.0-pkg.1.17.0+account")]
+    [InlineData("1.0.0-pkg.1.17.0")]
+    [InlineData("1.0.0-PKG.1.17.0+ACCOUNT")]
+    [InlineData("1.2.3-pkg.2.0.0+customer")]
+    [InlineData("1.0.0-alpha.1")]
+    [InlineData("00.01.417")]
+    [InlineData("0.1.417")]
+    [InlineData("1.17.0")]
+    [InlineData("1.0.0-pkg.1.0.0")]
+    [InlineData("1.0.0-PKG.1.0.0")]
+    [InlineData("1.2")]
+    [InlineData("01.2")]
+    [InlineData("1.20")]
+    [InlineData("1")]
+    [InlineData("12")]
+    [InlineData("draft")]
+    [InlineData("DRAFT")]
+    [InlineData("v1.0.0")]
+    [InlineData("1.0.0.4")]
+    [InlineData("3.1.4+build.7")]
+    [InlineData("3.1.4+other")]
+    [InlineData("1234567890.0.0")]
+    [InlineData("9.9.9")]
+    [InlineData("latest")]
+    [InlineData(null)]
+    public async Task Narrowed_version_check_equals_FindBestMatch_over_every_stored_version(string? requested)
+    {
+        // The numbers only narrow the candidates in SQL: the answer must be the one over the whole history.
+        var seeded = await SeedAsync($"publish-narrow-{requested ?? "null"}", versions: MixedVersions);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+
+        var resolved = await CreateRepository(ctx, latestOnly: false).FindDataVersionAsync(seeded.Id, requested, CancellationToken.None);
+
+        resolved.ShouldBe(InstanceDataVersionComparer.FindBestMatch(MixedVersions, requested));
+        recorder.Commands.Count.ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData("1.0.0", true)]
+    [InlineData("1.2", true)]
+    [InlineData("draft", true)]
+    [InlineData("latest", false)]
+    public async Task Version_check_filters_by_the_numbers_in_sql(string requested, bool narrowed)
+    {
+        var seeded = await SeedAsync($"publish-narrow-sql-{requested}", versions: MixedVersions);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+
+        await CreateRepository(ctx, latestOnly: false).FindDataVersionAsync(seeded.Id, requested, CancellationToken.None);
+
+        recorder.Commands.Single().Contains("\"Major\"").ShouldBe(narrowed);
+    }
+
     [Fact]
     public async Task Version_check_reads_version_strings_only()
     {

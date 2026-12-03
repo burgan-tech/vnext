@@ -175,7 +175,7 @@ public sealed class InstanceQueryAppService(
         using var read = InstanceReadActivityHelper.StartRead(InstanceReadKinds.Instance, // skipcq: CS-W1100 — held for its scope; disposing ends the read span
             input.Domain, input.Workflow);
 
-        return await GetInstanceByIdOrKeyAsync(input.Instance, input.Version, cancellationToken)
+        return await GetInstanceByIdOrKeyAsync(input.Instance, cancellationToken)
             .MatchAsync(
                 onSuccess: async instance =>
                 {
@@ -188,7 +188,7 @@ public sealed class InstanceQueryAppService(
                         return ConditionalResult<GetInstanceOutput>.Fail(rowSecurityError);
                     }
 
-                    var instanceData = instance.FindData(input.Version);
+                    var instanceData = await FindRequestedDataAsync(instance, input.Version, cancellationToken);
                     
                     var result = await BuildInstanceOutputAsync(
                         input.Domain,
@@ -1472,35 +1472,17 @@ public sealed class InstanceQueryAppService(
     }
 
     /// <summary>
-    /// Version-aware instance loading. When a specific (non-latest) version is requested,
-    /// loads the full DataList so <see cref="Instance.FindData"/> can resolve any version.
-    /// For null/empty/"latest" requests, uses the optimized path that only loads IsLatest rows.
+    /// The data row a read asks for: the loaded latest row for a latest request, otherwise the resolved version's row
+    /// read alone (<see cref="IInstanceRepository.FindDataByVersionAsync"/>, narrowed by the version numbers in SQL) —
+    /// never the instance's whole data history.
     /// </summary>
-    private async Task<Result<Instance>> GetInstanceByIdOrKeyAsync(
-        string instanceIdentifier,
+    private async Task<InstanceData?> FindRequestedDataAsync(
+        Instance instance,
         string? version,
-        CancellationToken cancellationToken)
-    {
-        if (InstanceDataVersionComparer.IsRequestingLatest(version))
-        {
-            return await GetInstanceByIdOrKeyAsync(instanceIdentifier, cancellationToken);
-        }
-
-        return await GetInstanceWithFullHistoryAsync(instanceIdentifier, cancellationToken);
-    }
-
-    /// <summary>
-    /// Loads an instance with the full DataList history (no IsLatest filter). Only for a read that asks for a
-    /// specific, non-latest data version; transition history and runtime hot-paths must keep using
-    /// <see cref="GetInstanceByIdOrKeyAsync(string, CancellationToken)"/> which loads only the latest snapshot.
-    /// </summary>
-    private async Task<Result<Instance>> GetInstanceWithFullHistoryAsync(
-        string instanceIdentifier,
-        CancellationToken cancellationToken)
-    {
-        var instance = await instanceRepository.FindByIdentifierWithFullHistoryAsync(instanceIdentifier, cancellationToken);
-        return instance.EnsureNotNull(WorkflowErrors.InstanceNotFound(instanceIdentifier));
-    }
+        CancellationToken cancellationToken) =>
+        InstanceDataVersionComparer.IsRequestingLatest(version)
+            ? instance.FindData(version)
+            : await instanceRepository.FindDataByVersionAsync(instance.Id, version, cancellationToken);
 
     private async Task<Result<GetInstanceOutput>> BuildInstanceOutputAsync(
         string domain,
@@ -1630,7 +1612,7 @@ public sealed class InstanceQueryAppService(
             input.Domain, input.Workflow);
 
         // Railway chain: Get Instance → Load Flow (using instance.FlowVersion) → Match to ConditionalResult
-        return await GetInstanceByIdOrKeyAsync(input.Instance, input.Version, cancellationToken)
+        return await GetInstanceByIdOrKeyAsync(input.Instance, cancellationToken)
             .BindAsync(instance =>
                 componentCacheStore.GetFlowAsync(input.Domain, input.Workflow, instance.FlowVersion, cancellationToken)
                     .MapAsync(workflow => (flow: workflow, instance)))
@@ -1641,7 +1623,7 @@ public sealed class InstanceQueryAppService(
                     using var instanceScope = BeginInstanceScope(instance); // skipcq: CS-W1100 — held for its scope; disposing ends the instance log scope
 
 
-                    var instanceData = instance.FindData(input.Version);
+                    var instanceData = await FindRequestedDataAsync(instance, input.Version, cancellationToken);
                     var entityEtag = instanceData?.ETag ?? string.Empty;
 
                     // Data portion: reuse the validated cache entry (already field-filtered for

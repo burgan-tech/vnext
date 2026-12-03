@@ -142,13 +142,6 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Loads a read-only (no-tracking) instance with the full <see cref="Instance.DataList"/>
-    /// history. Dedicated to <c>GetInstanceHistoryAsync</c> where detached entities are sufficient.
-    /// </summary>
-    Task<Instance?> FindByIdentifierWithFullHistoryAsync(string identifier,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
     /// Loads a change-tracked instance with the full <see cref="Instance.DataList"/> — every stored
     /// version's body. Do not use it to answer "does this version exist": that materializes the whole
     /// history (a component with hundreds of large published versions costs gigabytes). Use

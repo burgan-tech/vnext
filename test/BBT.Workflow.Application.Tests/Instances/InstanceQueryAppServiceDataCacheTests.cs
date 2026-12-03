@@ -393,8 +393,8 @@ public class InstanceQueryAppServiceDataCacheTests : IDisposable
         var instance = CreateInstanceWithData(out _);
         SetupFullPathMocks(instance);
         _instanceRepository
-            .FindByIdentifierWithFullHistoryAsync(instance.Id.ToString(), Arg.Any<CancellationToken>())
-            .Returns(instance);
+            .FindDataByVersionAsync(instance.Id, TestVersion, Arg.Any<CancellationToken>())
+            .Returns(instance.LatestData);
         EnableCache();
 
         var input = CreateInput(instance.Id.ToString());

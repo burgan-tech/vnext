@@ -241,9 +241,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// <summary>
     /// True when the aggregate was materialized with only the IsLatest data row (latest-only
     /// loading). History-dependent members fail fast in this mode instead of silently returning
-    /// wrong answers; use the repository full-history APIs
-    /// (<c>FindByIdentifierWithFullHistoryAsync</c> / <c>FindByIdentifierWithFullDataAsync</c>)
-    /// for version-line reads and line-targeted appends. Not persisted.
+    /// wrong answers; use the repository APIs (<c>FindDataByVersionAsync</c> for one version's row,
+    /// <c>FindByIdentifierWithFullDataAsync</c> for the whole history) for version reads and
+    /// line-targeted appends. Not persisted.
     /// </summary>
     public bool IsDataPartiallyLoaded { get; private set; }
 

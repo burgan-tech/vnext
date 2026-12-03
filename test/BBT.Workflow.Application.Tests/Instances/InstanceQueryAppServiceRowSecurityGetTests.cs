@@ -449,12 +449,10 @@ public sealed class InstanceQueryAppServiceRowSecurityGetTests : IDisposable
         instance.SeedDataWithVersion(Guid.NewGuid(), new JsonData("{\"key\":\"older-value\"}"), OlderVersion);
         instance.SeedDataWithVersion(Guid.NewGuid(), new JsonData("{\"key\":\"latest-value\"}"), LatestVersion);
         foreach (var identifier in new[] { instance.Id.ToString(), instance.Key! })
-        {
-            if (fullHistory)
-                _repo.FindByIdentifierWithFullHistoryAsync(identifier, Arg.Any<CancellationToken>()).Returns(instance);
-            else
-                _repo.FindByIdentifierAsReadOnlyAsync(identifier, Arg.Any<CancellationToken>()).Returns(instance);
-        }
+            _repo.FindByIdentifierAsReadOnlyAsync(identifier, Arg.Any<CancellationToken>()).Returns(instance);
+        if (fullHistory)
+            _repo.FindDataByVersionAsync(instance.Id, OlderVersion, Arg.Any<CancellationToken>())
+                .Returns(instance.DataList.Single(d => d.Version == OlderVersion));
         return instance;
     }
 
