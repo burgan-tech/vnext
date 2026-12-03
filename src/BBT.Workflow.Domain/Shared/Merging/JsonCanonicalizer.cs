@@ -119,8 +119,8 @@ public static class JsonCanonicalizer
             }
             else
             {
-                // Unreached: the write funnel refuses a non-object delta (InstanceDataWriteService.RequireObjectDelta);
-                // kept for defensiveness, mirrors legacy's raw (un-Expando'd) passthrough + sort-only.
+                // Unreached by the domain's real usage (PlanAppend always passes objects) — kept
+                // for defensiveness, mirrors legacy's raw (un-Expando'd) passthrough + sort-only.
                 WriteSortedRaw(writer, delta);
             }
         }
