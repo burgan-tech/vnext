@@ -75,8 +75,19 @@ public sealed class HopCommitter(
         Func<CancellationToken, Task<Instance>> fault,
         CancellationToken cancellationToken = default)
     {
-        using var activity = PipelineStepActivityHelper.StartOperationActivity(FlushActivityName);
+        using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
+        {
+            return await CommitFaultInSpanAsync(hopInstance, discarded, workflow, fault, cancellationToken);
+        }
+    }
 
+    private async Task<Instance> CommitFaultInSpanAsync(
+        Instance hopInstance,
+        DiscardedHop discarded,
+        Definitions.Workflow workflow,
+        Func<CancellationToken, Task<Instance>> fault,
+        CancellationToken cancellationToken)
+    {
         var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
         var transaction = context.Database.CurrentTransaction is null
             ? await context.Database.BeginTransactionAsync(cancellationToken)
