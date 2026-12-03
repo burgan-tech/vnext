@@ -114,6 +114,29 @@ public sealed class TaskExecutionEngineNonObjectOutputTests
         await _writeService.DidNotReceiveWithAnyArgs().AppendAsync(default!, default!, default, default, default, default);
     }
 
+    [Theory]
+    [InlineData("""{ "a": 1 }""", true, true, false)]
+    [InlineData("""{ "a": 1 }""", false, true, false)]
+    [InlineData("null", true, false, false)]
+    [InlineData("[1]", true, false, true)]
+    [InlineData("[1]", false, false, false)]
+    [InlineData("\"x\"", true, false, true)]
+    public void WritableOutput_WritesObjects_DropsNullAndFailedBodies_RefusesTheRest(
+        string json, bool responseSucceeded, bool written, bool refused)
+    {
+        var delta = TaskExecutionEngine.WritableOutput(new BBT.Workflow.JsonData(json), responseSucceeded, "t", out var refusal);
+
+        (delta is not null).ShouldBe(written);
+        (refusal is not null).ShouldBe(refused);
+    }
+
+    [Fact]
+    public void WritableOutput_NoOutput_IsNoOutput()
+    {
+        TaskExecutionEngine.WritableOutput(null, true, "t", out var refusal).ShouldBeNull();
+        refusal.ShouldBeNull();
+    }
+
     private void ArrangeExecutorReturning(object data, bool success = true, int statusCode = 200)
     {
         var task = WorkflowTaskFactory.CreateHttpTask("mock-api");

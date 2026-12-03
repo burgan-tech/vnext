@@ -83,4 +83,38 @@ public class InstanceRetryNonObjectBodyTests
     public void NonObjectBodyKind_NamesTheKindTheCascadeRefusesBeforeUnfaultingTheParent(
         string? attributes, System.Text.Json.JsonValueKind? expected)
         => InstanceRetryAppService.NonObjectBodyKind(Input(attributes)).ShouldBe(expected);
+
+    private static (Instance, WorkflowDefinition, InstanceTransition) FailedOn(string transitionKey, string fromState, bool mapped)
+    {
+        var mapping = mapped ? """, "mapping": { "location": "./src/Map.csx", "code": "Y2xhc3MgTWFwIHt9" }""" : "";
+        var workflow = JsonSerializer.Deserialize<WorkflowDefinition>($$"""
+            { "type": "F", "labels": [], "functions": [], "features": [], "extensions": [],
+              "sharedTransitions": [
+                { "key": "shared-edit", "target": "done", "triggerType": "Manual", "versionStrategy": "Minor", "labels": [],
+                  "availableIn": [ "ready" ] {{mapping}} } ],
+              "updateData": { "key": "update", "target": "$self", "triggerType": "Manual", "versionStrategy": "Minor", "labels": [] {{mapping}} },
+              "states": [
+                { "key": "ready", "type": "P", "transitions": [] },
+                { "key": "done", "type": "P", "transitions": [] } ],
+              "startTransition": {"key": "start", "from": null, "target": "ready", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null} }
+            """, Options)!;
+        var instance = Instance.Create(Guid.NewGuid(), "retry-flow", "1.0.0", "retry-flow");
+        var record = InstanceTransition.Create(
+            Guid.NewGuid(), instance.Id, transitionKey, fromState, TriggerType.Manual, JsonData.Empty, JsonData.Empty);
+        return (instance, workflow, record);
+    }
+
+    [Theory]
+    [InlineData("shared-edit", true, true)]
+    [InlineData("shared-edit", false, false)]
+    [InlineData("update", true, true)]
+    [InlineData("update", false, false)]
+    public void SharedAndUpdateDataTransitions_AreResolved_AndOnlyTheUnmappedOneRefuses(string key, bool mapped, bool passes)
+        => InstanceRetryAppService.RefuseNonObjectRetryBody(FailedOn(key, "ready", mapped), Input("[1, 2, 3]"))
+            .IsSuccess.ShouldBe(passes);
+
+    [Fact]
+    public void ATransitionTheDefinitionNoLongerResolves_IsLeftToThePipeline()
+        => InstanceRetryAppService.RefuseNonObjectRetryBody(FailedOn("gone", "ready", mapped: false), Input("[1, 2, 3]"))
+            .IsSuccess.ShouldBeTrue();
 }

@@ -328,7 +328,7 @@ public sealed class InstanceDataWriteService(
         Func<CancellationToken, Task>? afterPersist = null,
         bool touchInstance = false)
     {
-        var context = await dbContextProvider.GetDbContextAsync();
+        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
 
         return await RunLockedAsync(context, instance.Id, cancellationToken, async head =>
         {
@@ -438,7 +438,7 @@ public sealed class InstanceDataWriteService(
         // needed to know what is being written.
         using var activity = StartAppendActivity(version, Encoding.UTF8.GetByteCount(data.NormalizedJson));
 
-        var context = await dbContextProvider.GetDbContextAsync();
+        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
 
         var result = await RunLockedAsync<InstanceData>(context, instance.Id, cancellationToken, async head =>
         {

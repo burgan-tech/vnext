@@ -533,6 +533,50 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     }
 
     /// <summary>
+    /// The delta a task may write, given that instance data stays a JSON object (InstanceDataWriteService refuses
+    /// anything else). An object is written. A JSON null carries nothing to merge, and neither does a non-object body of a
+    /// response that already failed: its own failure (status, category — what error boundaries key on) goes on to the
+    /// business-failure step unchanged. Any other non-object output yields <paramref name="refusal"/>.
+    /// </summary>
+    internal static JsonData? WritableOutput(JsonData? delta, bool responseSucceeded, string taskKey, out Error? refusal)
+    {
+        refusal = null;
+        if (delta is null || delta.JsonElement.ValueKind == JsonValueKind.Object)
+            return delta;
+
+        if (responseSucceeded && delta.JsonElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            refusal = WorkflowErrors.TaskOutputNotAnObject(taskKey, delta.JsonElement.ValueKind);
+
+        return null;
+    }
+
+    /// <summary>
+    /// A business failure of <paramref name="taskKey"/>: <c>TaskError</c> set and no <c>BoundaryAction</c> yet — with a
+    /// boundary the engine's retry loop resolves it; without one the loop returns it as an unhandled failure and the task
+    /// step faults the instance (vnext#1257).
+    /// </summary>
+    private static TasksExecutionResult BusinessFailure(
+        OnExecuteTask onExecuteTask,
+        string taskKey,
+        ExecutionError error,
+        long startTimestamp,
+        TaskEngineExecutionOptions options,
+        StandardTaskResponse response)
+        => new()
+        {
+            IsSuccess = false,
+            HasFailedTasks = true,
+            FailedTaskKeys = [taskKey],
+            FailedTask = onExecuteTask,
+            TaskError = error,
+            BoundaryAction = null,
+            IsBusinessFailure = true,
+            ExecutedTasks = [],
+            TotalExecutionDurationMs = (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
+            Response = options.CaptureResponse ? response : null
+        };
+
+    /// <summary>
     /// Appends the materialized output delta to the instance's data line. With
     /// <paramref name="inSameTransaction"/> the caller's write (the task journal row) runs inside the
     /// append's row-lock transaction and commits with it.
@@ -737,17 +781,11 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // own duration never holds a connection, a transaction or the instance row lock.
         var delta = options.SuppressDataApply ? null : MaterializeOutputDelta(response, taskTrigger, origin, context);
 
-        // Instance data stays a JSON object (InstanceDataWriteService refuses anything else). A JSON null output
-        // carries nothing to merge, and neither does a non-object body of a response that already failed: its own
-        // failure (status, category — what error boundaries key on) flows on to step 11 unchanged. Any other non-object
-        // output is this task's failure — recorded on its journal row and handed to its error boundary like a business
-        // failure — never a whole-document write.
-        if (delta is { JsonElement.ValueKind: JsonValueKind.Null or JsonValueKind.Undefined }
-            || (!response.IsSuccess && delta is { JsonElement.ValueKind: not JsonValueKind.Object }))
-            delta = null;
-        else if (delta is { JsonElement.ValueKind: not JsonValueKind.Object } refusedOutput)
+        // Instance data stays a JSON object (see WritableOutput): a non-object output is this task's failure, recorded
+        // on its journal row and handed to its error boundary like a business failure — never a whole-document write.
+        delta = WritableOutput(delta, response.IsSuccess, task.Key, out var outputRefusal);
+        if (outputRefusal is { } refusal)
         {
-            var refusal = WorkflowErrors.TaskOutputNotAnObject(task.Key, refusedOutput.JsonElement.ValueKind);
             await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
                 refusal.Message, cancellationToken);
 
@@ -756,19 +794,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                 with { StackTrace = failureTrace };
             TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, outputError.ErrorMessage, taskTypeStr);
 
-            return Result<TasksExecutionResult>.Ok(new TasksExecutionResult
-            {
-                IsSuccess = false,
-                HasFailedTasks = true,
-                FailedTaskKeys = [task.Key],
-                FailedTask = onExecuteTask,
-                TaskError = outputError,
-                BoundaryAction = null, // resolved by the engine's boundary loop, as for a business failure
-                IsBusinessFailure = true,
-                ExecutedTasks = [],
-                TotalExecutionDurationMs = (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
-                Response = options.CaptureResponse ? response : null
-            });
+            return Result<TasksExecutionResult>.Ok(BusinessFailure(onExecuteTask, task.Key, outputError, startTimestamp, options, response));
         }
 
         // Journal response: built only when it is persisted, and reusing the already-materialized
@@ -826,19 +852,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             // Add event per attempt so each failure is visible in the trace timeline
             TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, executionError.ErrorMessage, executionError.TaskType, response.StatusCode);
 
-            return Result<TasksExecutionResult>.Ok(new TasksExecutionResult
-            {
-                IsSuccess = false,
-                HasFailedTasks = true,
-                FailedTaskKeys = [task.Key],
-                FailedTask = onExecuteTask,
-                TaskError = executionError,
-                BoundaryAction = null, // No boundary action yet - raw result for retry
-                IsBusinessFailure = true,
-                ExecutedTasks = [],
-                TotalExecutionDurationMs = (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
-                Response = options.CaptureResponse ? response : null
-            });
+            return Result<TasksExecutionResult>.Ok(BusinessFailure(onExecuteTask, task.Key, executionError, startTimestamp, options, response));
         }
 
         // 12. Business success

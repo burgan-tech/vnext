@@ -747,8 +747,10 @@ public sealed class InstanceRetryAppService(
         (Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition) data,
         RetryInstanceInput input)
     {
+        // Only a resolved transition WITHOUT a mapping is refused here. One the definition no longer resolves (or a
+        // mapped one) is left to the pipeline, which validates the body against the transition it actually runs.
         if (NonObjectBodyKind(input) is not { } kind
-            || data.Workflow.FindTransitionInState(data.Transition.TransitionId, data.Transition.FromState)?.HasDataMapping == true)
+            || data.Workflow.FindTransitionInState(data.Transition.TransitionId, data.Transition.FromState) is not { HasDataMapping: false })
         {
             return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Ok(data);
         }

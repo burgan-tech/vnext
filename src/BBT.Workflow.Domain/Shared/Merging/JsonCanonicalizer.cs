@@ -119,10 +119,8 @@ public static class JsonCanonicalizer
             }
             else
             {
-                // A non-object delta would become the whole document here. InstanceDataWriteService refuses one
-                // before it plans an append (RequireObjectDelta) and transition intake refuses a non-object body, so
-                // the write path no longer reaches this branch; kept for byte parity with legacy's raw
-                // (un-Expando'd) passthrough + sort-only.
+                // Unreached: the write funnel refuses a non-object delta (InstanceDataWriteService.RequireObjectDelta);
+                // kept for defensiveness, mirrors legacy's raw (un-Expando'd) passthrough + sort-only.
                 WriteSortedRaw(writer, delta);
             }
         }
