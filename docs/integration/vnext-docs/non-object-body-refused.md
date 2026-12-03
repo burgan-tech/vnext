@@ -8,9 +8,9 @@ status: pending
 
 ## Context
 
-- vNext PR: not opened yet (branch `fix/non-object-body-replaces-instance-data`)
+- vNext PR: burgan-tech/vnext — `fix(instance-data): refuse a non-object body instead of replacing the instance data`
 - Milestone: v0.0.109
-- Issue: none yet; found while analysing vnext#1233 (JSON Patch input)
+- Issue: https://github.com/burgan-tech/vnext/issues/1398 (found while analysing vnext#1233, JSON Patch input)
 
 ## What changed in the runtime
 
