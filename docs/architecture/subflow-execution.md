@@ -111,11 +111,24 @@ for `Workflow:SubProcess:PendingCorrelationTtlSeconds` (default 120 s). Nothing 
 | missing | present | `SubItemCorrelationPendingException` → 503 `Instance:100057`; the inbox redelivers (log 40142) |
 | missing | absent or expired | drops the delivery, as before |
 
-**Bounded.** Redelivery is paced by the Aether inbox (`RetryBaseDelay × 2^(n-1)`, `MaxRetryCount`; worker defaults
-1 min and 5); the primary post-commit relay only logs its failure. With the defaults a delivery that outran the
-commit is retried at about +1 min, when the row is normally there; one that still finds no row after the record
-expired is dropped, so neither a parent that never commits (its hop was discarded) nor a stray event loops. The
-`GET` runs only on a delivery that found no row.
+**Coverage, precisely.** Redelivery is paced by the Aether inbox: after the n-th failed attempt the next comes
+`RetryBaseDelay × 2^(n-1)` later, and the attempt that reaches `MaxRetryCount` dead-letters the message. With the worker
+defaults (1 min, 5) the inbox attempts a delivery at t ≈ 0, 60, 180, 420 and 900 s after its first one (the fifth
+failure dead-letters); the post-commit relay tries once at ≈ 0 and only logs a failure. The record's age at an
+attempt is t + d, where d = time from the record write (just before the start) to the first delivery — the child's
+own run plus outbox/broker latency. With the default 120 s the attempts at ≈ 0 and ≈ 60 s are covered (while
+60 + d < 120); the one at ≈ 180 s finds no record and drops. So the guard covers a parent hop that commits within
+about one minute of the child's first terminal delivery. Covering the third attempt (≈ 180 s) needs a TTL above
+180 + d — about 210 s with a 30 s margin; the fourth (≈ 420 s) about 450 s. A TTL beyond ≈ 900 s turns a stray delivery
+into a dead letter instead of a drop. A parent that never commits (its hop was discarded) or a delivery for a
+relation that never existed cannot loop: the record expires and the delivery is dropped. The `GET` runs only on a
+delivery that found no row.
+
+**What a dropped terminal leaves.** For a `P` relation the four receivers are the only writers that close a
+correlation (`CompleteCorrelation`); nothing re-emits a `P` terminal event and no sweep closes an open one. A dropped
+delivery therefore leaves the correlation open for good: the parent's state function keeps listing it among the
+active correlations, `context.Related` reports `CorrelationCompleted = false`, and a parent that waits on its
+SubProcess children never sees this one finish. The parent itself is not blocked (`P` never marks it Busy).
 
 **Cross-domain.** The record is written and read on the PARENT's runtime: the executor runs in the parent's hop,
 and every sub-item event names the parent's domain and instance, so the receiver is the parent domain's

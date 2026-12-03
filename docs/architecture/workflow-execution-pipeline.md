@@ -248,7 +248,14 @@ id is chosen there) and defers the scheduler enqueue with `PipelineDirectives.De
 `TransitionPipeline.CommitHopAsync` runs the deferred enqueues only once the flush committed, and Aether calls the
 scheduler after the unit of work completes, as for every enqueue. A discarded hop drops them, so it leaves neither
 a job row nor a scheduler entry. An enqueue that fails after the commit is logged (`FlushedJobArmFailed`, 10288)
-and leaves the row without a scheduler entry; the hop stays written. A reader of the hop's own unit of work that
+and leaves the row without a scheduler entry; the hop stays written. The enqueue with the stage's unit of work
+ambient only ADDS the scheduler's own row (`sys_queues.BackgroundJobs`, `MessagingDbContext`); it is saved by the
+stage commit (`TransitionRunner`, `uow.CommitAsync`) and the scheduler is armed after it. So a process that dies
+between the hop's flush and the stage commit leaves an active `InstanceJobs` row with no scheduler row: the timer
+never fires and a long-poll pause has no fallback. That window ends at the stage commit exactly as before Phase 4
+(then the `InstanceJobs` row was even durable earlier, at step 90); nothing re-arms such a row today — the arming
+poller only arms existing `BackgroundJobs` rows, the stranded-Busy recovery runs only from a firing transition job.
+Closing it needs the scheduler row in the flush transaction (the outbox-atomicity decision) or a recovery probe. A reader of the hop's own unit of work that
 must count the hop's jobs before the flush — the terminal-cleanup probe of a Finish state that armed a timer —
 counts the staged rows too (`IInstanceJobRepository.AnyActiveExceptAsync`).
 
