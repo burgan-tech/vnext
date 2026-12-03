@@ -8,7 +8,7 @@ status: pending
 
 ## Context
 
-- vNext PR: the single-commit hop phase 2 PR of milestone v0.0.109 (no PR URL yet)
+- vNext PR: https://github.com/burgan-tech/vnext/pull/1395
 - Milestone: v0.0.109
 - Updates [write-path-perf](write-path-perf.md) (milestone v0.0.102): the task journal is now written
   by the hop's flush.
