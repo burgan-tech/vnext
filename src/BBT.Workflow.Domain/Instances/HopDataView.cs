@@ -34,6 +34,14 @@ public static class HopDataView
     public static InstanceData? PendingLatestOf(Guid instanceId)
         => Current.Value is { } instance && instance.Id == instanceId ? instance.DataBuffer?.PendingRow : null;
 
+    /// <summary>
+    /// The running hop's aggregate when <paramref name="instanceId"/> is the hop's own instance; null outside a hop
+    /// (a function or extension task list) or for another instance. A change made on it is written by the hop's flush,
+    /// with the hop — never earlier, never by a discarded hop.
+    /// </summary>
+    public static Instance? RunningHopOf(Guid instanceId)
+        => Current.Value is { } instance && instance.Id == instanceId ? instance : null;
+
     private sealed class Restore(Instance? previous) : IDisposable
     {
         public void Dispose() => Current.Value = previous;

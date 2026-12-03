@@ -46,6 +46,7 @@ public sealed class SubflowFaultServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowFaultService>> _logger = new();
+    private readonly Mock<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore> _pendingCorrelations = new();
 
     public SubflowFaultServiceTests()
     {
@@ -107,6 +108,34 @@ public sealed class SubflowFaultServiceTests
             It.IsAny<LockAcquireWait>(),
             It.IsAny<CancellationToken>()), Times.Once);
         _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FaultAsync_WhenTheCorrelationIsMissing_RedeliversOnlyWhileThePendingRecordExists(bool pending)
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0", "parent-key");
+        var input = CreateInput(parent.Id, Guid.NewGuid(), CreateJsonElement("{}"));
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        _pendingCorrelations
+            .Setup(x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(pending);
+
+        if (pending)
+        {
+            (await Should.ThrowAsync<SubItemCorrelationPendingException>(() => CreateService().FaultAsync(input)))
+                .Code.ShouldBe(WorkflowErrorCodes.SubItemCorrelationPending);
+        }
+        else
+        {
+            await CreateService().FaultAsync(input);
+        }
+
+        _pendingCorrelations.Verify(
+            x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -933,6 +962,7 @@ public sealed class SubflowFaultServiceTests
             _terminalGuard.Object,
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
+            _pendingCorrelations.Object,
             _logger.Object,
             carriedHeaderPolicy: policy,
             cleanupDecider: cleanupDecider);

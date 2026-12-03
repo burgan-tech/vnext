@@ -16,6 +16,8 @@ using BBT.Workflow.SubFlow.Headers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowCancellationService" />
@@ -29,6 +31,7 @@ public sealed class SubflowCancellationService(
     ISubItemTerminalGuard terminalGuard,
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowCancellationService> logger,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null)
     : ISubflowCancellationService
@@ -169,6 +172,8 @@ public sealed class SubflowCancellationService(
             var correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
             if (correlation == null)
             {
+                await pendingCorrelations.ThrowIfPendingAsync(
+                    logger, input.InstanceId, input.SubInstanceId, "canceled", cancellationToken);
                 logger.SubFlowCorrelationNotFound(input.SubInstanceId);
                 await uow.CommitAsync(cancellationToken);
                 return;

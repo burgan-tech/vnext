@@ -2065,6 +2065,35 @@ public static partial class WorkflowLogs
         Guid parentInstanceId);
 
     /// <summary>
+    /// Logs when a sub item's terminal or state-change delivery finds no correlation row while the parent's pending
+    /// record says the parent started that sub item and has not committed the relation yet. The delivery fails
+    /// retryably instead of being dropped.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40142,
+        Level = LogLevel.Information,
+        Message = "Correlation for sub item {SubInstanceId} of parent {ParentInstanceId} is not committed yet; {Signal} delivery will be retried")]
+    public static partial void SubItemCorrelationPending(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string signal);
+
+    /// <summary>
+    /// Logs when the pending-relation record of a SubProcess start could not be written. The child is started anyway;
+    /// a terminal delivery that outruns the parent's commit is then dropped, as without the record.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40143,
+        Level = LogLevel.Warning,
+        Message = "Pending correlation record for sub item {SubInstanceId} of parent {ParentInstanceId} could not be written")]
+    public static partial void PendingSubItemCorrelationWriteFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid subInstanceId,
+        Guid parentInstanceId);
+
+    /// <summary>
     /// Logs when a SubFlow state change is rejected because the correlation already carries a
     /// newer state stamp. Both delivery paths (post-commit relay and Inbox backup) land here for
     /// the loser of a duplicate delivery; it is the ordering guard doing its job, not a fault.

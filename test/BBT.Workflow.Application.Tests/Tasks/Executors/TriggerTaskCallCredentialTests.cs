@@ -189,6 +189,7 @@ public sealed class TriggerTaskCallCredentialTests
                 var executor = new SubProcessTaskExecutor(Substitute.For<IScriptEngine>(), runtime, remoteInvoker,
                     gateway, Substitute.For<IInstanceRepository>(), Substitute.For<IGuidGenerator>(),
                     new ConfigurationBuilder().Build(), endpointResolver, currentUser,
+                    Substitute.For<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore>(),
                     NullLogger<SubProcessTaskExecutor>.Instance);
                 task = t;
                 execute = c => executor.ExecuteAsync(c, CancellationToken.None);

@@ -17,6 +17,8 @@ using BBT.Workflow.SubFlow.Headers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowFaultService" />
@@ -33,6 +35,7 @@ public sealed class SubflowFaultService(
     ISubItemTerminalGuard terminalGuard,
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowFaultService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null,
@@ -164,6 +167,8 @@ public sealed class SubflowFaultService(
                     correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
                     if (correlation == null)
                     {
+                        await pendingCorrelations.ThrowIfPendingAsync(
+                            logger, input.InstanceId, input.SubInstanceId, "faulted", cancellationToken);
                         logger.SubFlowCorrelationNotFound(input.SubInstanceId);
                         activity?.SetTag("vnext.subflow.result", "correlation_not_found");
                         await uow.CommitAsync(cancellationToken);
