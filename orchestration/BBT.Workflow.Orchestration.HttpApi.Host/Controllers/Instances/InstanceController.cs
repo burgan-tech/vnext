@@ -195,7 +195,11 @@ public sealed class InstanceController(
 
         var result = await RunDetachedFromClientAsync(
             ct => commandAppService.StartAsync(input, ct),
-            r => Logger.InstanceStartContinuedAfterClientDisconnect(workflow, StartedInstanceId(r)),
+            r =>
+            {
+                var startedId = StartedInstanceId(r);
+                Logger.InstanceStartContinuedAfterClientDisconnect(workflow, startedId);
+            },
             cancellationToken);
         // Shape 200 vs 202 by the EFFECTIVE mode (#1003): a flow/transition executionType definition may
         // have overridden the caller's sync query parameter. When the execution path did not determine it
@@ -211,9 +215,8 @@ public sealed class InstanceController(
     /// goes on to intake, where a transition without a mapping refuses it (it would replace the whole instance data).
     /// </summary>
     internal static Error? UnbindableBody(IHeaderDictionary headers, JsonElement? body)
-        => body is { ValueKind: not (JsonValueKind.Object or JsonValueKind.Null or JsonValueKind.Undefined) } element
-           && PayloadModeDetector.IsStandard(headers, body)
-            ? WorkflowErrors.RequestBodyNotAnObject(element.ValueKind)
+        => InstanceDataShape.NonObjectKind(body) is { } kind && PayloadModeDetector.IsStandard(headers, body)
+            ? WorkflowErrors.RequestBodyNotAnObject(kind)
             : null;
 
     [ApiExplorerSettings(IgnoreApi = true)]
@@ -578,7 +581,11 @@ public sealed class InstanceController(
         var result = await RunDetachedFromClientAsync(
             ct => childSubflowCancellationService.CancelChildSubflowAsync(
                 instance, domain, workflow, request.Version, request.Termination, ct),
-            _ => Logger.RunContinuedAfterClientDisconnect("Child cancel", workflow, instance.ToString()),
+            _ =>
+            {
+                var childId = instance.ToString();
+                Logger.RunContinuedAfterClientDisconnect("Child cancel", workflow, childId);
+            },
             cancellationToken);
         return FromResult(result);
     }
@@ -885,7 +892,11 @@ public sealed class InstanceController(
 
         var result = await RunDetachedFromClientAsync(
             ct => commandAppService.TransitionAsync(instance, transitionKey, input, ct),
-            r => Logger.TransitionContinuedAfterClientDisconnect(TransitionedInstanceId(r, instance), transitionKey),
+            r =>
+            {
+                var transitionedId = TransitionedInstanceId(r, instance);
+                Logger.TransitionContinuedAfterClientDisconnect(transitionedId, transitionKey);
+            },
             cancellationToken);
 
         // Shape 200 vs 202 by the EFFECTIVE mode (#1003): a flow/transition executionType definition may

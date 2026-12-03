@@ -80,7 +80,11 @@ public class TransitionValidationService(
     {
         using var activity = PipelineStepActivityHelper.StartTransitionActivity(
             "Transition.ValidatePolicy", context.TransitionKey);
-        var result = transitionExecutionPolicy.Validate(context);
+        // A job re-entry validates the policy only (its accept checked the body); the body shape is checked again here
+        // so a job accepted by an older runtime, which never checked it, fails as a Result instead of at the data write.
+        var result = ValidateBodyShape(context);
+        if (result.IsSuccess)
+            result = transitionExecutionPolicy.Validate(context);
         if (!result.IsSuccess)
             activity?.SetStatus(ActivityStatusCode.Error, result.Error.Message);
 
@@ -111,13 +115,12 @@ public class TransitionValidationService(
     {
         if (context.Transition?.HasDataMapping == true
             || IsRelayedToActiveSubflow(context)
-            || context.DataElement is not { } body
-            || body.ValueKind is JsonValueKind.Object or JsonValueKind.Null or JsonValueKind.Undefined)
+            || InstanceDataShape.NonObjectKind(context.DataElement) is not { } kind)
         {
             return Result.Ok();
         }
 
-        return Result.Fail(WorkflowErrors.InstanceDataNotAnObject(body.ValueKind));
+        return Result.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
     }
 
     /// <summary>The parent relays this request to its active SubFlow: a Manual, non-boundary hop the forward step runs for.</summary>
@@ -278,7 +281,7 @@ public class TransitionValidationService(
             && !string.IsNullOrWhiteSpace(context.Instance?.Key))
         {
             var guardResult = await versionRegistryWriteGuard.ValidateAsync(
-                context.Domain, context.Instance!.Key!, context.DataElement, cancellationToken);
+                context.Domain, context.Instance.Key, context.DataElement, cancellationToken);
             if (!guardResult.IsSuccess)
                 return guardResult;
         }

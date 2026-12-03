@@ -84,8 +84,7 @@ public sealed class TransitionDataMapper(
                 payload, transition, workflow, instance, headers, onScriptFailure, cancellationToken);
         }
 
-        return ExecuteOutputBlockAsync(
-            payload, transition, transition.Output!, workflow, instance, headers, actor, cancellationToken);
+        return ExecuteOutputBlockAsync(payload, transition, workflow, instance, headers, actor, cancellationToken);
     }
 
     /// <summary>
@@ -95,7 +94,6 @@ public sealed class TransitionDataMapper(
     private async Task<Result<object?>> ExecuteOutputBlockAsync(
         object? payload,
         Transition transition,
-        MappingBlock block,
         Definitions.Workflow workflow,
         Instance instance,
         IReadOnlyDictionary<string, string?>? headers,
@@ -104,8 +102,7 @@ public sealed class TransitionDataMapper(
     {
         using var activity = ScriptActivityHelper.StartExecuteActivity(TransitionMappingScriptKind);
 
-        var result = await RunOutputBlockAsync(
-            payload, transition, block, workflow, instance, headers, actor, cancellationToken);
+        var result = await RunOutputBlockAsync(payload, transition, workflow, instance, headers, actor, cancellationToken);
         if (!result.IsSuccess)
             activity.SetResultError(result.Error.Code, result.Error.Message);
 
@@ -114,18 +111,19 @@ public sealed class TransitionDataMapper(
 
     /// <summary>
     /// Runs the transition's declarative <c>output</c> block into an empty delta and returns it (null when empty).
+    /// Called only for a transition that has the block (<see cref="MapTransitionDataAsync"/> checks it).
     /// </summary>
     private async Task<Result<object?>> RunOutputBlockAsync(
         object? payload,
         Transition transition,
-        MappingBlock block,
         Definitions.Workflow workflow,
         Instance instance,
         IReadOnlyDictionary<string, string?>? headers,
         ExecutionActor? actor,
         CancellationToken cancellationToken)
     {
-        var planResult = DeclarativePlanCache.GetOrBuild(_compiler, block, DeclarativeSiteKind.TransitionOutput);
+        var planResult = DeclarativePlanCache.GetOrBuild(
+            _compiler, transition.Output!, DeclarativeSiteKind.TransitionOutput);
         if (!planResult.IsSuccess)
             return OutputBlockFailed(workflow, transition, instance, planResult.Error);
 
@@ -227,7 +225,7 @@ public sealed class TransitionDataMapper(
         // scalar fails here, as a Result, instead of reaching the write funnel (which would refuse it by throwing). A
         // start then fails with 400; a transition hop fails its step with this code.
         object? mapped = result.Value;
-        if (NonObjectKind(mapped) is { } kind)
+        if (InstanceDataShape.NonObjectKindOf(mapped) is { } kind)
         {
             var refused = WorkflowErrors.MappingOutputNotAnObject(transition.Key, kind);
             activity.SetResultError(refused.Code, refused.Message);
@@ -235,29 +233,6 @@ public sealed class TransitionDataMapper(
         }
 
         return Result<object?>.Ok(mapped);
-    }
-
-    /// <summary>
-    /// The JSON kind of a mapping output that is not an object (an array, a string, a number, a boolean); null for an
-    /// object, a dictionary, an anonymous or plain object, or no output at all.
-    /// </summary>
-    internal static JsonValueKind? NonObjectKind(object? value)
-    {
-        var kind = value switch
-        {
-            null => JsonValueKind.Null,
-            JsonElement element => element.ValueKind,
-            JsonNode node => node.GetValueKind(),
-            string => JsonValueKind.String,
-            bool flag => flag ? JsonValueKind.True : JsonValueKind.False,
-            decimal => JsonValueKind.Number,
-            IDictionary<string, object?> or System.Collections.IDictionary => JsonValueKind.Object,
-            System.Collections.IEnumerable => JsonValueKind.Array,
-            _ when value.GetType().IsPrimitive => JsonValueKind.Number,
-            _ => JsonSerializer.SerializeToElement(value).ValueKind
-        };
-
-        return kind is JsonValueKind.Object or JsonValueKind.Null or JsonValueKind.Undefined ? null : kind;
     }
 
     /// <summary>

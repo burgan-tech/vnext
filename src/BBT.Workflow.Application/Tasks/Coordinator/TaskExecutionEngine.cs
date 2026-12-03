@@ -122,6 +122,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     /// <param name="onExecuteTask">The task definition to execute.</param>
     /// <param name="instanceTransitionId">Optional transition ID for tracking.</param>
     /// <param name="taskTrigger">The trigger type for persistence strategy selection.</param>
+    /// <param name="origin">Where the task runs from (flow, function, extension); decides journaling and data writes.</param>
     /// <param name="context">The script context containing workflow and instance data.</param>
     /// <param name="boundaryChain">The compiled boundary chain for resolution and fallback.</param>
     /// <param name="options">Per-call execution options, forwarded to each attempt.</param>
@@ -147,14 +148,14 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
             while (true)
             {
-                result = await ExecuteCoreAsync(onExecuteTask, instanceTransitionId, taskTrigger, origin, context, boundaryChain, options, cancellationToken);
+                result = await ExecuteCoreAsync(onExecuteTask, instanceTransitionId, taskTrigger, origin, context, options, cancellationToken);
 
                 // Success - return directly
                 if (result is { IsSuccess: true, Value.IsSuccess: true })
                 {
                     Activity.Current?.SetStatus(ActivityStatusCode.Ok);
-                    _logger.TaskExecutionSucceeded(
-                        taskKey, (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds);
+                    var elapsedMs = (long)Stopwatch.GetElapsedTime(totalStartTimestamp).TotalMilliseconds;
+                    _logger.TaskExecutionSucceeded(taskKey, elapsedMs);
                     return result;
                 }
 
@@ -182,9 +183,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
                     break;
 
                 var delay = ApplyJitterIfNeeded(retryPolicy.CalculateDelay(attempt + 1), retryPolicy.UseJitter);
-                _logger.LogInformation(
-                    "Error-aware retry {Attempt}/{MaxRetries} for task {TaskKey}. Delay: {Delay}ms. Error: {Error}",
-                    attempt + 1, retryPolicy.MaxRetries, taskKey, delay.TotalMilliseconds, executionError.ErrorMessage);
+                LogErrorAwareRetry(attempt + 1, retryPolicy.MaxRetries, taskKey, delay, executionError.ErrorMessage);
 
                 TaskExecutionActivityHelper.AddRetryEvent(
                     Activity.Current, attempt + 1, retryPolicy.MaxRetries, executionError?.ErrorMessage, delay);
@@ -437,7 +436,8 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         var strategyResult = _persistenceStrategyFactory.GetStrategy(origin);
         if (!strategyResult.IsSuccess)
         {
-            _logger.TaskPersistenceStrategyNotFound(origin.ToString());
+            var originName = origin.ToString();
+            _logger.TaskPersistenceStrategyNotFound(originName);
             return null;
         }
 
@@ -486,9 +486,6 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     private async Task RecordFailureAsync(
         InstanceTask instanceTask,
         ITaskPersistenceStrategy? strategy,
-        string taskType,
-        string workflowKey,
-        long startTimestamp,
         string? errorMessage,
         CancellationToken cancellationToken)
     {
@@ -533,6 +530,89 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     }
 
     /// <summary>
+    /// The task to run: the caller's prepared (cloned + bound) instance when it supplied one — a FanOut item — else the
+    /// factory's. A factory failure is a failed Result (not retriable), recorded on the current span.
+    /// </summary>
+    private async Task<Result<WorkflowTask>> ResolveTaskAsync(
+        OnExecuteTask onExecuteTask,
+        TaskEngineExecutionOptions options,
+        long startTimestamp,
+        CancellationToken cancellationToken)
+    {
+        if (options.PreparedTask is not null)
+            return Result<WorkflowTask>.Ok(options.PreparedTask);
+
+        var taskResult = await _taskFactory.CreateExecutionTaskAsync(onExecuteTask.Task, cancellationToken);
+        if (taskResult.IsSuccess)
+            return Result<WorkflowTask>.Ok(taskResult.Value!);
+
+        var error = _errorFactory.CreateFromException(
+            new InvalidOperationException(taskResult.Error.Message ?? "Failed to create task"),
+            onExecuteTask.Task.Key,
+            UnknownTaskType,
+            (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+
+        TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, error.ErrorMessage, "TaskFactoryError");
+        return Result<WorkflowTask>.Fail(error.ToError());
+    }
+
+    /// <summary>
+    /// Writes the task's data output (when it has one) and completes its journal row. A strategy that completes in the
+    /// caller's transaction writes the journal row inside the append's row-lock transaction, right after the data row
+    /// (one commit); otherwise the output is appended first and the completion persisted after it. The journal
+    /// response is built only when it is persisted, reusing the materialized delta.
+    /// </summary>
+    private async Task PersistOutputAndCompletionAsync(
+        JsonData? delta,
+        StandardTaskResponse response,
+        InstanceTask instanceTask,
+        ITaskPersistenceStrategy? persistenceStrategy,
+        ScriptContext context,
+        WorkflowTask task,
+        CancellationToken cancellationToken)
+    {
+        var taskTypeStr = task.GetTaskType().ToString();
+        var responseJson = persistenceStrategy is not null
+            ? SerializeJournalResponse(response, delta)
+            : JsonData.Empty;
+
+        if (delta is not null && persistenceStrategy is { CompletesInCallerTransaction: true })
+        {
+            await AppendOutputAsync(delta, context, cancellationToken, async ct =>
+            {
+                instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
+                using (TaskExecutionActivityHelper.StartActivity(
+                           TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
+                {
+                    await persistenceStrategy.HandleCompletionInCallerTransactionAsync(instanceTask, ct);
+                }
+            });
+            return;
+        }
+
+        if (delta is not null)
+            await AppendOutputAsync(delta, context, cancellationToken);
+
+        instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
+        using (TaskExecutionActivityHelper.StartActivity(
+                   TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
+        {
+            await PersistCompletionAsync(persistenceStrategy, instanceTask, cancellationToken);
+        }
+    }
+
+    /// <summary>Logs one error-aware retry attempt; nothing is formatted when Information is off.</summary>
+    private void LogErrorAwareRetry(int attempt, int maxRetries, string taskKey, TimeSpan delay, string? error)
+    {
+        if (!_logger.IsEnabled(LogLevel.Information))
+            return;
+
+        _logger.LogInformation(
+            "Error-aware retry {Attempt}/{MaxRetries} for task {TaskKey}. Delay: {Delay}ms. Error: {Error}",
+            attempt, maxRetries, taskKey, delay.TotalMilliseconds, error);
+    }
+
+    /// <summary>
     /// The delta a task may write, given that instance data stays a JSON object (InstanceDataWriteService refuses
     /// anything else). An object is written. A JSON null carries nothing to merge, and neither does a non-object body of a
     /// response that already failed: its own failure (status, category — what error boundaries key on) goes on to the
@@ -544,8 +624,8 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         if (delta is null || delta.JsonElement.ValueKind == JsonValueKind.Object)
             return delta;
 
-        if (responseSucceeded && delta.JsonElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
-            refusal = WorkflowErrors.TaskOutputNotAnObject(taskKey, delta.JsonElement.ValueKind);
+        if (responseSucceeded && InstanceDataShape.NonObjectKind(delta.JsonElement.ValueKind) is { } kind)
+            refusal = WorkflowErrors.TaskOutputNotAnObject(taskKey, kind);
 
         return null;
     }
@@ -645,7 +725,6 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         TaskTrigger taskTrigger,
         TaskExecutionOrigin origin,
         ScriptContext context,
-        CompiledBoundaryChain boundaryChain,
         TaskEngineExecutionOptions options,
         CancellationToken cancellationToken)
     {
@@ -653,33 +732,13 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
         // 1. Load task from factory — skipped when the caller supplied an already prepared
         //    (cloned + bound) task instance, e.g. a FanOut item.
-        WorkflowTask task;
-        if (options.PreparedTask is not null)
-        {
-            task = options.PreparedTask;
-        }
-        else
-        {
-            var taskResult = await _taskFactory.CreateExecutionTaskAsync(onExecuteTask.Task, cancellationToken);
-            if (!taskResult.IsSuccess)
-            {
-                var error = _errorFactory.CreateFromException(
-                    new InvalidOperationException(taskResult.Error.Message ?? "Failed to create task"),
-                    onExecuteTask.Task.Key,
-                    UnknownTaskType,
-                    (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+        var taskResult = await ResolveTaskAsync(onExecuteTask, options, startTimestamp, cancellationToken);
+        if (!taskResult.IsSuccess)
+            return Result<TasksExecutionResult>.Fail(taskResult.Error);
 
-                TaskExecutionActivityHelper.AddFailedEvent(Activity.Current, error.ErrorMessage, "TaskFactoryError");
-
-                return Result<TasksExecutionResult>.Fail(error.ToError());
-            }
-
-            task = taskResult.Value!;
-        }
-
+        var task = taskResult.Value!;
         var taskType = task.GetTaskType();
         var taskTypeStr = taskType.ToString();
-        var workflowKey = context.Workflow?.Key ?? "N/A";
 
         Activity.Current?.SetTag(TelemetryConstants.TagNames.TaskType, taskTypeStr);
 
@@ -720,7 +779,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         var executorResult = _executorRegistry.GetExecutor(taskType);
         if (!executorResult.IsSuccess)
         {
-            await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
+            await RecordFailureAsync(instanceTask, persistenceStrategy,
                 executorResult.Error.Message, cancellationToken);
 
             var infraError = _errorFactory.CreateFromError(
@@ -759,7 +818,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // 9. Handle infrastructure error - return without boundary resolution (not retriable)
         if (!executeResult.IsSuccess)
         {
-            await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
+            await RecordFailureAsync(instanceTask, persistenceStrategy,
                 executeResult.Error.Message ?? "Unknown infrastructure error", cancellationToken);
 
             var infraError = _errorFactory.CreateFromError(
@@ -786,7 +845,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         delta = WritableOutput(delta, response.IsSuccess, task.Key, out var outputRefusal);
         if (outputRefusal is { } refusal)
         {
-            await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
+            await RecordFailureAsync(instanceTask, persistenceStrategy,
                 refusal.Message, cancellationToken);
 
             var outputError = _errorFactory.CreateFromError(
@@ -797,41 +856,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             return Result<TasksExecutionResult>.Ok(BusinessFailure(onExecuteTask, task.Key, outputError, startTimestamp, options, response));
         }
 
-        // Journal response: built only when it is persisted, and reusing the already-materialized
-        // Data delta instead of serializing response.Data a second time.
-        var responseJson = capturesJournal
-            ? SerializeJournalResponse(response, delta)
-            : JsonData.Empty;
-
-        if (delta is not null && persistenceStrategy is { CompletesInCallerTransaction: true })
-        {
-            // One commit for the data row and the journal row: the journal is written inside the
-            // append's row-lock transaction, right after the data row.
-            await AppendOutputAsync(delta, context, cancellationToken, async ct =>
-            {
-                instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
-                using (TaskExecutionActivityHelper.StartActivity(
-                           TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
-                {
-                    await persistenceStrategy.HandleCompletionInCallerTransactionAsync(instanceTask, ct);
-                }
-            });
-        }
-        else
-        {
-            if (delta is not null)
-                await AppendOutputAsync(delta, context, cancellationToken);
-
-            // Mark task completed with business status
-            instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
-
-            // Persist completion
-            using (TaskExecutionActivityHelper.StartActivity(
-                       TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
-            {
-                await PersistCompletionAsync(persistenceStrategy, instanceTask, cancellationToken);
-            }
-        }
+        await PersistOutputAndCompletionAsync(delta, response, instanceTask, persistenceStrategy, context, task, cancellationToken);
 
         // 11. Handle business failure
         // response.IsSuccess is already overridden by AcceptedStatusCodes in TaskExecutorBase,

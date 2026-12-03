@@ -74,16 +74,6 @@ public class InstanceRetryNonObjectBodyTests
     public void AMappedTransition_TakesANonObjectBody()
         => InstanceRetryAppService.RefuseNonObjectRetryBody(Failed(mapped: true), Input("[1, 2, 3]")).IsSuccess.ShouldBeTrue();
 
-    [Theory]
-    [InlineData("[1, 2, 3]", System.Text.Json.JsonValueKind.Array)]
-    [InlineData("\"text\"", System.Text.Json.JsonValueKind.String)]
-    [InlineData("""{ "name": "Ali" }""", null)]
-    [InlineData("null", null)]
-    [InlineData(null, null)]
-    public void NonObjectBodyKind_NamesTheKindTheCascadeRefusesBeforeUnfaultingTheParent(
-        string? attributes, System.Text.Json.JsonValueKind? expected)
-        => InstanceRetryAppService.NonObjectBodyKind(Input(attributes)).ShouldBe(expected);
-
     private static (Instance, WorkflowDefinition, InstanceTransition) FailedOn(string transitionKey, string fromState, bool mapped)
     {
         var mapping = mapped ? """, "mapping": { "location": "./src/Map.csx", "code": "Y2xhc3MgTWFwIHt9" }""" : "";

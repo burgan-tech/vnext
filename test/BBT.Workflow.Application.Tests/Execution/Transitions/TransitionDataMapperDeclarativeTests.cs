@@ -187,7 +187,7 @@ public sealed class TransitionDataMapperDeclarativeTests
     {
         var caller = Substitute.For<ICallerAccessor>();
         caller.IsAvailable.Returns(true);
-        caller.RolesAsync().Returns(Task.FromResult<IReadOnlyList<string>>(new[] { "approver" }));
+        caller.RolesAsync().Returns(Task.FromResult<IReadOnlyList<string>>(ApproverRoles));
         caller.HasRoleAsync(Arg.Any<string>()).Returns(call => Task.FromResult(call.Arg<string>() == "approver"));
         _callerFactory.ForHop(ExecutionActor.User, Arg.Any<IReadOnlyDictionary<string, string?>?>(), Arg.Any<CancellationToken>())
             .Returns(caller);
@@ -249,23 +249,43 @@ public sealed class TransitionDataMapperDeclarativeTests
 
     // ── a mapping script's output must be an object (instance data stays a JSON object) ───────────────────
 
-    public static TheoryData<object, string> NonObjectOutputs => new()
+    // Keyed by name so every theory row is serializable (and shown) by the test runner.
+    private static readonly Dictionary<string, Func<object?>> ScriptOutputs = new()
     {
-        { new List<int> { 1, 2, 3 }, "array" },
-        { new object[] { new { a = 1 } }, "array" },
-        { JsonDocument.Parse("[1]").RootElement.Clone(), "array" },
-        { new System.Text.Json.Nodes.JsonArray(1, 2), "array" },
-        { "text", "string" },
-        { 42, "number" },
-        { 1.5m, "number" },
-        { true, "boolean" },
+        ["list"] = () => new List<int> { 1, 2, 3 },
+        ["object-array"] = () => new object[] { new { a = 1 } },
+        ["json-element-array"] = () => JsonDocument.Parse("[1]").RootElement.Clone(),
+        ["json-node-array"] = () => new System.Text.Json.Nodes.JsonArray(1, 2),
+        ["string"] = () => "text",
+        ["int"] = () => 42,
+        ["decimal"] = () => 1.5m,
+        ["bool"] = () => true,
+        ["null"] = () => null,
+        ["anonymous"] = () => new { a = 1 },
+        ["dictionary"] = () => new Dictionary<string, object?> { ["a"] = 1 },
+        ["expando"] = () => new System.Dynamic.ExpandoObject(),
+        ["json-element-object"] = () => JsonDocument.Parse("""{"a":1}""").RootElement.Clone(),
+        ["json-element-null"] = () => JsonDocument.Parse("null").RootElement.Clone(),
+        ["json-node-object"] = () => new System.Text.Json.Nodes.JsonObject(),
+    };
+
+    public static TheoryData<string, string> NonObjectOutputs => new()
+    {
+        { "list", "array" },
+        { "object-array", "array" },
+        { "json-element-array", "array" },
+        { "json-node-array", "array" },
+        { "string", "string" },
+        { "int", "number" },
+        { "decimal", "number" },
+        { "bool", "boolean" },
     };
 
     [Theory]
     [MemberData(nameof(NonObjectOutputs))]
-    public async Task AScriptReturningANonObject_FailsWithInstance100058_NamingTheKindOnly(object output, string kind)
+    public async Task AScriptReturningANonObject_FailsWithInstance100058_NamingTheKindOnly(string output, string kind)
     {
-        ArrangeScriptReturning(output);
+        ArrangeScriptReturning(ScriptOutputs[output]());
         var (workflow, transition) = WorkflowWithTransition(output: Block(set: [("$.x", "1")]), withScript: true);
 
         var result = await Map(workflow, transition);
@@ -276,22 +296,17 @@ public sealed class TransitionDataMapperDeclarativeTests
         result.Error.Message!.ShouldNotContain("text");
     }
 
-    public static TheoryData<object?> ObjectOrNoOutputs => new()
-    {
-        null,
-        new { a = 1 },
-        new Dictionary<string, object?> { ["a"] = 1 },
-        new System.Dynamic.ExpandoObject(),
-        JsonDocument.Parse("""{"a":1}""").RootElement.Clone(),
-        JsonDocument.Parse("null").RootElement.Clone(),
-        new System.Text.Json.Nodes.JsonObject(),
-    };
-
     [Theory]
-    [MemberData(nameof(ObjectOrNoOutputs))]
-    public async Task AScriptReturningAnObjectOrNothing_Passes(object? output)
+    [InlineData("null")]
+    [InlineData("anonymous")]
+    [InlineData("dictionary")]
+    [InlineData("expando")]
+    [InlineData("json-element-object")]
+    [InlineData("json-element-null")]
+    [InlineData("json-node-object")]
+    public async Task AScriptReturningAnObjectOrNothing_Passes(string output)
     {
-        ArrangeScriptReturning(output);
+        ArrangeScriptReturning(ScriptOutputs[output]());
         var (workflow, transition) = WorkflowWithTransition(output: Block(set: [("$.x", "1")]), withScript: true);
 
         (await Map(workflow, transition)).IsSuccess.ShouldBeTrue();
@@ -325,6 +340,14 @@ public sealed class TransitionDataMapperDeclarativeTests
     internal static void SetOutput(Transition transition, MappingBlock block) =>
         typeof(Transition).GetProperty(nameof(Transition.Output))!.SetValue(transition, block);
 
+    private static readonly string[] ApproverRoles = ["approver"];
+
+    private static readonly JsonSerializerOptions DefinitionOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    };
+
     private static (Definitions.Workflow Workflow, Transition Transition) WorkflowWithTransition(
         MappingBlock output, bool withScript = false)
     {
@@ -340,11 +363,7 @@ public sealed class TransitionDataMapperDeclarativeTests
             "startTransition": {"key": "start", "from": null, "target": "state1", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null}
         }
         """;
-        var workflow = JsonSerializer.Deserialize<Definitions.Workflow>(json, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-        })!;
+        var workflow = JsonSerializer.Deserialize<Definitions.Workflow>(json, DefinitionOptions)!;
         workflow.SetReference(new Reference("mapping-flow", "test-domain", "sys-flows", "1.0.0"));
         var transition = workflow.GetState("state1").Value!.Transitions.First(t => t.Key == "tr1");
         SetOutput(transition, output);

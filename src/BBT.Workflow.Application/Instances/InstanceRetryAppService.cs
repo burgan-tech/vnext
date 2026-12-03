@@ -224,7 +224,8 @@ public sealed class InstanceRetryAppService(
             RouteValues = input.RouteValues
         };
 
-        logger.InstanceRetryRequested(subflowCorrelation.SubFlowInstanceId.ToString(), subflowCorrelation.SubFlowName);
+        var childId = subflowInput.Instance;
+        logger.InstanceRetryRequested(childId, subflowCorrelation.SubFlowName);
 
         return await instanceRetryGateway.RetryAsync(subflowInput, cancellationToken);
     }
@@ -334,7 +335,7 @@ public sealed class InstanceRetryAppService(
         // A non-object body would be refused by the child's own retry — after the parent below is already unfaulted with
         // its incident resolved. The parent cannot see whether the child's failed transition maps its body, so it refuses
         // any non-object body here, before touching anything; a mapped child takes such a body by its own retry endpoint.
-        if (NonObjectBodyKind(input) is { } kind)
+        if (InstanceDataShape.NonObjectKind(input.Data?.Attributes) is { } kind)
             return Result<RetryInstanceOutput>.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
 
         // Child exists and is Faulted: unfault the parent — committed before the child retry runs,
@@ -526,7 +527,7 @@ public sealed class InstanceRetryAppService(
 
     /// <summary>
     /// Builds the restart's execution context and invokes the subflow-start handler, both resolved
-    /// from a FRESH DI scope/unit of work (<see cref="IServiceScopeFactory.ExecuteWithWorkflowAsync"/>)
+    /// from a FRESH DI scope/unit of work (<c>IServiceScopeFactory.ExecuteWithWorkflowAsync</c>)
     /// rather than this app service's own ambient one.
     /// <para>
     /// <c>TransitionContextFactory.CreateAsync</c> and <c>StartSubflowJobHandler.HandleAsync</c>
@@ -749,7 +750,7 @@ public sealed class InstanceRetryAppService(
     {
         // Only a resolved transition WITHOUT a mapping is refused here. One the definition no longer resolves (or a
         // mapped one) is left to the pipeline, which validates the body against the transition it actually runs.
-        if (NonObjectBodyKind(input) is not { } kind
+        if (InstanceDataShape.NonObjectKind(input.Data?.Attributes) is not { } kind
             || data.Workflow.FindTransitionInState(data.Transition.TransitionId, data.Transition.FromState) is not { HasDataMapping: false })
         {
             return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Ok(data);
@@ -757,13 +758,6 @@ public sealed class InstanceRetryAppService(
 
         return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
     }
-
-    /// <summary>The JSON kind of a retry body that is not an object (array, string, number, boolean); null otherwise.</summary>
-    internal static System.Text.Json.JsonValueKind? NonObjectBodyKind(RetryInstanceInput input)
-        => input.Data?.Attributes is { ValueKind: not (System.Text.Json.JsonValueKind.Object
-                or System.Text.Json.JsonValueKind.Null or System.Text.Json.JsonValueKind.Undefined) } body
-            ? body.ValueKind
-            : null;
 
     /// <summary>
     /// Unfault the instance and persist the change.
