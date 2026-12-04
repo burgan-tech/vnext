@@ -11,7 +11,7 @@ status: pending
 - vNext PR: the vnext#1233 PR of milestone v0.0.109
 - Milestone: v0.0.109
 - Issue: https://github.com/burgan-tech/vnext/issues/1233
-- Prepared change: vnext-docs branch `docs/json-patch-update-data` (from `main` 87accbe), not pushed, not built
+- Prepared change: vnext-docs branch `docs/json-patch-update-data` (from `main` 87accbe, commit 3deaad9), pushed; no PR yet
 
 ## What changed in the runtime
 
@@ -36,7 +36,7 @@ and instance-data pages, the TR REST API page; the EN tree has no REST API page)
 
 ## Acceptance
 
-- `npm run build` passes on the branch (not run: no `node_modules` locally).
+- `npm run build` and `npm run typecheck` pass on the branch (both locales build; the broken-anchor warnings are in older blog posts).
 - The page's example request round-trips against a runtime with the feature.
 
 ## Out of scope

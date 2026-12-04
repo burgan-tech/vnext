@@ -11,7 +11,7 @@ status: pending
 - vNext PR: the vnext#1233 PR of milestone v0.0.109
 - Milestone: v0.0.109
 - Issue: https://github.com/burgan-tech/vnext/issues/1233
-- Prepared change: vnext-schema branch `feature/json-patch-input-format` (from `master` b3f6172), not pushed
+- Prepared change: vnext-schema branch `feature/json-patch-input-format` (from `master` b3f6172, commit 4578f85), pushed; no PR yet
 
 ## What changed in the runtime
 
