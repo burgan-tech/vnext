@@ -580,7 +580,7 @@ public sealed class EfCoreInstanceRepository(
     }
 
     /// <inheritdoc />
-    public async Task<bool> TryAttachCreatedAsync(Instance instance, CancellationToken cancellationToken = default)
+    public async Task<bool> TryAttachHandedOverAsync(Instance instance, CancellationToken cancellationToken = default)
     {
         // Events left on the aggregate would ride this unit of work's next save and be published again.
         if (instance.GetDomainEvents().Count > 0)
@@ -1348,6 +1348,96 @@ public sealed class EfCoreInstanceRepository(
         var dbSet = await GetDbSetAsync();
         return await QueryExecutionSnapshotAsync(dbSet.AsNoTracking(), identifier, cancellationToken);
     }
+
+    /// <inheritdoc />
+    public async Task<InstanceIntakeLoad?> LoadForIntakeAsync(
+        string identifier,
+        CancellationToken cancellationToken = default)
+    {
+        if (!LatestOnlyLoading)
+        {
+            var snapshot = await GetExecutionSnapshotAsync(identifier, cancellationToken);
+            return snapshot is null ? null : new InstanceIntakeLoad(snapshot, null);
+        }
+
+        IQueryable<Instance> query;
+        using (PipelineStepActivityHelper.StartOperationActivity(QueryPrepareSpan))
+        {
+            query = (await base.WithDetailsAsync())
+                .AsNoTracking()
+                .Include(i => i.DataList.Where(d => d.IsLatest))
+                .AsSingleQuery();
+        }
+
+        using (PipelineStepActivityHelper.StartOperationActivity(QueryExecuteSpan))
+        {
+            var row = Guid.TryParse(identifier, out var instanceId)
+                ? await ProjectIntake(query.Where(i => i.Id == instanceId)).FirstOrDefaultAsync(cancellationToken)
+                : null;
+
+            // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
+            // keeps the fallback deterministic, mirroring QueryExecutionSnapshotAsync.
+            row ??= await ProjectIntake(query
+                    .Where(i => i.Key == identifier)
+                    .OrderByDescending(i => i.CreatedAt))
+                .FirstOrDefaultAsync(cancellationToken);
+            if (row is null)
+                return null;
+
+            var instance = row.Instance;
+            var active = row.ActiveSubFlow;
+            if (row.OpenCorrelations > (active is null ? 0 : 1))
+            {
+                // Another open child (a SubProcess) beside the active SubFlow: the whole open set, as the
+                // read-only load reads it.
+                var id = instance.Id;
+                instance.AcceptLoadedChildCorrelations(await (await GetDbContextAsync()).Set<InstanceCorrelation>()
+                    .AsNoTracking()
+                    .Where(c => c.ParentInstanceId == id && !c.IsCompleted)
+                    .ToListAsync(cancellationToken));
+            }
+            else if (active is not null)
+            {
+                instance.AcceptLoadedChildCorrelations([active]);
+            }
+
+            MarkIfPartiallyLoaded(instance);
+            var snapshot = new InstanceExecutionSnapshot(
+                instance.Id,
+                instance.Key,
+                instance.Status,
+                instance.CurrentState,
+                instance.Flow,
+                instance.FlowVersion,
+                active is not null,
+                active is null
+                    ? null
+                    : new ActiveSubFlowRef(active.SubFlowInstanceId, active.SubFlowDomain, active.SubFlowName, active.SubFlowVersion),
+                instance.EffectiveStatus);
+            return new InstanceIntakeLoad(snapshot, instance);
+        }
+    }
+
+    /// <summary>
+    /// An instance row read by the intake: the aggregate (with the query's includes), how many child correlations
+    /// were open, and the open blocking SubFlow (<c>S</c>) one — all in the same statement, so the proxy decision
+    /// and an instance whose only open child is that SubFlow cost one command.
+    /// </summary>
+    private sealed record InstanceIntakeRow(Instance Instance, int OpenCorrelations, InstanceCorrelation? ActiveSubFlow);
+
+    /// <remarks>
+    /// The active SubFlow member uses the snapshot projection's filter and order
+    /// (<see cref="ProjectExecutionSnapshot"/>): served by IX_InstancesCorrelations_ActiveBlockingSubFlow, earliest
+    /// first. At most one blocking S correlation is open at a time; the ordering only makes the pick deterministic.
+    /// </remarks>
+    private static IQueryable<InstanceIntakeRow> ProjectIntake(IQueryable<Instance> query) =>
+        query.Select(i => new InstanceIntakeRow(
+            i,
+            i.ChildCorrelations.Count(c => !c.IsCompleted),
+            i.ChildCorrelations
+                .Where(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)
+                .OrderBy(c => c.CreatedAt)
+                .FirstOrDefault()));
 
     /// <summary>
     /// Core execution-snapshot projection over an instance queryable. Internal so integration tests

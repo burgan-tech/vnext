@@ -174,7 +174,7 @@ instance anyway).
 
 | Input | Output | Invariants |
 | --- | --- | --- |
-| `WorkflowExecutionContext` | `TransitionExecutionContext` | Initial/fresh entry loads workflow and active instance; an uninterrupted inline hop reuses the previous workflow/instance. |
+| `WorkflowExecutionContext` | `TransitionExecutionContext` | Initial/fresh entry loads workflow and active instance, unless it is handed one: the instance its start just created (`CreatedInstance`) or the one a transition request's intake read (`IntakeInstance`, `LoadForIntakeAsync`), attached Unchanged ([inline-chain-context-reuse](inline-chain-context-reuse.md)); an uninterrupted inline hop reuses the previous workflow/instance. |
 | Ordered `ITransitionStep` list | Mutated instance and directives | Steps execute by `LifecycleOrder`. |
 | `PipelineDirectives` | Post-commit jobs, deferred events, next transition | Directives are consumed explicitly to avoid repeated work. |
 | `WorkflowExecutionContext.InitialDataPersisted` (start only) | Step 20 appends no data | The instance's creation already stored the start payload as its initial version and the start transition maps nothing, so the hop's own append could only dedup to no row. A mapped start, a `history: none` flow, a payload-less start and an async start's job re-entry keep the append. Transport-only, never copied onto a continuation hop. |

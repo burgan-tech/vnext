@@ -371,9 +371,9 @@ public class InstanceCommandAppServiceResponseEnrichmentTests : IDisposable
 
     private void SetupActiveSnapshot(Guid instanceId)
         => _instanceRepository
-            .GetExecutionSnapshotAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
-            .Returns(new InstanceExecutionSnapshot(
-                instanceId, "key", InstanceStatus.Active, "state1", Flow, Version, false));
+            .LoadForIntakeAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
+            .Returns(new InstanceIntakeLoad(new InstanceExecutionSnapshot(
+                instanceId, "key", InstanceStatus.Active, "state1", Flow, Version, false), null));
 
     private void SetupReload(Guid instanceId)
         => _instanceRepository

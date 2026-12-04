@@ -22,8 +22,9 @@ POST .../instances/start  |  PATCH .../transitions/{key}     the HTTP server spa
 ├─ Instance.Create                        start only — aggregate + start-transition validation + INSERT
 │  └─ Instance.AppendData                   + initial data version + RequiresNew commit
 ├─ Instance.Timeout.Schedule              start only, when the workflow declares a timeout
-├─ Transition.Intake                      every transition request — execution snapshot + definition
-│                                           resolve + Busy fast-fail (vnext.instance.busy)
+├─ Transition.Intake                      every transition request — the instance read (LoadForIntakeAsync:
+│                                           instance⋈latest data + active SubFlow, 1 Db.SELECT; +1 for another open
+│                                           child) + definition resolve + Busy fast-fail (vnext.instance.busy)
 ├─ Lock.Acquire/vnext:{domain}:{flow}:{id}   async accept — admission lock
 ├─ Transition.Enqueue                     async accept — job row + gateway path + RequiresNew commit
 ├─ BackgroundJob.Arm/{type}/{key}         async accept — the Dapr scheduler arm round-trip
@@ -39,7 +40,8 @@ TransitionJob.Execute/start-login          the transaction (async path)
 ├─ Transition.LoadContext                TransitionContextFactory
 │  ├─ Cache.Get/{cacheKey}               CacheSet (cache.source = l1|l2|backend)
 │  │  └─ Cache.Write/{cacheKey}         write-back, ONLY on a backend miss
-│  └─ Instance.Load                      GetActiveAsync
+│  └─ Instance.Load                      GetActiveAsync — absent when the intake's read or the created
+│                                          instance is attached (vnext.context.source = intake | created)
 │     ├─ Instance.Query.Prepare          query/include construction
 │     └─ Instance.Query.Execute          compile → command(s) → materialize
 │     └─ Db.SELECT × 1–2 | × 3           latest-only: instance⋈latest data (+ open correlations if any); else split ×3
@@ -224,7 +226,7 @@ name is also readable as `BackgroundJob.Arm/{type}/{key}`, but the full unique n
 | `Inbox.Forward` | `BBT.Workflow.Workers.Inbox` | kind `Client`, `span.category=business`, `vnext.domain`, `vnext.flow.key`, `vnext.instance.id` | `DaprOrchestrationForwarder`: the Inbox worker's only outbound call, to the orchestration endpoint that does the work. Separates a delayed delivery from a deliberately dropped one. The enclosing `*.Handle` consumer span now ends in `Error` (`error.type` + exception event) when the handler throws — an isolated delivery is its own trace, so the error Aether records on `Inbox.Process` never reached it. |
 | `Event.Intake` | `BBT.Workflow.Pipeline` | `vnext.domain`, `vnext.flow.key`, `vnext.event.action`, `vnext.transition.key` (when given) | `EventAppService` entry for an event delivery: definition resolve, the mapping script (`Script.Execute`, `vnext.script.kind=eventMapping`) and correlation. `Event.ResolveInstance` is its child when the mapping yields a selector and no key — a filtered scan of the instance store. |
 | `Schedule.Start` | `BBT.Workflow.Pipeline` | `vnext.domain`, `vnext.flow.key` | `InstanceScheduleAppService` entry for one scheduler tick (`POST .../instances/schedule`): the tick-derived key and the delegated start. Takes no lock of its own — the endpoint assumes Dapr delivers a tick to a single replica (see `docs/domain/scheduled-workflow-start.md` § Delivery assumption). |
-| `Transition.Intake` | `BBT.Workflow.Pipeline` | `vnext.transition.key`, `vnext.instance.busy` (the Busy flag the fast-fail projection read) | Head of `InstanceCommandAppService.TransitionAsync`: `GetExecutionSnapshotAsync` + the definition resolve + the Busy fast-fail verdict. Runs for **every** transition request (sync and async); a Busy rejection still produces the span. |
+| `Transition.Intake` | `BBT.Workflow.Pipeline` | `vnext.transition.key`, `vnext.instance.busy` (the Busy flag the fast-fail projection read) | Head of `InstanceCommandAppService.TransitionAsync`: `LoadForIntakeAsync` (the instance, handed to the execution, and the admission snapshot from the same row) + the definition resolve + the Busy fast-fail verdict. Runs for **every** transition request (sync and async); a Busy rejection still produces the span. |
 | `Transition.Enqueue` | `BBT.Workflow.Pipeline` | `vnext.transition.key`, `vnext.job.name`, `vnext.enqueue.path` (`Direct` \| `Outbox` — which delivery path the enqueue gateway took) | `AsyncTransitionStrategy.EnqueueAndSaveJobAsync`: the durable half of the async accept — job row, gateway decision, `RequiresNew` commit — run under the status lock. Was the unnamed remainder of the 202 server span. |
 | `BackgroundJob.Arm/{type}/{key}` | `BBT.Workflow.BackgroundJobs` | `vnext.job.name`, `vnext.job.type`, `vnext.transition.key`, `vnext.state.from`, `span.category=business`; `ActivityStatusCode.Error` + message when `ArmAsync` throws (rethrown) | `BackgroundJobActivityHelper.StartArmActivity` around `IBackgroundJobArmHandle.ArmAsync` in `AsyncTransitionStrategy`: the controlled-cardinality type and transition key are visible in the waterfall, while the unique scheduler job name remains a tag. Aether's own `BackgroundJob.Schedule*` spans are Verbose-gated. Automatic continuations do not arm jobs. |
 | `Events.PublishDeferred` | `BBT.Workflow.Pipeline` | `vnext.transition.key` | Staging deferred domain events onto the transactional outbox before the commit. The removed `EventHook.*` model is documented only as historical evidence in [Event Trace Chain](event-trace-chain.md). |

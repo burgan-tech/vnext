@@ -802,8 +802,9 @@ public sealed class InstanceCommandAppService(
         // delivery, a relayed subflow forward — keeps its trigger, only the key is refreshed.
         using var episode = WorkflowTraceLane.UseEpisode(TelemetryConstants.ActivationTriggers.Manual, transitionKey); // skipcq: CS-W1100 — the episode scope ends on dispose
 
-        // 1) Light Busy check FIRST — a single-row projection (no DataList, no includes) so a
-        //    Busy rejection never pays the full aggregate load. The snapshot also carries the
+        // 1) Busy check FIRST, from the intake's one read: the instance row with its latest data row and
+        //    open correlations, and the admission snapshot built from it (LoadForIntakeAsync). A Busy
+        //    rejection pays the data row's bytes, never another command. The snapshot also carries the
         //    bound Flow/FlowVersion, so the workflow definition is resolved ONCE here (from the
         //    component cache) and reused for the rest of the request. Classification decides the
         //    fast-fail: cancel/exit/updateData are exempt, and a Busy parent with an active
@@ -811,13 +812,16 @@ public sealed class InstanceCommandAppService(
         //    (step 3), anything else runs on the parent. This is a fast-fail only — the
         //    authoritative decision is the reserve under the status lock.
         InstanceExecutionSnapshot? snapshot;
+        Instance? intakeInstance;
         Definitions.Workflow? workflowDefinition = null;
         // Named because it is the head of every transition request and used to sit unattributed
         // under the server span: the projection and the definition resolve, with the Busy verdict.
         using (var intake = PipelineStepActivityHelper.StartTransitionActivity(
                    "Transition.Intake", transitionKey))
         {
-            snapshot = await instanceRepository.GetExecutionSnapshotAsync(instance, cancellationToken);
+            var intakeLoad = await instanceRepository.LoadForIntakeAsync(instance, cancellationToken);
+            snapshot = intakeLoad?.Snapshot;
+            intakeInstance = intakeLoad?.Instance;
 
             if (snapshot is not null)
             {
@@ -844,11 +848,10 @@ public sealed class InstanceCommandAppService(
             }
         }
 
-        // 2) Admitted. The intake does NOT materialize the aggregate: everything left to do here —
-        //    build the dispatch context, stamp the response headers — reads Id/Flow/FlowVersion/Key,
-        //    all of which the projection above already carries. The execution entry loads the
-        //    aggregate for real, in its own scope and DbContext; loading it here as well was a
-        //    second ~20 ms round trip for a copy that could not be handed across that boundary.
+        // 2) Admitted. Everything left to do here — build the dispatch context, stamp the response
+        //    headers — reads Id/Flow/FlowVersion/Key from the snapshot. The aggregate read with it is
+        //    handed to the execution entry (WorkflowExecutionContext.IntakeInstance), which attaches it
+        //    Unchanged in its own unit of work instead of reading the row again.
         // Reproduced verbatim from the aggregate load this replaces (EfCoreInstanceRepository's
         // GetResultAsync): same code, same message. WorkflowErrors.InstanceNotFound is a DIFFERENT
         // code (NotFoundInstanceData) despite the name, and using it here would silently change the
@@ -901,6 +904,7 @@ public sealed class InstanceCommandAppService(
         }
 
         var context = BuildTransitionContext(snapshot, transitionKey, input, workflowDefinition!);
+        context.IntakeInstance = intakeInstance;
 
         // No validation here. Validation belongs to the execution entry, and both entries run it
         // before any side effect: the async strategy validates before it flips Busy and enqueues,

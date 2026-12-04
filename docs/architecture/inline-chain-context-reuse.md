@@ -79,14 +79,14 @@ The runtime must perform a fresh authoritative load after:
 post-commit work. If the parent continues afterward, the next stage enters a new scope and uses
 `CreateAsync`; it never carries the old tracked entity across DbContexts.
 
-### One exception: the start hop takes the instance its request created
+### Exception: the start hop takes the instance its request created
 
 A sync start creates the instance in its own committed unit of work (`Instance.Create`) and then runs
 the start transition as stage 0 in a new scope. That stage used to read back the row it had just
 written — two SELECTs, the instance with its data row and its correlations. The start path now hands
 the created instance over (`WorkflowExecutionContext.CreatedInstance`, transport-only, used once) and
 `CreateAsync` attaches it **Unchanged** to the stage's DbContext
-(`IInstanceRepository.TryAttachCreatedAsync`) instead of loading it. This is not the forbidden carry:
+(`IInstanceRepository.TryAttachHandedOverAsync`) instead of loading it. This is not the forbidden carry:
 
 - nothing ran in between — the creation committed and nothing else has seen the row yet, so the
   in-memory values are the committed ones (checked column by column against a fresh read on every
@@ -107,6 +107,27 @@ again), when the stage already tracks one of its keys, when the carried id does 
 `history: none` flow (its creation buffers the payload in memory, which a loaded instance would not
 carry; its async accept keeps the probe too). `Transition.LoadContext` reports
 `vnext.context.source=created` for the handover.
+
+### The transition request's intake read
+
+A transition request reads the instance once, at its intake (`Transition.Intake`,
+`IInstanceRepository.LoadForIntakeAsync`): the instance row, its latest data row and its open child
+correlations, no-tracking, with the admission snapshot (Busy fast-fail, terminal refusal, SubFlow proxy)
+built from that same row. The active SubFlow correlation is projected in the same statement, so the proxy
+decision and an instance whose only open child is that SubFlow cost one command; another open child (a
+SubProcess) adds the open set as a second. The intake hands the aggregate to the execution entry
+(`WorkflowExecutionContext.IntakeInstance`, transport-only, used once), and `CreateAsync` attaches it
+Unchanged instead of loading it again — the sync pipeline's context and the async accept's alike. The async
+accept keeps its duplicate-job probe: unlike a created instance, an intake read proves nothing about jobs.
+
+It is the same handover as the created instance, and the same guards hold: nothing has written through this
+request yet, the reserve CAS still decides who owns the instance, and the flush's head check still catches a
+data version written meanwhile. The only difference from the load it replaces is the moment of the read — a
+few milliseconds earlier (definition resolve, proxy check). It falls back to the load in the same cases as
+the created instance, and for a terminal instance (the reserved cancel of a Faulted one), whose admission
+the load decides. With `WorkflowExecution:LatestOnlyInstanceLoading` off, the intake reads only the
+snapshot projection and the execution loads as before. `Transition.LoadContext` reports
+`vnext.context.source=intake` for this handover.
 
 ## Data Consistency
 

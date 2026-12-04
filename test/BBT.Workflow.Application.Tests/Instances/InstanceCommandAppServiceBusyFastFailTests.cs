@@ -292,8 +292,8 @@ public class InstanceCommandAppServiceBusyFastFailTests : IDisposable
         // has to come from here — it used to fall out of the aggregate load.
         var instanceId = Guid.NewGuid();
         _instanceRepository
-            .GetExecutionSnapshotAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
-            .Returns((InstanceExecutionSnapshot?)null);
+            .LoadForIntakeAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
+            .Returns((InstanceIntakeLoad?)null);
 
         var result = await _service.TransitionAsync(
             instanceId.ToString(), "regular-transition", CreateInput(), CancellationToken.None);
@@ -517,9 +517,9 @@ public class InstanceCommandAppServiceBusyFastFailTests : IDisposable
 
     private void SetupSnapshot(Guid instanceId, InstanceStatus status, bool hasActiveSubFlow)
         => _instanceRepository
-            .GetExecutionSnapshotAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
-            .Returns(new InstanceExecutionSnapshot(
-                instanceId, "key", status, "state1", Flow, Version, hasActiveSubFlow));
+            .LoadForIntakeAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
+            .Returns(new InstanceIntakeLoad(new InstanceExecutionSnapshot(
+                instanceId, "key", status, "state1", Flow, Version, hasActiveSubFlow), null));
 
     private static TransitionInput CreateInput()
         => new(Domain, Flow, new TransitionDataInput(null), sync: true)
