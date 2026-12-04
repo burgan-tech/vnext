@@ -19,7 +19,7 @@ namespace BBT.Workflow.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.4")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -296,9 +296,6 @@ namespace BBT.Workflow.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("InstanceId")
-                        .HasDatabaseName("IX_InstanceAgentDecisions_InstanceId");
-
                     b.HasIndex("RunId")
                         .IsUnique()
                         .HasDatabaseName("UX_InstanceAgentDecisions_RunId");
@@ -506,9 +503,6 @@ namespace BBT.Workflow.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("InstanceId")
-                        .HasDatabaseName("IX_InstanceAgentToolCalls_InstanceId");
-
                     b.HasIndex("RunId", "Sequence")
                         .HasDatabaseName("IX_InstanceAgentToolCalls_Run_Sequence");
 
@@ -643,24 +637,6 @@ namespace BBT.Workflow.Migrations
 
                     b.HasIndex("EffectiveState")
                         .HasDatabaseName("IX_Instances_EffectiveState");
-
-                    b.HasIndex("HasActiveIncident")
-                        .HasDatabaseName("IX_Instances_HasActiveIncident")
-                        .HasFilter("\"HasActiveIncident\" = true");
-
-                    b.HasIndex("LongPollAckToken")
-                        .HasDatabaseName("IX_Instances_LongPollAckToken")
-                        .HasFilter("\"LongPollAckToken\" IS NOT NULL");
-
-                    b.HasIndex("CurrentState", "Status")
-                        .HasDatabaseName("IX_Instances_CurrentState_Status");
-
-                    b.HasIndex("LastTouchedAt", "Id")
-                        .HasDatabaseName("IX_Instances_Active_LastTouched_Id")
-                        .HasFilter("\"Status\" = 'A'");
-
-                    b.HasIndex(new[] { "Key" }, "IX_Instances_Active_Key")
-                        .HasFilter("\"Status\" = 'A'");
 
                     b.HasIndex(new[] { "CreatedAt", "Id" }, "IX_Instances_CreatedAt_Id")
                         .IsDescending(true, false);
@@ -807,9 +783,6 @@ namespace BBT.Workflow.Migrations
                     b.HasIndex("SubFlowInstanceId")
                         .IsUnique()
                         .HasDatabaseName("UX_InstancesCorrelations_SubFlowInstanceId");
-
-                    b.HasIndex(new[] { "ParentInstanceId" }, "IX_InstancesCorrelations_ActiveBlockingSubFlow")
-                        .HasFilter("\"IsCompleted\" = false AND \"SubFlowType\" = 'S'");
 
                     b.HasIndex(new[] { "ParentInstanceId" }, "IX_InstancesCorrelations_ActiveByParent_Covering")
                         .HasFilter("\"IsCompleted\" = false");
@@ -1020,17 +993,6 @@ namespace BBT.Workflow.Migrations
                         .HasColumnType("character varying(100)");
 
                     b.HasKey("Id");
-
-                    b.HasIndex("JobId")
-                        .IsUnique();
-
-                    b.HasIndex("Domain", "CreatedAt")
-                        .HasDatabaseName("IX_InstanceJobs_Active_Domain_CreatedAt")
-                        .HasFilter("\"IsActive\" = true");
-
-                    b.HasIndex("FlowName", "CreatedAt")
-                        .HasDatabaseName("IX_InstanceJobs_Active_Flow_CreatedAt")
-                        .HasFilter("\"IsActive\" = true");
 
                     b.HasIndex("InstanceId", "JobName")
                         .HasDatabaseName("IX_InstanceJobs_Active_Instance_JobName")

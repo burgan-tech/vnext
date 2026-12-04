@@ -125,9 +125,10 @@ public sealed class InstanceIncidentsBackfillMigrationTests : IAsyncLifetime
         (await ScalarAsync<string>(verify,
             "SELECT is_generated FROM information_schema.columns WHERE table_name = 'Instances' AND column_name = 'HasActiveIncident'"))
             .ShouldBe("NEVER");
+        // IX_Instances_HasActiveIncident was later dropped by DropUnusedInstanceIndexes.
         (await ScalarAsync<long>(verify,
             "SELECT count(*) FROM pg_indexes WHERE tablename = 'Instances' AND indexname = 'IX_Instances_HasActiveIncident'"))
-            .ShouldBe(1);
+            .ShouldBe(0);
     }
 
     [Fact]

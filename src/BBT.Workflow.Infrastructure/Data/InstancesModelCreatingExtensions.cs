@@ -53,12 +53,6 @@ public static class InstancesModelCreatingExtensions
             b.HasIndex(p => p.EffectiveState)
                 .HasDatabaseName("IX_Instances_EffectiveState");
 
-            // Serves the monitor's state-distribution counts (WHERE CurrentState = x AND
-            // Status = y) and any state+status filtered listing — without it every such
-            // count is a sequential scan.
-            b.HasIndex(p => new { p.CurrentState, p.Status })
-                .HasDatabaseName("IX_Instances_CurrentState_Status");
-
             b.Property(p => p.Stage)
                 .HasMaxLength(InstanceConstants.MaxStageLength);
 
@@ -89,21 +83,13 @@ public static class InstancesModelCreatingExtensions
 
             // Long-poll acknowledge marker (declarative long-poll termination on state entry).
             b.Property(p => p.LongPollAckToken);
-            b.HasIndex(p => p.LongPollAckToken)
-                .HasDatabaseName("IX_Instances_LongPollAckToken")
-                .HasFilter("\"LongPollAckToken\" IS NOT NULL");
 
             // Denormalized "has an unresolved incident" flag maintained by the aggregate
             // (AddIncident / ResolveOpenIncidents). Lets every hot-path guard and the state-function
-            // fingerprint answer without touching the InstanceIncidents table. Partial index on the
-            // rare true value serves "which instances need attention" listings.
+            // fingerprint answer without touching the InstanceIncidents table.
             b.Property(p => p.HasActiveIncident)
                 .IsRequired()
                 .HasDefaultValue(false);
-
-            b.HasIndex(p => p.HasActiveIncident)
-                .HasDatabaseName("IX_Instances_HasActiveIncident")
-                .HasFilter("\"HasActiveIncident\" = true");
 
             // Runtime-only marker set by LoadActiveIncidentsAsync; never persisted.
             b.Ignore(p => p.IncidentsLoaded);
@@ -143,9 +129,9 @@ public static class InstancesModelCreatingExtensions
                 .FindNavigation(nameof(Instance.ChildCorrelations))
                 ?.SetPropertyAccessMode(PropertyAccessMode.Field);
 
-            // STORED GENERATED column: COALESCE(ModifiedAt, CreatedAt), paired with
-            // IX_Instances_Active_LastTouched_Id below for incremental scans of active instances by last change.
-            // No code reads it today: its one reader (a full-history component load) was removed (#1192).
+            // STORED GENERATED column: COALESCE(ModifiedAt, CreatedAt).
+            // Kept untouched in schema, though no code reads it today: its one reader (a full-history
+            // component load) was removed (#1192) and IX_Instances_Active_LastTouched_Id was dropped.
             b.Property<DateTime>("LastTouchedAt")
                 .HasColumnType("timestamp with time zone")
                 .HasComputedColumnSql("COALESCE(\"ModifiedAt\", \"CreatedAt\")", stored: true);
@@ -155,24 +141,10 @@ public static class InstancesModelCreatingExtensions
             b.Property<DateTime?>(InstanceContinuationClaim.ColumnName)
                 .HasColumnType("timestamp with time zone");
 
-            // Runtime hot-path partial indexes. Runtime DB queries only ever filter by
-            // Status = 'A' (Active); 'B' (Busy) is consumed in-memory and 'F' (Faulted)
-            // retry path performs a PK lookup. Keeping the partial filter narrow lets the
-            // planner pick these indexes for Status == InstanceStatus.Active LINQ queries.
-            b.HasIndex(new[] { "Key" }, "IX_Instances_Active_Key")
-                .HasFilter("\"Status\" = 'A'");
-
-            // Full (non-partial) Key index. FindByIdentifierAsync /
-            // FindByIdentifierAsReadOnlyAsync probe by Key without a Status filter, so the
-            // partial IX_Instances_Active_Key above cannot serve those lookups. This index
-            // covers Key probes across all statuses while the partial index keeps the
-            // active-only fast path compact. The named-overload form is required so EF
-            // Core does not deduplicate the two Key indexes into a single model entry.
+            // Full (non-partial) Key index covering Key lookups across all statuses
+            // (FindByIdentifierAsync, FindByIdentifierAsReadOnlyAsync, FindActiveByKey*,
+            // AnyActiveByKeyAsync, and Status='A' AND Key=@k lookups).
             b.HasIndex(new[] { "Key" }, "IX_Instances_Key");
-
-            b.HasIndex("LastTouchedAt", "Id")
-                .HasFilter("\"Status\" = 'A'")
-                .HasDatabaseName("IX_Instances_Active_LastTouched_Id");
 
             b.HasIndex(new[] { "CreatedAt", "Id" }, "IX_Instances_CreatedAt_Id")
                 .IsDescending(true, false);
@@ -325,14 +297,9 @@ public static class InstancesModelCreatingExtensions
                     p.ParentState
                 });
 
-            // Tiny partial index dedicated to the blocking-subflow predicate evaluated on
-            // every transition (AnyActiveSubFlowByParentAsync / FindActiveSubFlowByParentAsync).
-            b.HasIndex(new[] { nameof(InstanceCorrelation.ParentInstanceId) }, "IX_InstancesCorrelations_ActiveBlockingSubFlow")
-                .HasFilter("\"IsCompleted\" = false AND \"SubFlowType\" = 'S'");
-
             // Unfiltered counterpart for the reads that must see completed rows too: GetByParentAsync
             // (state-function correlation list, instance-correlation tree, monitor) and the correlation aggregates
-            // in ProjectStateFingerprint. Neither partial index above can serve those — both exclude
+            // in ProjectStateFingerprint. The partial index above cannot serve those — it excludes
             // exactly the completed rows these reads are after.
             b.HasIndex(new[] { nameof(InstanceCorrelation.ParentInstanceId) }, "IX_InstancesCorrelations_ByParent");
 
@@ -398,8 +365,6 @@ public static class InstancesModelCreatingExtensions
                     .HasFilter("\"IsLatest\" = true")
                     .HasDatabaseName("IX_InstancesData_Data_Gin");
             });
-
-            b.HasIndex(p => p.InstanceId);
 
             // Unique index: line-scoped VersionNo — the ordinal is unique WITHIN one semantic
             // Version string of an instance (each version line restarts at 1).
@@ -480,17 +445,20 @@ public static class InstancesModelCreatingExtensions
                 .HasForeignKey(p => p.InstanceId)
                 .OnDelete(DeleteBehavior.Cascade);
 
-            // Partial index for GetLatestIncompleteAsync (Retry path & in-flight checks).
-            // Most transitions complete quickly, so the IS NULL subset stays small/hot.
-            b.HasIndex(p => new { p.InstanceId, p.StartedAt })
-                .HasFilter("\"FinishedAt\" IS NULL")
-                .HasDatabaseName("IX_InstanceTransitions_Incomplete");
-
             // Partial index for GetLastCompletedManualTransitionAsync. TriggerType = 0 is
             // Manual (default value, see TriggerType.Manual mapping above).
             b.HasIndex(p => new { p.InstanceId, p.FinishedAt })
                 .HasFilter("\"FinishedAt\" IS NOT NULL AND \"TriggerType\" = 0")
                 .HasDatabaseName("IX_InstanceTransitions_CompletedManual");
+
+            // Partial index for the open records: GetLatestIncompleteAsync (retry, job-timeout recovery) and
+            // FailOpenAsync (faulted takeover). Kept on purpose when DropUnusedInstanceIndexes cleaned up:
+            // without it FailOpenAsync walks every record of the instance through the journal index below
+            // (measured 2 ms at 500 records, linear), while the IS NULL subset stays a few MB and costs no
+            // measurable hop throughput (1M-instance pgbench, docs in the migration summary).
+            b.HasIndex(p => new { p.InstanceId, p.StartedAt })
+                .HasFilter("\"FinishedAt\" IS NULL")
+                .HasDatabaseName("IX_InstanceTransitions_Incomplete");
 
             // Unfiltered journal index: WHERE InstanceId = x ORDER BY StartedAt (timeline,
             // history, retry-bypass reads) and the cascade-delete FK check. The two indexes
@@ -635,8 +603,8 @@ public static class InstancesModelCreatingExtensions
                 .IsRequired()
                 .HasMaxLength(WorkflowConstants.MaxFlowLength);
 
-            b.HasIndex(i => i.JobId)
-                .IsUnique();
+            // No index on JobId: nothing looks a row up by it, and the unique index the model used to
+            // declare was lost with the column swap in 20251126135848 and never existed physically since.
 
             // Partial composite index for the hot-path queries that filter by InstanceId +
             // IsActive: GetListActiveAsync, MarkAsProcessedAsync and AnyActiveTransitionJobAsync
@@ -646,18 +614,6 @@ public static class InstancesModelCreatingExtensions
             b.HasIndex(i => new { i.InstanceId, i.JobName })
                 .HasFilter("\"IsActive\" = true")
                 .HasDatabaseName("IX_InstanceJobs_Active_Instance_JobName");
-
-            // Partial indexes for the monitor jobs listings: WHERE IsActive AND FlowName/Domain
-            // ORDER BY CreatedAt DESC. The instance-keyed index above cannot serve these shapes,
-            // so without them the listings scan the table. CreatedAt in the key makes the
-            // DESC ordering an index walk instead of a sort.
-            b.HasIndex(i => new { i.FlowName, i.CreatedAt })
-                .HasFilter("\"IsActive\" = true")
-                .HasDatabaseName("IX_InstanceJobs_Active_Flow_CreatedAt");
-
-            b.HasIndex(i => new { i.Domain, i.CreatedAt })
-                .HasFilter("\"IsActive\" = true")
-                .HasDatabaseName("IX_InstanceJobs_Active_Domain_CreatedAt");
         });
         // AI agent journal and sessions (issue #1105). Written once per AiAgent state entry, read only by
         // the agent-runs surface (projections, never entities) and the agent step's session lookup.
@@ -712,7 +668,6 @@ public static class InstancesModelCreatingExtensions
             b.Property(p => p.Error).HasMaxLength(400);
 
             b.HasIndex(p => new { p.RunId, p.Sequence }).HasDatabaseName("IX_InstanceAgentToolCalls_Run_Sequence");
-            b.HasIndex(p => p.InstanceId).HasDatabaseName("IX_InstanceAgentToolCalls_InstanceId");
 
             b.HasOne<BBT.Workflow.Instances.Agents.InstanceAgentRun>().WithMany().HasForeignKey(p => p.RunId).OnDelete(DeleteBehavior.Cascade);
         });
@@ -729,7 +684,6 @@ public static class InstancesModelCreatingExtensions
             b.Property(p => p.Candidates).IsRequired().HasColumnType("jsonb");
 
             b.HasIndex(p => p.RunId).IsUnique().HasDatabaseName("UX_InstanceAgentDecisions_RunId");
-            b.HasIndex(p => p.InstanceId).HasDatabaseName("IX_InstanceAgentDecisions_InstanceId");
 
             b.HasOne<BBT.Workflow.Instances.Agents.InstanceAgentRun>().WithMany().HasForeignKey(p => p.RunId).OnDelete(DeleteBehavior.Cascade);
         });

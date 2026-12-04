@@ -55,8 +55,8 @@ SELECT Id, Key, EffectiveState, Status, EffectiveStatus, FlowVersion,
 - Identifier resolution mirrors `FindByIdentifierAsReadOnlyAsync`: id first, then the most
   recent row by key (`ORDER BY CreatedAt DESC`).
 - `HasActiveSubFlow` translates to an `EXISTS` subquery served by the partial index
-  `IX_InstancesCorrelations_ActiveBlockingSubFlow` (`ParentInstanceId WHERE IsCompleted = false
-  AND SubFlowType = 'S'`) — a single B-tree probe, not a correlation load.
+  `IX_InstancesCorrelations_ActiveByParent_Covering` (`ParentInstanceId WHERE IsCompleted = false`,
+  covering `SubFlowType` via `INCLUDE`) — a single index-only probe, not a correlation load.
 - `EffectiveState` (not `CurrentState`) is used because subflow state changes are propagated
   upward into the parent's `EffectiveState` column.
 - `EffectiveStatus` is its status counterpart: the deepest active SubFlow's status, else the row's
@@ -69,8 +69,8 @@ SELECT Id, Key, EffectiveState, Status, EffectiveStatus, FlowVersion,
   fingerprint, keeps the raw propagated value.
 - The four **correlation aggregates** exist because the response body carries the full
   `correlations` list (active *and* completed). They run over the unfiltered correlation set and
-  are served by `IX_InstancesCorrelations_ByParent` (`ParentInstanceId`, no filter) — the two
-  partial indexes cannot serve them, since both exclude exactly the completed rows involved.
+  are served by `IX_InstancesCorrelations_ByParent` (`ParentInstanceId`, no filter) — the partial
+  index cannot serve them, since it excludes exactly the completed rows involved.
   Each mutation of the set moves at least one aggregate: a sub item starting moves
   `CorrelationCount`, terminating (or a revert) moves `CompletedCorrelationCount`, a
   revert-then-recomplete that restores both counts moves `LastCorrelationCompletedAt`, and a sub
@@ -342,7 +342,7 @@ callerHash = h(roles | actor identity | culture | version)   # extensions delibe
   change signal of the child's extension output under the same "source is data" rule: the child's
   data and state, not its extension output.
   - **Fast path:** `HasActiveSubFlow` in the fingerprint → load the open correlation
-    (`FindActiveSubFlowByParentAsReadOnlyAsync`, untracked, served by `IX_InstancesCorrelations_ActiveBlockingSubFlow`) and
+    (`FindActiveSubFlowByParentAsReadOnlyAsync`, untracked, served by `IX_InstancesCorrelations_ActiveByParent_Covering`) and
     call the child's data function through `IInstanceQueryGateway` (in-process for a co-hosted domain,
     HTTP/Dapr otherwise) with `If-None-Match` = the child part — only when the parent part still
     matches. A 304 from the child is the parent's 304; no extension runs anywhere in the chain.
