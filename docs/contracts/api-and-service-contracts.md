@@ -396,8 +396,9 @@ without loading the data row; a `?version=` read reads only the resolved version
 `Major`/`Minor`/`Patch`, same resolution rules) and keeps the body-hash ETag. The latest-read ETag covers every
 instance column the body shows, the head data row's `sequence`, the caller's role scope, the requested extensions and
 the masking generation. A read that runs at least one extension (a core `Global` one, one the flow defines, or a
-requested one) skips that path and keeps the body-hash ETag over the built body, extension output included, so a
-changed extension answer is a `200`. Latest-read ETags, and the state / data / schema / master function ETags, changed once with
+requested one) is always a `200` with the data and the extension output: `If-None-Match` is not evaluated, even when
+the body is unchanged (before this release it was a `304` on a matching body hash). The response still carries the
+body-hash ETag. This holds for pinned `?version=` reads too. Latest-read ETags, and the state / data / schema / master function ETags, changed once with
 this release; clients simply receive one `200`. See
 [state function cache and ETag](../runtime/state-function-cache-and-etag.md#single-instance-get).
 
