@@ -1,6 +1,6 @@
 ---
 product: vnext-docs
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: not opened yet (branch `claude/single-commit-hop-phase5a-d5cb28`, single-commit hop Phase 5A).
-- Milestone: v0.0.109. **Open question:** whether this ships under v0.0.109 or under the 1.0.0 release is not decided
+- Milestone: v1.0.0
   yet; the frontmatter follows the rest of the single-commit hop series until it is.
 - Follows [single-commit-hop-cross-request-guards](single-commit-hop-cross-request-guards.md).
 

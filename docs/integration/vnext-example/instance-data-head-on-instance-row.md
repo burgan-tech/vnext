@@ -1,6 +1,6 @@
 ---
 product: vnext-example
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: not opened yet (branch `claude/single-commit-hop-phase5a-d5cb28`, single-commit hop Phase 5A).
-- Milestone: v0.0.109. Whether this ships under v0.0.109 or under 1.0.0 is not decided yet.
+- Milestone: v1.0.0
 - Needs this runtime built locally; the schema migration `20261203162539_InstanceDataSequenceAndHeadVersion` runs on
   the next DbMigrator start (stop the hosts first; old hosts fail on the renamed column).
 
