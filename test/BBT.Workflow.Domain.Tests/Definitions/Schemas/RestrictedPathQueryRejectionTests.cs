@@ -331,6 +331,7 @@ public sealed class RestrictedPathQueryRejectionTests
         {
             EnforceFiltering = false,
             EncryptedPaths = new HashSet<string> { "customer.email" },
+            ItemTransformPaths = new HashSet<string> { "documents.ssn" },
             ReadyIndexes = new HashSet<string> { "ix" }
         };
 
@@ -340,8 +341,45 @@ public sealed class RestrictedPathQueryRejectionTests
         bound.Fields.ShouldBeSameAs(source.Fields);
         bound.EnforceFiltering.ShouldBeFalse();
         bound.EncryptedPaths.ShouldBe(source.EncryptedPaths);
+        bound.ItemTransformPaths.ShouldBe(source.ItemTransformPaths);
+        bound.IsProtectedOrAncestor("documents").ShouldBeTrue();
         bound.ReadyIndexes.ShouldBe(source.ReadyIndexes);
         bound.IsRestrictedOrRelated("assignedUser").ShouldBeTrue();
         source.RestrictedPaths.ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// A guard declared inside array <c>items</c> is keyed without a position (<c>documents.ssn</c>, vnext#1261).
+    /// Naming an element (<c>documents.0.ssn</c>, which <c>#&gt;&gt;</c> indexes into the array with) reads the same
+    /// value, so it is judged under the rule key too; the array itself is an ancestor (<c>includes</c>).
+    /// </summary>
+    [Theory]
+    [InlineData("documents.ssn")]
+    [InlineData("documents.0.ssn")]
+    [InlineData("documents.12.ssn.prefix")]
+    [InlineData("documents[0].ssn")]
+    [InlineData("documents")]
+    [InlineData("documents.0")]
+    public void APathInsideArrayItems_IsRestricted_HoweverTheElementIsAddressed(string path)
+    {
+        var context = Context().WithRestrictedPaths(new HashSet<string> { "documents.ssn" });
+
+        context.IsRestrictedOrRelated(path).ShouldBeTrue();
+        context.IsFieldFilterable(path).ShouldBeFalse();
+        context.IsFieldSortable(path).ShouldBeFalse();
+        Should.Throw<SchemaFilterValidationException>(() => context.EnsureNotRestricted(path, "filtered"))
+            .CallerRestricted.ShouldBeTrue();
+    }
+
+    [Theory]
+    [InlineData("documents.title")]
+    [InlineData("documents.0.title")]
+    [InlineData("documents.0.ssnSuffix")]
+    public void ASiblingInsideTheSameArrayItems_IsUnaffected(string path)
+    {
+        var context = Context().WithRestrictedPaths(new HashSet<string> { "documents.ssn" });
+
+        context.IsRestrictedOrRelated(path).ShouldBeFalse();
+        Should.NotThrow(() => context.EnsureNotRestricted(path, "filtered"));
     }
 }

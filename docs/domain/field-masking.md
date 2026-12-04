@@ -388,7 +388,10 @@ of the flow the list resolves — the **default version's** master schema (see *
     reference has no published version yet), nothing is bound and the query runs without the schema's policy —
     the per-caller restriction and the `encrypt` refusal alike. The plain list serves the rows as stored in the
     same condition. Neither fails closed.
-  - `x-roles` under array `items` is not parsed (#106), and event selectors carry no schema context (above).
+  - Event selectors carry no schema context (above).
+- A guard declared inside array `items` restricts the query like any other: under its rule key
+  (`documents.ssn`), under a path that names an element (`documents.0.ssn`), and on every ancestor — the array
+  itself included, so an `includes` on it is refused.
 - The object form of a nested filter lowercases field names (`{"customer":{"nationalId":…}}` reads
   `customer.nationalid`); the restriction compares, ordinally, the key the SQL actually reads.
 

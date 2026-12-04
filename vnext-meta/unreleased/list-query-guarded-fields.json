@@ -34,8 +34,8 @@
       "severity": "warning",
       "component": "query",
       "path": "instances (plain list and filter / sort / groupBy / aggregations); GetInstancesTask",
-      "title": "When the master schema of the flow's default version cannot be read (its reference has no published version yet, or the lookup fails), the list applies no schema policy: a filter, sort, groupBy or aggregation runs without the per-caller restriction and without the encrypt-path refusal, and the plain list serves the rows as stored. Neither path fails closed. x-roles declared under array items is not parsed either, so such a field is never restricted.",
-      "workaround": "Publish a master schema before the flow version that references it, and keep the default version's schema reference resolvable. Do not declare x-roles under array items; guard the array field itself.",
+      "title": "When the master schema of the flow's default version cannot be read (its reference has no published version yet, or the lookup fails), the list applies no schema policy: a filter, sort, groupBy or aggregation runs without the per-caller restriction and without the encrypt-path refusal, and the plain list serves the rows as stored. Neither path fails closed.",
+      "workaround": "Publish a master schema before the flow version that references it, and keep the default version's schema reference resolvable.",
       "fixedIn": null
     }
   ],
