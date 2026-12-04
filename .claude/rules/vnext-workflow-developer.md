@@ -346,7 +346,10 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - `S`: completion → output mapping → `ResumePipelineAsync` from `ClearBusyOnResumeStep` (79).
   `P`: correlation complete, no parent resume. On resume failure the correlation is reverted in a new UoW.
 - `P` row missing + pending record (TTL-only, no cleanup) → 503 redelivery, else drop:
-  `docs/architecture/subflow-execution.md#subprocess-pending-correlation`.
+  `docs/architecture/subflow-execution.md#subprocess-pending-correlation`. A same-process `P` child finishing inside
+  its start: the receiver stores the terminal on the running hop's record (`HopDataView.ExpectChild`, only children THIS
+  hop starts — a DB-loaded correlation always takes the DB path) and the hop creates the correlation closed. `P` never
+  publishes `sub:state-changed`. `docs/architecture/subflow-execution.md#subprocess-child-that-finishes-inside-its-start`.
 - Runtime child start and descended retry force `sync=true` (the proxy forward uses the parent's mode, § Sync vs Async); all set `SuppressResponseEnrichment` (identity-only answer) —
   never read attributes off a sub-start or forward response. A sync one still carries
   `currentState`/`effectiveState`, copied from the pipeline's instance — never a reload (`docs/runtime/execution-type.md`).

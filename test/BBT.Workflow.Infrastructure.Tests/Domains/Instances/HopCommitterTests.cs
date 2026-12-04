@@ -648,6 +648,61 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
     }
 
     /// <summary>
+    /// Phase 5B item 7: a SubProcess child that finished inside its start has its correlation created and closed in
+    /// the hop (the terminal stored on the hop's record of it); the hop's flush writes it closed, settled, in one
+    /// transaction — the row is never seen open.
+    /// </summary>
+    [Fact]
+    public async Task A_subprocess_correlation_closed_inside_the_hop_is_written_closed_by_the_hops_flush()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        var recorder = new Recorder();
+        await using var db = CreateContext(recorder);
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var correlation = NewSubProcessCorrelation(instanceId);
+        var completedAt = new DateTime(2026, 12, 4, 10, 0, 0, DateTimeKind.Utc);
+        instance.ChangeState(State("review"));
+        instance.AddCorrelation(correlation);
+        correlation.UpdateSubFlowState("child-done", completedAt);
+        instance.CompleteCorrelation(correlation.SubFlowInstanceId, SubItemTerminalOutcome.Completed, completedAt);
+        correlation.MarkSettled(completedAt);
+
+        recorder.Reset();
+        await committer.CommitAsync(instance, Flow);
+
+        recorder.Commits.ShouldBe(1);
+        recorder.InTransaction.ShouldAllBe(inside => inside);
+        await using var read = CreateContext();
+        var stored = await read.InstanceCorrelations.AsNoTracking().SingleAsync(c => c.Id == correlation.Id);
+        stored.IsCompleted.ShouldBeTrue();
+        stored.TerminalOutcome.ShouldBe(SubItemTerminalOutcome.Completed);
+        stored.CompletedAt.ShouldBe(completedAt);
+        stored.SettledAt.ShouldBe(completedAt);
+        stored.SubFlowCurrentState.ShouldBe("child-done");
+    }
+
+    /// <summary>Phase 5B item 7: a discarded hop drops the correlation it closed in memory with the rest.</summary>
+    [Fact]
+    public async Task A_discarded_hop_leaves_no_subprocess_correlation_it_closed_in_memory()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var correlation = NewSubProcessCorrelation(instanceId);
+        instance.AddCorrelation(correlation);
+        instance.CompleteCorrelation(correlation.SubFlowInstanceId, SubItemTerminalOutcome.Completed, DateTime.UtcNow);
+        correlation.MarkSettled(DateTime.UtcNow);
+
+        await committer.DiscardAsync(instance, null);
+        await db.SaveChangesAsync();
+
+        await using var read = CreateContext();
+        (await read.InstanceCorrelations.AsNoTracking().AnyAsync(c => c.ParentInstanceId == instanceId)).ShouldBeFalse();
+    }
+
+    /// <summary>
     /// The terminal-cleanup probe runs inside the hop (a Finish state that armed a timer): it must count the job the
     /// hop only staged, and still ignore the job that is executing.
     /// </summary>

@@ -102,6 +102,19 @@ public sealed class SubflowFaultService(
                 // Sync/async safe: distinct from every instance-status lock key (no self-deadlock).
                 var lockKey = $"vnext:{input.Domain}:{input.Flow}:{input.InstanceId}:sub:{input.SubInstanceId:N}";
 
+                // A SubProcess child the parent's running hop is starting in this process — see SubflowCompletionService.
+                if (await RunningHopChildTerminal.TryStoreAsync(
+                        logger,
+                        input.InstanceId,
+                        input.SubInstanceId,
+                        new HopChildTerminal(SubItemTerminalOutcome.Faulted, input.FaultedState, input.FaultedAt),
+                        cancellationToken))
+                {
+                    activity?.SetTag("vnext.subflow.result", "stored_in_running_hop");
+                    SubFlowActivityHelper.SetSuccess(activity);
+                    return;
+                }
+
                 // Lock-free duplicate short-circuit — see SubflowCompletionService for the rationale.
                 var probe = await terminalGuard.ProbeAsync(
                     input.InstanceId,

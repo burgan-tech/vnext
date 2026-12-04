@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.Guids;
@@ -140,13 +141,203 @@ public sealed class SubProcessHopCorrelationTests
         await _repository.Received(1).UpdateAsync(_parent, true, Arg.Any<CancellationToken>());
     }
 
-    private Task<Result<StandardTaskResponse>> RunAsync(string targetDomain)
+    // ---- Phase 5B item 7: a child that finishes inside its own start ----
+
+    private static readonly DateTime ChildDoneAt = new(2026, 12, 4, 9, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>The terminal receiver's in-hop branch, as the inline relay of the child's terminal reaches it.</summary>
+    private HopChildTerminalRecording ChildFinishes(Guid? subInstanceId = null, SubItemTerminalOutcome outcome = SubItemTerminalOutcome.Completed)
+        => HopDataView.TryRecordChildTerminal(
+            _parent.Id, subInstanceId ?? _subInstanceId, new HopChildTerminal(outcome, "child-done", ChildDoneAt));
+
+    [Fact]
+    public async Task ChildFinishingInsideItsStart_TheHopCreatesTheCorrelationAfterTheStart_Closed()
+    {
+        HopChildTerminalRecording? recording = null;
+        var seenDuringStart = -1;
+        var startReturnedAt = DateTime.MinValue;
+        _gateway.StartAsync(Arg.Any<StartInstanceInput>(), Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            recording = ChildFinishes();
+            // Nothing joins the aggregate while the child is starting: a parallel task sees what it sees today.
+            seenDuringStart = _parent.ChildCorrelations.Count;
+            startReturnedAt = DateTime.UtcNow;
+            return Result<StartInstanceOutput>.Ok(new StartInstanceOutput());
+        });
+
+        using (HopDataView.Enter(_parent))
+        {
+            (await RunAsync(LocalDomain)).IsSuccess.ShouldBeTrue();
+            // The record is gone with the start: a later delivery takes the database path.
+            ChildFinishes().ShouldBe(HopChildTerminalRecording.NotExpected);
+        }
+
+        recording.ShouldBe(HopChildTerminalRecording.Recorded);
+        seenDuringStart.ShouldBe(0);
+        var correlation = _parent.ChildCorrelations.ShouldHaveSingleItem();
+        correlation.Id.ShouldBe(_correlationId);
+        correlation.CreatedAt.ShouldBeGreaterThanOrEqualTo(startReturnedAt); // created after the start, as today
+        correlation.IsCompleted.ShouldBeTrue();
+        correlation.TerminalOutcome.ShouldBe(SubItemTerminalOutcome.Completed);
+        correlation.CompletedAt.ShouldBe(ChildDoneAt);
+        correlation.SettledAt.ShouldBe(ChildDoneAt);
+        correlation.SubFlowCurrentState.ShouldBe("child-done");
+        _repository.ReceivedCalls().ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(SubItemTerminalOutcome.Faulted)]
+    [InlineData(SubItemTerminalOutcome.Canceled)]
+    public async Task ChildFaultingOrCancelingInsideItsStart_TheCorrelationIsCreatedWithThatOutcome(SubItemTerminalOutcome outcome)
+    {
+        _gateway.StartAsync(Arg.Any<StartInstanceInput>(), Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            ChildFinishes(outcome: outcome).ShouldBe(HopChildTerminalRecording.Recorded);
+            ChildFinishes(outcome: outcome).ShouldBe(HopChildTerminalRecording.Duplicate);
+            return Result<StartInstanceOutput>.Ok(new StartInstanceOutput());
+        });
+
+        using (HopDataView.Enter(_parent))
+        {
+            (await RunAsync(LocalDomain)).IsSuccess.ShouldBeTrue();
+        }
+
+        _parent.ChildCorrelations.ShouldHaveSingleItem().TerminalOutcome.ShouldBe(outcome);
+    }
+
+    [Fact]
+    public async Task AChildStillRunningWhenItsStartReturns_KeepsAnOpenCorrelation()
+    {
+        using (HopDataView.Enter(_parent))
+        {
+            (await RunAsync(LocalDomain)).IsSuccess.ShouldBeTrue();
+            ChildFinishes().ShouldBe(HopChildTerminalRecording.NotExpected);
+        }
+
+        _parent.ChildCorrelations.ShouldHaveSingleItem().IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task AStartThatFailsAfterTheChildFinished_CreatesNoCorrelation_AndDropsTheStoredTerminal()
+    {
+        _gateway.StartAsync(Arg.Any<StartInstanceInput>(), Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            ChildFinishes().ShouldBe(HopChildTerminalRecording.Recorded);
+            return Result<StartInstanceOutput>.Fail(Error.Failure("Start:Failed", "response could not be built"));
+        });
+
+        using (HopDataView.Enter(_parent))
+        {
+            await RunAsync(LocalDomain);
+            // Removed with the failed start, its terminal with it.
+            ChildFinishes().ShouldBe(HopChildTerminalRecording.NotExpected);
+        }
+
+        _parent.ChildCorrelations.ShouldBeEmpty();
+        _repository.ReceivedCalls().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AStartThatThrows_LeavesNoRecordAndNoCorrelation()
+    {
+        _gateway.StartAsync(Arg.Any<StartInstanceInput>(), Arg.Any<CancellationToken>()).Returns<Task<Result<StartInstanceOutput>>>(_ =>
+        {
+            ChildFinishes().ShouldBe(HopChildTerminalRecording.Recorded);
+            throw new InvalidOperationException("boom");
+        });
+
+        using (HopDataView.Enter(_parent))
+        {
+            await RunAsync(LocalDomain);
+            ChildFinishes().ShouldBe(HopChildTerminalRecording.NotExpected);
+        }
+
+        _parent.ChildCorrelations.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task OutsideAHop_NoChildIsExpected_AndTheCorrelationIsSavedOpen()
+    {
+        HopChildTerminalRecording? recording = null;
+        _repository.FindWithAllCorrelationsAsync(_parent.Id, Arg.Any<CancellationToken>()).Returns(_parent);
+        _gateway.StartAsync(Arg.Any<StartInstanceInput>(), Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            recording = ChildFinishes();
+            return Result<StartInstanceOutput>.Ok(new StartInstanceOutput());
+        });
+
+        (await RunAsync(LocalDomain)).IsSuccess.ShouldBeTrue();
+
+        recording.ShouldBe(HopChildTerminalRecording.NotExpected);
+        _parent.ChildCorrelations.ShouldHaveSingleItem().IsCompleted.ShouldBeFalse();
+        await _repository.Received(1).UpdateAsync(_parent, true, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ACrossDomainChild_IsNeverExpected()
+    {
+        HopChildTerminalRecording? recording = null;
+        _remoteInvoker.InvokeAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<TaskEnvelope>(),
+                Arg.Any<TaskTraceContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                recording = ChildFinishes();
+                return Result<TaskInvocationResult>.Ok(TaskInvocationResult.Success(data: null, statusCode: 200, taskType: "x"));
+            });
+
+        using (HopDataView.Enter(_parent))
+        {
+            (await RunAsync(RemoteDomain)).IsSuccess.ShouldBeTrue();
+        }
+
+        recording.ShouldBe(HopChildTerminalRecording.NotExpected);
+        _parent.ChildCorrelations.ShouldHaveSingleItem().IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ParallelSubProcessTasksInOneHop_EachChildClosesItsOwnCorrelation()
+    {
+        const int count = 8;
+        var subIds = Enumerable.Range(0, count).Select(_ => Guid.NewGuid()).ToArray();
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = 0;
+        _gateway.StartAsync(Arg.Any<StartInstanceInput>(), Arg.Any<CancellationToken>()).Returns(async call =>
+        {
+            var sub = call.Arg<StartInstanceInput>().Instance!.Id!.Value;
+            // Every child is mid-start at the same time before any finishes.
+            if (Interlocked.Increment(ref started) == count) both.SetResult();
+            await both.Task;
+            // As the receiver does: under the parent's gate.
+            using (await InstanceWriteGate.AcquireAsync(_parent.Id))
+            {
+                ChildFinishes(sub).ShouldBe(HopChildTerminalRecording.Recorded);
+            }
+            return Result<StartInstanceOutput>.Ok(new StartInstanceOutput());
+        });
+
+        using (HopDataView.Enter(_parent))
+        {
+            var runs = subIds.Select(sub => Task.Run(() =>
+            {
+                var guids = Substitute.For<IGuidGenerator>();
+                guids.Create().Returns(sub, Guid.NewGuid());
+                return RunAsync(LocalDomain, guids);
+            }));
+            (await Task.WhenAll(runs)).ShouldAllBe(r => r.IsSuccess);
+        }
+
+        _parent.ChildCorrelations.Count.ShouldBe(count);
+        _parent.ChildCorrelations.Select(c => c.SubFlowInstanceId).ShouldBe(subIds, ignoreOrder: true);
+        _parent.ChildCorrelations.ShouldAllBe(c => c.IsCompleted && c.TerminalOutcome == SubItemTerminalOutcome.Completed);
+    }
+
+    private Task<Result<StandardTaskResponse>> RunAsync(string targetDomain, IGuidGenerator? guids = null)
     {
         var task = SubProcessTask.Create(
             $$"""{ "key": "sub-proc", "domain": "{{targetDomain}}", "flow": "doc", "version": "1.0.0" }""".ToJsonElement());
         task.SetReference(new Reference("sub-proc", LocalDomain, "sys-tasks", "1.0.0"));
         var executor = new SubProcessTaskExecutor(Substitute.For<IScriptEngine>(), _runtime, _remoteInvoker,
-            _gateway, _repository, _guids, new ConfigurationBuilder().Build(), _endpointResolver,
+            _gateway, _repository, guids ?? _guids, new ConfigurationBuilder().Build(), _endpointResolver,
             Substitute.For<ICurrentUser>(), _pending, NullLogger<SubProcessTaskExecutor>.Instance);
 
         var scriptContext = new ScriptContext.Builder(NullLogger<ScriptContext>.Instance)

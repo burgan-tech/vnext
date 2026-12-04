@@ -14,7 +14,7 @@ status: pending
 
 ## What changed in the runtime
 
-Seven changes, none of them visible in a body or a status. Each removes database round trips:
+Eight changes, none of them visible in a body or a status. Each removes database round trips:
 
 1. An instance load reads its open child correlations only when it has one (`EXISTS` beside the row). GET
    `.../instances/{instance}` included.
@@ -24,6 +24,9 @@ Seven changes, none of them visible in a body or a status. Each removes database
 5. A SubFlow child that runs its authored version does not rewrite its correlation's version.
 6. At a rest point that writes data, the Busy release travels in the data write's lock batch.
 7. A transition request reads the instance once, at its intake, and the execution attaches that read.
+8. A same-process SubProcess child that ends inside its own start has its correlation written closed by the parent's
+   hop commit (the terminal is stored on the running hop's record of the child): no 40142 redelivery, no separate
+   correlation `UPDATE` for it.
 
 Source of truth: `vnext-meta/unreleased/single-commit-hop-fewer-reads.json`,
 `docs/architecture/inline-chain-context-reuse.md`, `docs/architecture/workflow-execution-pipeline.md` § Hop flush.
@@ -42,7 +45,7 @@ Source of truth: `vnext-meta/unreleased/single-commit-hop-fewer-reads.json`,
 | auto-chain | 9 | 7 |
 | five-tasks | 8 | 5 |
 | subflow | 33 | 25 |
-| subprocess-sync | 25 | 17 |
+| subprocess-sync | 25 | 13 |
 | subprocess-later | 14 | 10 |
 | subprocess-later-callback | 13 | 9 |
 | history-none | 10 | 9 |
@@ -51,10 +54,13 @@ Source of truth: `vnext-meta/unreleased/single-commit-hop-fewer-reads.json`,
 Reads: GET 200 of an instance with no open child correlation is 1 command (was 2). GET 304, the state and data
 function 304 and `?version=` are unchanged.
 
-- **SubProcessHopLab S1: no change.** Its expectation (the early terminal is redelivered with log 40142, then the
-  correlation is closed by the Inbox backup) still holds: the in-hop closure planned for this phase was not
-  implemented (the correlation joins the hop only after the child's start returns, so the early relay never finds it
-  there).
+- **SubProcessHopLab S1: expectation changes.** The child's early terminal no longer finds an uncommitted
+  correlation: it is stored on the parent's running hop and the correlation is written already closed (and settled)
+  by the parent's commit. Assert: no log 40142 for that child, log 40144 (`SubProcess correlation … closed in the
+  running hop`) once, the correlation row closed with the child's outcome right after the parent's request returns
+  (no waiting for the Inbox backup), and `SubFlow.Completion` tagged `vnext.subflow.result = stored_in_running_hop`.
+  The Inbox backup of the same terminal later finds the correlation settled (`correlation_already_settled_prelock`).
+  A child that ends after its start returned, or a cross-domain child, behaves as before (40142 path).
 
 ## Contract and examples
 
@@ -62,6 +68,7 @@ Nothing to assert beyond the counts. Trace shape a test or dashboard may notice:
 
 ```text
 Transition.Intake            1 Db.SELECT (instance ⋈ latest data + active SubFlow); +1 with another open child
+SubFlow.Completion (P child ending inside its start)  no Db.* child; vnext.subflow.result = stored_in_running_hop
 Transition.LoadContext       no Instance.Load child; tag vnext.context.source = intake | created
 Instance.Create              Db.InsertInstanceData only (no Db.LockAndReadHead)
 ```

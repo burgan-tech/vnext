@@ -1,6 +1,6 @@
 {
   "releaseNote": {
-    "summary": "Starting an instance, a transition request and a SubFlow completion each read and write the database fewer times: one instance read per request, no open-correlation read when none is open.",
+    "summary": "Starting an instance, a transition request and a SubFlow completion each read and write the database fewer times: one instance read per request, no open-correlation read when none is open. A SubProcess child that finishes inside its own start has its correlation written closed by the parent's commit.",
     "breaking": false,
     "docs": []
   },
@@ -15,6 +15,17 @@
       "title": "Fewer database round trips on start, transition intake, SubFlow completion and the rest settle",
       "description": "No API or body changes; the trace shape changes. (1) A transition request reads the instance once, at Transition.Intake (instance, latest data row, open correlations, and the admission snapshot from the same row); the execution attaches that read, so the sync pipeline's and the async accept's Transition.LoadContext no longer has an Instance.Load child (tag vnext.context.source = intake). An async start's accept takes the instance its request created (vnext.context.source = created) and skips the duplicate-job probe. (2) The instance load reads the open child correlations only when the instance has one: one Db.SELECT instead of two for most instances, GET .../instances/{instance} included. (3) A SubFlow completion loads its parent in one query. (4) An instance's initial data version is written without the Db.LockAndReadHead round trip. (5) At a rest point that writes data, the Busy-to-Active release is sent in the data write's Db.LockAndReadHead batch instead of a statement of its own. (6) A SubFlow child that runs its authored version does not rewrite its correlation's version. A dashboard or alert keyed to Instance.Load under a transition, or to a per-request Db.* span count, sees fewer spans.",
       "action": "None required. Re-baseline dashboards or alerts that count Instance.Load or Db.* spans per request."
+    },
+    {
+      "id": "single-commit-hop-subprocess-closed-in-hop",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "SubProcess task, sub-item terminal receivers",
+      "since": "next",
+      "severity": "info",
+      "title": "A SubProcess child that ends inside its start closes its correlation with the parent's commit",
+      "description": "A same-process SubProcess child (same or co-hosted domain) that completes, faults or is canceled while the parent's hop is still running its start no longer finds an uncommitted correlation: the terminal is stored on the running hop's record of the child (log 40146) and the correlation is written already closed and settled by the parent's flush (log 40144). For that child there is no SubItemCorrelationPending redelivery (log 40142, 503 Instance:100057) and no separate correlation UPDATE. The correlation's CreatedAt, the moment it appears on the parent and what a parallel task sees are unchanged. Only a child the running hop itself is starting takes this path; a correlation that exists in the database (a child started by an earlier hop, a child that ends after its start returned), a cross-domain child and every Inbox delivery keep the durable database path. A start that returns a failure after its child ended creates no correlation, as before (log 40145).",
+      "action": "None required. Dashboards or alerts counting log 40142 or SubFlow.Completion spans with a database probe for SubProcess children see fewer; vnext.subflow.result = stored_in_running_hop marks the new path."
     }
   ]
 }

@@ -137,6 +137,41 @@ Orchestration (relay or inbox). The child's runtime never touches it, and the ke
 Every replica of the parent's runtime must share the cache (Redis); with a per-process cache a replica that did
 not start the child sees no record and drops the delivery, as before.
 
+### SubProcess child that finishes inside its start
+
+A same-process child (same domain, or a co-hosted one) usually reaches its terminal inside its own start: the
+start runs the child's pipeline, and the child's post-commit relay calls the parent's terminal receiver inline,
+while the parent's hop is still running and its correlation exists nowhere yet. Without help, the receiver finds no
+row, the pending record answers 503 (log 40142), and the Inbox backup closes the correlation once the parent has
+committed: an extra open row, an extra `UPDATE` and a redelivery cycle for every such child.
+
+So the running hop records the children it is starting (`HopDataView.ExpectChild`, under `InstanceWriteGate`)
+right before the local start, with the ids the executor already generated. A terminal receiver — completed,
+faulted or canceled — first asks the parent's running hop (`RunningHopChildTerminal`, under the gate); when the
+hop has a record for that child it stores the terminal there (outcome, child state, time; log 40146) and returns
+without touching the database. `PostProcessAsync` then creates the correlation exactly as before (same
+`CreatedAt`, joining the aggregate at the same moment, same resolved-version pin), applies the stored terminal —
+`UpdateSubFlowState`, `CompleteCorrelation`, `MarkSettled`, what the receiver writes on a persisted row — and adds
+it; the hop's flush writes the row closed (log 40144). No 40142 for that child.
+
+| Case | Path |
+| --- | --- |
+| Child this hop is starting, same process, terminal while the start runs | stored on the record, correlation written closed by the hop's flush |
+| Child finished after its start returned (the record is gone) | durable database path, as before |
+| Correlation that exists in the database — a child started by an earlier hop, even while the parent runs another hop that loaded it | durable database path: probe, lock, load, `UPDATE`, Inbox redelivery |
+| Delivery from outside the hop (the Inbox backup of the same terminal) | database path; once the hop committed, the probe finds it settled |
+| Cross-domain child (remote start) | never recorded; database path with the pending record |
+| Start returns a failure after the child finished | no correlation is created; the stored terminal is dropped with the record (log 40145) — the child keeps its own terminal state, the Inbox backup of its terminal finds no row and drops once the pending record expires, as before |
+| Parent hop discarded | the record and the closed correlation go with the hop (no correlation, as for any discarded hop) |
+
+The record lives on the hop's `HopDataView` scope: it answers only while the scope is open (`Enter` … dispose), only
+for the hop's own instance, and only in the process that started the child. The Phase 4 pending record is still
+written before every start and still answers the deliveries that reach the database path.
+
+**No P branch on `sub:state-changed`.** A SubProcess child never publishes `sub:state-changed`:
+`Instance.PublishPendingSubStateChange` and the upward effective-state propagation both require `IsSubFlow` (an
+`S` child). `SubflowStateService` therefore needs no in-hop branch; only the three terminal receivers have one.
+
 **Correlation version**: `SubFlowVersion` on the correlation holds the child's RESOLVED version, taken
 from the `flowVersion` of the start response, not the authored reference (`1.0` or `latest`). An older
 remote runtime, or a SubProcess started through the remote-invoker path, returns no version and keeps
