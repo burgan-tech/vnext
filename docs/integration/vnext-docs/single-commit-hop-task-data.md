@@ -1,6 +1,6 @@
 ---
 product: vnext-docs
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: https://github.com/burgan-tech/vnext/pull/1395
-- Milestone: v0.0.109
+- Milestone: v1.0.0
 - Updates [write-path-perf](write-path-perf.md) (milestone v0.0.102): the task journal is now written
   by the hop's flush.
 
