@@ -45,9 +45,7 @@ public sealed class InstanceExtensionService(
             new Dictionary<string, object>(),
             new HashSet<string>());
         
-        var requestedSet = extensionRequested is { Length: > 0 }
-            ? new HashSet<string>(extensionRequested, StringComparer.OrdinalIgnoreCase)
-            : null;
+        var requestedSet = ToRequestedSet(extensionRequested);
 
         // Process core system extensions first (runtime-wide, always included)
         // Fail-fast: if core extensions fail, return error immediately
@@ -74,6 +72,42 @@ public sealed class InstanceExtensionService(
 
         return Result<Dictionary<string, object>>.Ok(context.Response);
     }
+
+    /// <inheritdoc />
+    public async Task<bool> HasApplicableCoreExtensionsAsync(
+        string[]? extensionRequested,
+        ExtensionScope currentScope,
+        CancellationToken cancellationToken = default)
+    {
+        // ProcessCoreExtensionsAsync: the core list is selected with the request, then executed with no request set.
+        var core = await GetCoreExtensionsAsync(ToRequestedSet(extensionRequested), cancellationToken);
+        return core.IsSuccess && core.Value!.Any(ext => IsExecutable(ext, null, currentScope));
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> HasApplicableWorkflowExtensionsAsync(
+        string[]? extensionRequested,
+        Definitions.Workflow workflow,
+        ExtensionScope currentScope,
+        CancellationToken cancellationToken = default)
+    {
+        if (workflow.Extensions.Count == 0)
+            return false;
+
+        // ProcessWorkflowExtensionsAsync drops a key core already ran; that one already made the core answer true.
+        var extensions = await FetchExtensionsFromReferencesAsync(workflow.Extensions.ToList(), cancellationToken);
+        var requestedSet = ToRequestedSet(extensionRequested);
+        return extensions.Any(ext => IsExecutable(ext, requestedSet, currentScope));
+    }
+
+    private static HashSet<string>? ToRequestedSet(string[]? extensionRequested) =>
+        extensionRequested is { Length: > 0 }
+            ? new HashSet<string>(extensionRequested, StringComparer.OrdinalIgnoreCase)
+            : null;
+
+    /// <summary>The one execution filter: what <see cref="ExecuteExtensionsInternalAsync"/> runs.</summary>
+    private static bool IsExecutable(Extension extension, HashSet<string>? extensionRequested, ExtensionScope currentScope) =>
+        extension.Task != null && extension.ShouldExecute(extensionRequested, currentScope);
 
     /// <summary>
     /// Processes core extensions that are runtime-wide and always included in instance responses.
@@ -233,7 +267,7 @@ public sealed class InstanceExtensionService(
         CancellationToken cancellationToken)
     {
         var executableExtensions = extensions
-            .Where(ext => ext.Task != null && ext.ShouldExecute(extensionRequested, currentScope))
+            .Where(ext => IsExecutable(ext, extensionRequested, currentScope))
             .ToList();
 
         if (executableExtensions.Count == 0)

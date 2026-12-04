@@ -157,8 +157,9 @@ public sealed class InstanceQueryAppService(
 
         // A latest-data read's ETag is computed from the instance row alone (InstanceGetFingerprint, the data term
         // being its DataSequence), so an If-None-Match match is answered 304 from one projection: no data row, no
-        // aggregate, no extension run, no build. A pinned-version read keeps the body-hash ETag: an older-line write
-        // changes its body without moving the instance row.
+        // aggregate, no build. A pinned-version read keeps the body-hash ETag: an older-line write changes its body
+        // without moving the instance row. A read any extension applies to keeps it too: an extension's answer can
+        // change with no instance write, so that body is built, the extensions run and the ETag is its hash.
         var transaction = Activity.Current;
         var isLatestRequest = InstanceDataVersionComparer.IsRequestingLatest(input.Version);
         if (isLatestRequest && !string.IsNullOrEmpty(input.IfNoneMatch)
@@ -212,6 +213,7 @@ public sealed class InstanceQueryAppService(
                     var entityEtag = instance.LatestData?.ETag ?? string.Empty;
                     response.EntityEtag = entityEtag;
                     var representationEtag = (isLatestRequest
+                                              && !await ExtensionsApplyAsync(input, instance.FlowVersion, cancellationToken)
                             ? await ComputeInstanceEtagAsync(input, InstanceGetFingerprint.FromInstance(instance), cancellationToken)
                             : null)
                         ?? representationEtagService.Generate(response);
@@ -229,14 +231,23 @@ public sealed class InstanceQueryAppService(
 
     /// <summary>
     /// The instance GET's 304 fast path: one instance-row projection, the fingerprint ETag, and — on a match — row
-    /// security before the 304 (it needs only the id). Null when the read must take the full path: no such instance
-    /// (the full path answers the 404), roles that did not resolve, or an ETag that does not match.
+    /// security before the 304 (it needs only the id). Null when the read must take the full path: an extension applies
+    /// (decided from the component cache: core extensions before the projection, the flow's own after it, for the
+    /// instance's flow version), no such instance (the full path answers the 404), roles that did not resolve, or an
+    /// ETag that does not match.
     /// </summary>
     private async Task<ConditionalResult<GetInstanceOutput>?> TryAnswerInstanceNotModifiedAsync(
         GetInstanceInput input, CancellationToken cancellationToken)
     {
+        if (await instanceExtensionService.HasApplicableCoreExtensionsAsync(
+                input.Extensions, ExtensionScope.GetInstance, cancellationToken))
+            return null;
+
         var fingerprint = await instanceRepository.GetInstanceFingerprintAsync(input.Instance, cancellationToken);
         if (fingerprint is null)
+            return null;
+
+        if (await FlowExtensionsApplyAsync(input, fingerprint.FlowVersion, cancellationToken))
             return null;
 
         var etag = await ComputeInstanceEtagAsync(input, fingerprint, cancellationToken);
@@ -248,6 +259,34 @@ public sealed class InstanceQueryAppService(
 
         logger.InstanceGetEtagNotModified(input.Instance);
         return ConditionalResult<GetInstanceOutput>.NotModified();
+    }
+
+    /// <summary>
+    /// Whether the GET body for <paramref name="flowVersion"/> carries extension output — exactly when
+    /// <see cref="BuildInstanceOutputAsync"/> runs an extension: the flow resolves, and a core or a flow extension is
+    /// selected for <see cref="ExtensionScope.GetInstance"/> under the request's <c>extensions</c>.
+    /// </summary>
+    private async Task<bool> ExtensionsApplyAsync(
+        GetInstanceInput input, string? flowVersion, CancellationToken cancellationToken)
+    {
+        var flow = await componentCacheStore.GetFlowAsync(input.Domain, input.Workflow, flowVersion, cancellationToken);
+        if (!flow.IsSuccess || flow.Value is null)
+            return false;
+
+        return await instanceExtensionService.HasApplicableCoreExtensionsAsync(
+                   input.Extensions, ExtensionScope.GetInstance, cancellationToken)
+               || await instanceExtensionService.HasApplicableWorkflowExtensionsAsync(
+                   input.Extensions, flow.Value, ExtensionScope.GetInstance, cancellationToken);
+    }
+
+    /// <summary>Whether an extension the flow itself references applies to this GET (core ones are asked apart).</summary>
+    private async Task<bool> FlowExtensionsApplyAsync(
+        GetInstanceInput input, string? flowVersion, CancellationToken cancellationToken)
+    {
+        var flow = await componentCacheStore.GetFlowAsync(input.Domain, input.Workflow, flowVersion, cancellationToken);
+        return flow.IsSuccess && flow.Value is not null
+               && await instanceExtensionService.HasApplicableWorkflowExtensionsAsync(
+                   input.Extensions, flow.Value, ExtensionScope.GetInstance, cancellationToken);
     }
 
     /// <summary>
