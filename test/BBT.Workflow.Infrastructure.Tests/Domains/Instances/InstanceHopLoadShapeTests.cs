@@ -553,6 +553,51 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
         loaded.ShouldBeNull();
     }
 
+    [Fact]
+    public async Task Subflow_completion_load_is_one_command_with_the_latest_data_and_the_childs_correlation()
+    {
+        // SubflowCompletionService's parent load: the latest row and the correlation of the completing
+        // child (unique by SubFlowInstanceId) are each at most one row — one joined statement.
+        var seeded = await SeedAsync("subflow-completion-load");
+        var target = seeded.ChildCorrelations.First(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindForSubflowCompletionAsync(seeded.Id, target.SubFlowInstanceId, CancellationToken.None);
+
+        loaded.ShouldNotBeNull();
+        recorder.Commands.Count.ShouldBe(1);
+        loaded!.DataList.ShouldHaveSingleItem().Id.ShouldBe(seeded.DataList.Single(d => d.IsLatest).Id);
+        loaded.IsDataPartiallyLoaded.ShouldBeTrue();
+        loaded.ChildCorrelations.ShouldHaveSingleItem().Id.ShouldBe(target.Id);
+        ctx.Entry(loaded).State.ShouldBe(EntityState.Unchanged);
+        ctx.Entry(loaded.ChildCorrelations.Single()).State.ShouldBe(EntityState.Unchanged);
+    }
+
+    [Fact]
+    public async Task Subflow_completion_load_finds_a_closed_correlation_and_answers_empty_for_an_unknown_child()
+    {
+        // Same filter as the split query it replaces: by child id whatever the correlation's state (the
+        // duplicate check reads IsCompleted), and no correlation at all for a child it never started.
+        var seeded = await SeedAsync("subflow-completion-closed");
+        var closed = seeded.ChildCorrelations.Single(c => c.IsCompleted);
+        await using var ctx = CreateContext();
+        var repository = CreateRepository(ctx, latestOnly: true);
+
+        var withClosed = await repository.FindForSubflowCompletionAsync(
+            seeded.Id, closed.SubFlowInstanceId, CancellationToken.None);
+        withClosed!.ChildCorrelations.ShouldHaveSingleItem().IsCompleted.ShouldBeTrue();
+
+        ctx.ChangeTracker.Clear();
+        var unknownChild = await repository.FindForSubflowCompletionAsync(
+            seeded.Id, Guid.NewGuid(), CancellationToken.None);
+        unknownChild!.ChildCorrelations.ShouldBeEmpty();
+        unknownChild.DataList.Count.ShouldBe(1);
+        (await repository.FindForSubflowCompletionAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None))
+            .ShouldBeNull();
+    }
+
     private static string OrderByClause(string sql) => sql[sql.IndexOf("ORDER BY", StringComparison.Ordinal)..];
 
     private async Task<Instance> SeedAsync(string key, bool withCorrelations = true, string? modifiedBy = null)

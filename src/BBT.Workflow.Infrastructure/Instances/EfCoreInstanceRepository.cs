@@ -252,10 +252,13 @@ public sealed class EfCoreInstanceRepository(
         CancellationToken cancellationToken = default)
     {
         var dbSet = await GetDbSetAsync();
+        // One statement, not three, for the reason FindForSubflowStartAsync gives: the latest data row
+        // and the correlation of this child (UX_InstancesCorrelations_SubFlowInstanceId) are each at
+        // most one row, so the join repeats nothing.
         var instance = await dbSet
             .Include(i => i.DataList.Where(d => d.IsLatest))
             .Include(i => i.ChildCorrelations.Where(c => c.SubFlowInstanceId == subInstanceId))
-            .AsSplitQuery()
+            .AsSingleQuery()
             .FirstOrDefaultAsync(i => i.Id == instanceId, cancellationToken);
         instance?.MarkDataPartiallyLoaded();
         return instance;
