@@ -339,8 +339,12 @@ public sealed class SubflowStarter(
         Activity? activity,
         CancellationToken cancellationToken)
     {
+        // A child whose start hop landed in a finish state publishes no terminal notification, so its
+        // counter stays at the creation's 1 while the snapshot already describes the finished child.
+        // That status is its terminal event's to settle; the receiver would drop it anyway.
         if (snapshot is not { NotificationSeq: 1 } || runtimeInfoProvider is null ||
-            runtimeInfoProvider.IsDomainMatch(childDomain))
+            runtimeInfoProvider.IsDomainMatch(childDomain) ||
+            SubStateTerminalStatus.IsSupersededByTerminalEvent(snapshot.Status))
             return;
 
         activity?.SetTag(TelemetryConstants.TagNames.SubflowCreationStateFromResponse, true);

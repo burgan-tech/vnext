@@ -50,6 +50,9 @@ public sealed class StateNotifyJobHandler(
         // from the captured headers — RequestIdLogProcessor stamps it onto every log record from here.
         var requestId = args.Headers?.GetValueOrDefault(TelemetryConstants.HeaderNames.RequestId.ToLowerInvariant());
         using var correlationScope = string.IsNullOrEmpty(requestId) ? null : correlationIdProvider.Change(requestId);
+        // This job's own row stays active until the finally below closes it; a completion reached from
+        // here must not count it as a job left to cancel (TerminalCleanupDecider).
+        using (RunningJobScope.Set(args.JobName))
         using (currentSchema.Change(args.FlowName))
         {
             using (logger.BeginScope(new Dictionary<string, object>

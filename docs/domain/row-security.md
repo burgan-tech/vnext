@@ -374,7 +374,7 @@ This protects the new pods only. A pod running a release below row security stil
 opted-in flow, from its own entries or straight from the database — see [Rollback](#rollback).
 
 **Do not force re-publish the same version during a rollout.** Full-version entries are immutable bodies
-kept for `ComponentCache:FullVersionTtlSeconds` (default 1800 s) and are not invalidated by a generation bump.
+kept for `ComponentCache:FullVersionTtlSeconds` (default 7200 s) and are not invalidated by a generation bump.
 While pods of both releases run, force re-publishing an **unchanged version number** (for example to add
 `rowSecurity` to it) can leave a stale full body served until it expires. Publish a new version
 instead, or wait for the TTL.

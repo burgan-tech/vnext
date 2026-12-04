@@ -20,6 +20,7 @@ namespace BBT.Workflow.Execution.PostCommit;
 /// <param name="carriedHeaderPolicy">Filters the request headers that ride the terminal event to the parent; null disables header capture, production DI always supplies it.</param>
 /// <param name="relayDispatcher">Relays the events a fault commit raised to their receiver right after that commit; null leaves them to the outbox alone, production DI always supplies it.</param>
 /// <param name="correlationRepository">Reads the correlation of a failed child start by id, so a start compensation can step aside for a child that already settled its own fault; null never steps aside (the parent is faulted as before), production DI always supplies it.</param>
+/// <param name="cleanupDecider">Decides whether a post-commit fault raises its cleanup event; null keeps the event unconditional, production DI always supplies it.</param>
 public sealed class PostCommitParentMutationService(
     IUnitOfWorkManager uowManager,
     IInstanceRepository instanceRepository,
@@ -29,7 +30,8 @@ public sealed class PostCommitParentMutationService(
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null,
     IPostCommitRelayDispatcher? relayDispatcher = null,
-    IInstanceCorrelationRepository? correlationRepository = null) : IPostCommitParentMutationService
+    IInstanceCorrelationRepository? correlationRepository = null,
+    ITerminalCleanupDecider? cleanupDecider = null) : IPostCommitParentMutationService
 {
     public async Task<Result<TransitionOutput>> SettleAsync(
         PostCommitParentSnapshot source,
@@ -112,9 +114,13 @@ public sealed class PostCommitParentMutationService(
                     traceId: source.TraceId));
             }
 
+            // Under the status lock, on the fresh reload, after the originating hop committed: every job
+            // row that hop armed is visible to the probe, and the definition rides the snapshot.
+            var publishCleanup = await cleanupDecider.IsFaultCleanupNeededAsync(instance, source.Workflow, ct);
             instance.Fault(source.Domain, source.CallerMode == ExecMode.Sync,
                 subItemData: await subItemDataResolver.ResolveOrStoredAsync(instance, cancellationToken),
-                carriedHeaders: carriedHeaderPolicy?.Capture(source.Headers));
+                carriedHeaders: carriedHeaderPolicy?.Capture(source.Headers),
+                publishCleanup: publishCleanup);
 
             // Snapshot BEFORE the save: the SaveChanges sink drains and clears the aggregate's events.
             faultEvents = instance.GetDomainEvents().ToList();

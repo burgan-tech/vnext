@@ -34,6 +34,8 @@ public class TransitionPipeline
     private readonly IErrorBoundaryResolver? _errorBoundaryResolver;
     private readonly ICarriedHeaderPolicy? _carriedHeaderPolicy;
     private readonly IPostCommitRelayDispatcher? _relayDispatcher;
+    /// <summary>Optional: when absent, every fault raises its cleanup event as before.</summary>
+    private readonly ITerminalCleanupDecider? _cleanupDecider;
     private readonly ContinuationDispatcher _continuationDispatcher;
     private readonly IInstanceBusyManager _busyMarker;
     private readonly ITransitionContextFactory _contextFactory;
@@ -138,11 +140,13 @@ public class TransitionPipeline
         IInstanceDataWriteService? instanceDataWriteService = null,
         IErrorBoundaryResolver? errorBoundaryResolver = null,
         ICarriedHeaderPolicy? carriedHeaderPolicy = null,
-        IPostCommitRelayDispatcher? relayDispatcher = null)
+        IPostCommitRelayDispatcher? relayDispatcher = null,
+        ITerminalCleanupDecider? cleanupDecider = null)
     {
         _errorBoundaryResolver = errorBoundaryResolver;
         _carriedHeaderPolicy = carriedHeaderPolicy;
         _relayDispatcher = relayDispatcher;
+        _cleanupDecider = cleanupDecider;
         _subItemDataResolver = subItemDataResolver;
         _instanceDataWriteService = instanceDataWriteService;
         _executor = executor;
@@ -931,7 +935,14 @@ public class TransitionPipeline
         // history: none — write the buffered data before the reload below picks up the instance.
         await FlushBufferedDataBestEffortAsync(context, cancellationToken);
 
-        var (instance, commitContext, faultEvents) = await PersistFaultAsync(context, error, cancellationToken);
+        // Decided HERE, on the failed hop's own unit of work, not inside PersistFaultAsync's RequiresNew
+        // scope: a job row this hop inserted is still uncommitted (the outer unit of work commits after
+        // the fault) and only this scope can see it. A probe the failed transaction can no longer run
+        // throws, and that answers "raise the event".
+        var publishCleanup = await IsFaultCleanupNeededAsync(context, cancellationToken);
+
+        var (instance, commitContext, faultEvents) =
+            await PersistFaultAsync(context, error, publishCleanup, cancellationToken);
 
         // The aggregate the pipeline ran on still says what it said before the failure — Busy, or Active
         // for an updateData or a cancel, neither of which flips it in memory. The sync response is built
@@ -962,6 +973,22 @@ public class TransitionPipeline
     }
 
     /// <summary>
+    /// Whether the fault must raise <c>InstanceFaultedCleanupEvent</c>. No decider, or a context without a
+    /// definition or instance, keeps the old behaviour: always raise it.
+    /// </summary>
+    private async Task<bool> IsFaultCleanupNeededAsync(
+        TransitionExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        if (_cleanupDecider is null || context.Workflow is null || context.Instance is null)
+            return true;
+
+        var reason = await _cleanupDecider.DecideAsync(
+            context.Instance, context.Workflow, terminalState: null, cancellationToken);
+        return reason.RequiresCleanup();
+    }
+
+    /// <summary>
     /// Writes the fault in a unit of work of its own and returns the copy it faulted with the commit's
     /// span context and the events the fault raised. Uses a RequiresNew scope so that any dirty state left
     /// on the current DbContext by the failed pipeline step does not block SaveChanges.
@@ -969,6 +996,7 @@ public class TransitionPipeline
     private async Task<(Instance Faulted, ActivityContext Commit, IReadOnlyList<DomainEventEnvelope> Events)> PersistFaultAsync(
         TransitionExecutionContext context,
         Error error,
+        bool publishCleanup,
         CancellationToken cancellationToken)
     {
         await using var faultUow = _uowManager.Begin(
@@ -1008,9 +1036,12 @@ public class TransitionPipeline
             _logger.IncidentRecorded(instance.Id, incident.State, incident.Transition, incident.ErrorCode, incident.BoundaryAction);
         }
 
+        // The reload may carry a resource lock the pipeline's copy does not (and the reverse): either one
+        // keeps the event, which is the release backstop on a fault — nothing releases in-request here.
         instance.Fault(context.Domain, context.CallerMode == ExecMode.Sync,
             subItemData: await _subItemDataResolver.ResolveOrStoredAsync(instance, cancellationToken),
-            carriedHeaders: _carriedHeaderPolicy?.Capture(context.Headers));
+            carriedHeaders: _carriedHeaderPolicy?.Capture(context.Headers),
+            publishCleanup: publishCleanup || instance.GetTrackedResourceLocks().Count > 0);
 
         // Snapshot BEFORE the save: the SaveChanges sink drains and clears the aggregate's events.
         // The outbox rows it writes stay the durable record; this copy only feeds the relay.

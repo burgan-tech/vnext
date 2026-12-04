@@ -4857,6 +4857,32 @@ public static partial class WorkflowLogs
         DateTime faultedAt,
         string status);
 
+    /// <summary>
+    /// Logs that a terminal instance raised no cleanup event: nothing was left for <c>cancel-cleanup</c> to do
+    /// (no other active job, no tracked resource lock, no job armed after the hop).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20524,
+        Level = LogLevel.Debug,
+        Message = "Terminal cleanup event not raised for instance {InstanceId} ({Terminal}): nothing to clean up")]
+    public static partial void TerminalCleanupEventNotNeeded(
+        this ILogger logger,
+        Guid instanceId,
+        string terminal);
+
+    /// <summary>
+    /// Logs that the active-job probe behind the terminal cleanup decision failed; the cleanup event is
+    /// raised as before, so the failure costs one outbox message and nothing else.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 20525,
+        Level = LogLevel.Warning,
+        Message = "Active-job probe failed for terminal instance {InstanceId}; raising the cleanup event")]
+    public static partial void TerminalCleanupProbeFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId);
+
     #endregion
 
     #region Master/Schema Function Cache

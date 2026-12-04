@@ -2009,6 +2009,102 @@ public class TransitionPipelineTests
         });
     }
 
+    private TransitionPipeline CreatePipelineWithCleanupDecider(ITerminalCleanupDecider decider) =>
+        new(
+            new TransitionExecutor(_mockSteps, Substitute.For<ILogger<TransitionExecutor>>()),
+            new ContinuationDispatcher(new IContinuationStrategy[] { new InlineContinuationStrategy() }),
+            _mockBusyMarker,
+            _mockContextFactory,
+            _mockInstanceRepository,
+            _mockInstanceJobRepository,
+            _mockUowManager,
+            _mockValidationService,
+            new PipelineProfileResolver(),
+            _mockStateNotificationScheduler,
+            _mockAdmissionService,
+            _mockStatusLock,
+            _fileAdmission,
+            _clock,
+            _mockLogger,
+            cleanupDecider: decider);
+
+    private static ITerminalCleanupDecider CleanupDeciderAnswering(TerminalCleanupReason reason)
+    {
+        var decider = Substitute.For<ITerminalCleanupDecider>();
+        decider.DecideAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<State?>(), Arg.Any<CancellationToken>())
+            .Returns(reason);
+        return decider;
+    }
+
+    private async Task<Instance> RunFaultingHopAsync(ITerminalCleanupDecider? decider, Action<Instance>? prepareReload = null)
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        var reloaded = Instance.Create(context.InstanceId, context.WorkflowKey, "1.0.0");
+        prepareReload?.Invoke(reloaded);
+        SetupContextFactory(context);
+        _mockInstanceRepository
+            .FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+        _mockSteps[0].ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("step.failed", "Step execution failed")));
+
+        var pipeline = decider is null ? _pipeline : CreatePipelineWithCleanupDecider(decider);
+        var result = await pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        reloaded.Status.ShouldBe(InstanceStatus.Faulted);
+        return reloaded;
+    }
+
+    private static IEnumerable<object> RaisedEvents(Instance instance) =>
+        instance.GetDomainEvents().Select(e => (object)e.Event);
+
+    [Fact]
+    public async Task RunAsync_WhenAHopFaultsWithNothingToCleanUp_NoFaultCleanupEventIsRaised()
+    {
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+
+        var reloaded = await RunFaultingHopAsync(decider);
+
+        RaisedEvents(reloaded).OfType<InstanceFaultedCleanupEvent>().ShouldBeEmpty();
+        // Decided as a fault (no terminal state), before the fault's own unit of work.
+        await decider.Received(1).DecideAsync(
+            Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), null, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenAHopFaultsAndTheReloadTracksAResourceLock_TheFaultCleanupEventIsRaised()
+    {
+        // Nothing releases a lock in-request on a fault: the cleanup is the release, whichever copy knows the lock.
+        var reloaded = await RunFaultingHopAsync(
+            CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded),
+            r => r.TrackResourceLock("txnlimit:a"));
+
+        RaisedEvents(reloaded).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Theory]
+    [InlineData(TerminalCleanupReason.ActiveJobs)]
+    [InlineData(TerminalCleanupReason.ResourceLocks)]
+    [InlineData(TerminalCleanupReason.FlowTimeout)]
+    [InlineData(TerminalCleanupReason.ProbeFailed)]
+    public async Task RunAsync_WhenAHopFaultsWithSomethingToCleanUp_TheFaultCleanupEventIsRaised(TerminalCleanupReason reason)
+    {
+        var reloaded = await RunFaultingHopAsync(CleanupDeciderAnswering(reason));
+
+        var cleanup = RaisedEvents(reloaded).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+        cleanup.FaultedAt.ShouldBe(reloaded.CompletedAt!.Value);
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenAHopFaultsWithoutADecider_TheFaultCleanupEventIsRaisedAsBefore()
+    {
+        var reloaded = await RunFaultingHopAsync(decider: null);
+
+        RaisedEvents(reloaded).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
     [Fact]
     public async Task RunAsync_WhenTheFaultReloadFindsNothing_TheFaultedRunInstanceIsNotMirroredOntoItself()
     {

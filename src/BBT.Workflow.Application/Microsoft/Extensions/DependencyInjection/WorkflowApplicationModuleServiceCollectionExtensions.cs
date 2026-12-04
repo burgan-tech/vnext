@@ -211,6 +211,7 @@ public static class WorkflowApplicationModuleServiceCollectionExtensions
 
         // Instance Services
         services.AddScoped<IInstanceCancellationService, InstanceCancellationService>();
+        services.AddScoped<ITerminalCleanupDecider, TerminalCleanupDecider>();
         
         // Runtime Services
         services.AddScoped<IRuntimeService, RuntimeService>();

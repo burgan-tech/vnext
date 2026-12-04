@@ -40,7 +40,8 @@ public sealed class SubflowFaultService(
     ILogger<SubflowFaultService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null,
-    IPostCommitRelayDispatcher? relayDispatcher = null)
+    IPostCommitRelayDispatcher? relayDispatcher = null,
+    ITerminalCleanupDecider? cleanupDecider = null)
     : ISubflowFaultService
 {
     /// <summary>
@@ -244,6 +245,8 @@ public sealed class SubflowFaultService(
                     if (!parentWorkflowResult.IsSuccess)
                     {
                         RecordIncident(parentInstance, input, ErrorAction.Abort, null);
+                        // No definition, so the cleanup decider cannot be asked (it reads the flow
+                        // timeout): the cleanup event stays unconditional on this rare path.
                         parentInstance.Fault(input.Domain, input.Sync,
                             subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
                             carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders));
@@ -287,9 +290,15 @@ public sealed class SubflowFaultService(
                     }
                     else if (string.IsNullOrWhiteSpace(actionResult.TransitionKey))
                     {
+                        // Asked in this unit of work, before Fault, on the parent loaded here (its tracked
+                        // resource locks ride ExtraProperties). See event-publish-modes.md § Terminal
+                        // cleanup events are conditional.
+                        var publishCleanup = await cleanupDecider.IsFaultCleanupNeededAsync(
+                            parentInstance, parentWorkflow, cancellationToken);
                         parentInstance.Fault(input.Domain, input.Sync,
                             subItemData: await subItemDataResolver.ResolveOrStoredAsync(parentInstance, cancellationToken),
-                            carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders));
+                            carriedHeaders: carriedHeaderPolicy?.Capture(input.CarriedHeaders),
+                            publishCleanup: publishCleanup);
                         parentFaultedHere = true;
                     }
 

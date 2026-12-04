@@ -120,6 +120,27 @@ public class SubflowStarterCreationStateTests
             Arg.Any<SubFlowStateChangedInput>(), Arg.Any<CancellationToken>());
     }
 
+    /// <summary>
+    /// A child whose start hop landed in a finish state publishes no terminal notification, so its
+    /// counter is still the creation's 1 while the snapshot reports the finished child. That Completed
+    /// status belongs to the child's terminal event; the start response does not apply it.
+    /// </summary>
+    [Fact]
+    public async Task CrossDomainChild_ThatStartedIntoAFinishState_IsLeftToItsTerminalEvent()
+    {
+        var finished = Snapshot(seq: 1);
+        finished.State = "done";
+        finished.StateType = StateType.Finish;
+        finished.StateSubType = StateSubType.Success;
+        finished.Status = InstanceStatus.Completed.Code;
+
+        var (result, _) = await StartAsync(ChildDomain, finished);
+
+        result.IsSuccess.ShouldBeTrue();
+        await _gateway.DidNotReceive().UpdateSubFlowStateAsync(
+            Arg.Any<SubFlowStateChangedInput>(), Arg.Any<CancellationToken>());
+    }
+
     /// <summary>An older child runtime answers without the field: the parent behaves as before.</summary>
     [Fact]
     public async Task ChildRuntimeWithoutTheField_AppliesNothing()
