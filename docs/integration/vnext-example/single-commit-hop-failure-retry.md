@@ -1,6 +1,6 @@
 ---
 product: vnext-example
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: https://github.com/burgan-tech/vnext/pull/1396 (stacked on https://github.com/burgan-tech/vnext/pull/1395)
-- Milestone: v0.0.109
+- Milestone: v1.0.0
 - vnext-example PR: https://github.com/burgan-tech/vnext-example/pull/91 (branch
   `test/single-commit-hop-phase3-expectations`, stacked on https://github.com/burgan-tech/vnext-example/pull/90);
   it needs this runtime and merges **after** this PR.

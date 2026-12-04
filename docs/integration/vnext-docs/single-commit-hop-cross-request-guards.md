@@ -1,6 +1,6 @@
 ---
 product: vnext-docs
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: https://github.com/burgan-tech/vnext/pull/1397 (stacked on https://github.com/burgan-tech/vnext/pull/1396)
-- Milestone: v0.0.109
+- Milestone: v1.0.0
 - Follows [single-commit-hop-failure-retry](single-commit-hop-failure-retry.md). Its list "what a failed hop can still
   have written" loses two bullets with this change (the scheduled-transition job row and the SubProcess correlation);
   the list below replaces it.
@@ -73,7 +73,7 @@ pending correlation.
 - **Cross-domain SubProcess:** the record is written and read on the parent's runtime, so it applies to a child in
   another domain too — not verified end to end yet (deferred to the series' system review); say "single-domain
   verified".
-- **Release notes v0.0.109:** name the three changes and the new key.
+- **Release notes v1.0.0:** name the three changes and the new key.
 
 ## Contract and examples
 
