@@ -39,6 +39,10 @@ namespace BBT.Workflow.Instances;
 /// exactly while it is set. Status alone does not cover it: a resume writes the status flip and the
 /// token clear in two separate commits, and a poll that rebuilds the body between them would otherwise
 /// cache the still-armed <c>interaction</c> under the final ETag and serve it until the entry expires.</param>
+/// <param name="DataSequence">The instance row's head data sequence (<c>Instances.DataSequence</c>). The state body carries
+/// the head row's <c>entityEtag</c> (and data-driven parts such as view selection), and a data-only write — an
+/// updateData, a SubFlow output mapping — moves none of the other members; without this term a cached body kept the
+/// previous <c>entityEtag</c> behind a 304.</param>
 /// <remarks>
 /// The four correlation members must be computed over the <em>full</em> correlation set — active and
 /// completed. See <see cref="FromInstance"/>: the aggregate's own collection is loaded with an
@@ -61,7 +65,8 @@ public sealed record InstanceStateFingerprint(
     DateTime? LastCorrelationCompletedAt,
     DateTime? LastSubFlowStateChangedAt,
     bool HasActiveIncident = false,
-    bool IsAwaitingLongPollAck = false)
+    bool IsAwaitingLongPollAck = false,
+    long? DataSequence = null)
 {
     /// <summary>
     /// Builds the fingerprint from an already-loaded aggregate — the full-build path uses this
@@ -86,5 +91,6 @@ public sealed record InstanceStateFingerprint(
             allCorrelations.Select(c => c.CompletedAt).Max(),
             allCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
             instance.HasActiveIncident,
-            instance.IsAwaitingLongPollAck);
+            instance.IsAwaitingLongPollAck,
+            instance.DataSequence);
 }

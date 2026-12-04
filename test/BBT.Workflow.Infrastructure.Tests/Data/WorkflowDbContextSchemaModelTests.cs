@@ -224,7 +224,7 @@ public sealed class WorkflowDbContextSchemaModelTests : IAsyncLifetime
         // (placeholder) around it. Both halves must land in the same schema.
         var key = "raw-" + Guid.NewGuid().ToString("N")[..8];
         var inA = Instance.Create(Guid.NewGuid(), "flow-a", "1.0.0", key);
-        inA.AcceptPersistedData(new InstanceData(Guid.NewGuid(), inA.Id, "1.0.0", new JsonData("{\"x\":1}"), true) { VersionNo = 1 });
+        inA.AcceptPersistedData(new InstanceData(Guid.NewGuid(), inA.Id, "1.0.0", new JsonData("{\"x\":1}"), true) { Sequence = 1 });
         await InUnitOfWorkAsync([(SchemaA, inA)], transactional: false);
 
         await InUnitOfWorkAsync(SchemaA, false, async ctx =>

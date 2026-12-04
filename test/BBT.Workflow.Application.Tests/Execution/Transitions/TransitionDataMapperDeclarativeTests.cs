@@ -42,7 +42,7 @@ public sealed class TransitionDataMapperDeclarativeTests
     {
         _instance = Instance.Create(Guid.NewGuid(), "mapping-flow", "1.0.0", "ctx-key");
         var row = new InstanceData(Guid.NewGuid(), _instance.Id, "1.0.0", new JsonData("""{"customer":{"id":7}}"""), true);
-        typeof(InstanceData).GetProperty(nameof(InstanceData.VersionNo))!.SetValue(row, 1L);
+        typeof(InstanceData).GetProperty(nameof(InstanceData.Sequence))!.SetValue(row, 1L);
         _instance.AcceptPersistedData(row);
 
         var builder = Substitute.For<IScriptContextBuilder>();

@@ -265,7 +265,7 @@ public class InstanceQueryAppServiceMasterTests : IDisposable
         _instanceRepository
             .GetDataFingerprintAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
             .Returns(new InstanceDataFingerprint(instanceId, "test-key",
-                "01JD2G4YV0EXAMPLEULID0000A", "1.0.0", "review", hasActiveSubFlow));
+                41L, "1.0.0", "review", hasActiveSubFlow));
 
     [Fact]
     public async Task GetMasterAsync_WhenIfNoneMatchMatchesFingerprintEtag_Returns304WithoutBuild()

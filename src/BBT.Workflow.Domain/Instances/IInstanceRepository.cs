@@ -97,13 +97,21 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Projects the data-function validation fingerprint (latest data row's ETag + flow version)
-    /// for the instance matching the identifier (GUID or key) in a single projection query.
-    /// The latest ETag read is an index-only probe (<c>UX_InstancesData_Instance_IsLatest</c>
-    /// includes ETag). Identifier resolution mirrors <see cref="FindByIdentifierAsReadOnlyAsync"/>.
-    /// Returns null when no instance matches.
+    /// Projects the data-function validation fingerprint (the instance row's DataSequence + flow version)
+    /// for the instance matching the identifier (GUID or key) in a single projection query on
+    /// <c>Instances</c>; no data row is read. Identifier resolution mirrors
+    /// <see cref="FindByIdentifierAsReadOnlyAsync"/>. Returns null when no instance matches.
     /// </summary>
     Task<InstanceDataFingerprint?> GetDataFingerprintAsync(string identifier,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Projects every instance-row column the single instance GET body is built from
+    /// (<see cref="InstanceGetFingerprint"/>) in one query on <c>Instances</c>: no data row, no correlations.
+    /// Feeds the GET's 304 fast path. Identifier resolution mirrors <see cref="FindByIdentifierAsReadOnlyAsync"/>.
+    /// Returns null when no instance matches.
+    /// </summary>
+    Task<InstanceGetFingerprint?> GetInstanceFingerprintAsync(string identifier,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -131,13 +139,6 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     /// for a typed id and an extra full-row query.
     /// </summary>
     Task<Instance?> FindLeanByIdAsync(Guid id,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Loads a read-only (no-tracking) instance with the full <see cref="Instance.DataList"/>
-    /// history. Dedicated to <c>GetInstanceHistoryAsync</c> where detached entities are sufficient.
-    /// </summary>
-    Task<Instance?> FindByIdentifierWithFullHistoryAsync(string identifier,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -172,7 +173,7 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
 
     /// <summary>
     /// The data row <see cref="Instance.FindData"/> would return for <paramref name="version"/> (resolved as in
-    /// <see cref="FindDataVersionAsync"/>; the highest <see cref="InstanceData.VersionNo"/> of that version),
+    /// <see cref="FindDataVersionAsync"/>; the highest <see cref="InstanceData.Sequence"/> of that version),
     /// loaded alone and no-tracking — one body, never the history. Returns <c>null</c> when nothing matches.
     /// </summary>
     Task<InstanceData?> FindDataByVersionAsync(Guid instanceId, string? version,

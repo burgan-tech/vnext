@@ -64,10 +64,10 @@ public class ParkedGateRecheckServiceTests
     public async Task TheParkingChainsRecheck_WhenTheHeadIsWhatItsGateSaw_StopsAfterOneRead()
     {
         _instances.GetDataFingerprintAsync(_origin.InstanceId.ToString(), Arg.Any<CancellationToken>())
-            .Returns(new InstanceDataFingerprint(_origin.InstanceId, null, "etag-seen", "1.0.0", "gate", false));
+            .Returns(new InstanceDataFingerprint(_origin.InstanceId, null, 7L, "1.0.0", "gate", false));
 
         var winner = await CreateService().RecheckAsync(
-            _origin, new ParkedGateRecheck("gate", "etag-seen", false, null), CancellationToken.None);
+            _origin, new ParkedGateRecheck("gate", 7L, false, null), CancellationToken.None);
 
         winner.ShouldBeNull();
         await _instances.DidNotReceive().GetExecutionSnapshotAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
@@ -79,10 +79,10 @@ public class ParkedGateRecheckServiceTests
     public async Task TheParkingChainsRecheck_WhenAnUpdateDataLandedAfterItsGate_ClaimsTakesOverAndHandsTheWinnerOver()
     {
         _instances.GetDataFingerprintAsync(_origin.InstanceId.ToString(), Arg.Any<CancellationToken>())
-            .Returns(new InstanceDataFingerprint(_origin.InstanceId, null, "etag-after-updateData", "1.0.0", "gate", false));
+            .Returns(new InstanceDataFingerprint(_origin.InstanceId, null, 8L, "1.0.0", "gate", false));
 
         var winner = await CreateService().RecheckAsync(
-            _origin, new ParkedGateRecheck("gate", "etag-seen", false, null), CancellationToken.None);
+            _origin, new ParkedGateRecheck("gate", 7L, false, null), CancellationToken.None);
 
         winner.ShouldNotBeNull();
         winner.TransitionKey.ShouldBe("go");

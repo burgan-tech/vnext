@@ -13,9 +13,9 @@ namespace BBT.Workflow.Execution;
 /// for the recheck. Without it neither side re-evaluates and the instance stays Busy with no owner.
 /// </remarks>
 /// <param name="StateKey">The state whose gate is rechecked; the recheck does nothing if the instance left it.</param>
-/// <param name="SeenDataEtag">
-/// The ETag of the data the parking hop's gate was evaluated on. The recheck goes on only when the persisted head
-/// differs. Null when the data is known to have moved (<paramref name="DataMoved"/>) or when no comparison applies.
+/// <param name="SeenDataSequence">
+/// The <c>DataSequence</c> of the data the parking hop's gate was evaluated on. The recheck goes on only when the
+/// persisted head (the instance row's <c>DataSequence</c>) differs. Null when the data is known to have moved (<paramref name="DataMoved"/>) or when no comparison applies.
 /// </param>
 /// <param name="DataMoved">True when the data is known to have moved since the gate was evaluated.</param>
 /// <param name="RequestingTransitionKey">
@@ -24,6 +24,6 @@ namespace BBT.Workflow.Execution;
 /// </param>
 public sealed record ParkedGateRecheck(
     string StateKey,
-    string? SeenDataEtag,
+    long? SeenDataSequence,
     bool DataMoved,
     string? RequestingTransitionKey);

@@ -232,7 +232,7 @@ public class TransitionValidationServiceProtectedArrayWriteTests
         var instance = Instance.Create(instanceId, "test-workflow", "1.0.0", "test-workflow");
         var row = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0",
             new JsonData("""{ "documents": [ { "title": "t", "addedBy": "u-1" } ] }"""), true);
-        typeof(InstanceData).GetProperty(nameof(InstanceData.VersionNo))!.SetValue(row, 1L);
+        typeof(InstanceData).GetProperty(nameof(InstanceData.Sequence))!.SetValue(row, 1L);
         instance.AcceptPersistedData(row);
         return instance;
     }

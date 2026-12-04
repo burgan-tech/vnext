@@ -155,10 +155,28 @@ public sealed class InstanceQueryAppService(
     {
         runtimeInfoProvider.Check(input.Domain);
 
+        // A latest-data read's ETag is computed from the instance row alone (InstanceGetFingerprint, the data term
+        // being its DataSequence), so an If-None-Match match is answered 304 from one projection: no data row, no
+        // aggregate, no build. A pinned-version read keeps the body-hash ETag: an older-line write changes its body
+        // without moving the instance row. A read any extension applies to is never a 304: an extension's answer can
+        // change with no instance write, so that body is always built, the extensions run and the answer is a 200.
+        var transaction = Activity.Current;
+        var isLatestRequest = InstanceDataVersionComparer.IsRequestingLatest(input.Version);
+        if (isLatestRequest && !string.IsNullOrEmpty(input.IfNoneMatch)
+            && await TryAnswerInstanceNotModifiedAsync(input, cancellationToken) is { } fastPath)
+        {
+            InstanceReadActivityHelper.SetReadOutcome(
+                transaction, InstanceReadKinds.Instance, InstanceReadActivityHelper.FastPathNotModified);
+            return fastPath;
+        }
+
+        InstanceReadActivityHelper.SetReadOutcome(
+            transaction, InstanceReadKinds.Instance, InstanceReadActivityHelper.FastPathBuild);
+
         using var read = InstanceReadActivityHelper.StartRead(InstanceReadKinds.Instance, // skipcq: CS-W1100 — held for its scope; disposing ends the read span
             input.Domain, input.Workflow);
 
-        return await GetInstanceByIdOrKeyAsync(input.Instance, input.Version, cancellationToken)
+        return await GetInstanceByIdOrKeyAsync(input.Instance, cancellationToken)
             .MatchAsync(
                 onSuccess: async instance =>
                 {
@@ -166,12 +184,12 @@ public sealed class InstanceQueryAppService(
 
                     // Row security (vnext#1107) is decided before the body, extensions, ETag and 304: an instance
                     // the caller may not see answers exactly the missing-instance 404.
-                    if (await CheckGetRowSecurityAsync(input, instance, read, cancellationToken) is { } rowSecurityError)
+                    if (await CheckGetRowSecurityAsync(input, instance.Id, read, cancellationToken) is { } rowSecurityError)
                     {
                         return ConditionalResult<GetInstanceOutput>.Fail(rowSecurityError);
                     }
 
-                    var instanceData = instance.FindData(input.Version);
+                    var instanceData = await FindRequestedDataAsync(instance, input.Version, cancellationToken);
                     
                     var result = await BuildInstanceOutputAsync(
                         input.Domain,
@@ -194,9 +212,18 @@ public sealed class InstanceQueryAppService(
                     response.Metadata.Incident = BuildIncidentInfo(instance, input.Domain, input.Workflow);
                     var entityEtag = instance.LatestData?.ETag ?? string.Empty;
                     response.EntityEtag = entityEtag;
-                    var representationEtag = representationEtagService.Generate(response);
+                    // A read an extension applies to is always a 200 with the data and the extension output: its
+                    // If-None-Match is not evaluated (pinned ?version= and unresolved roles alike). Its ETag is still the
+                    // body hash, the validator of exactly what was sent.
+                    var extensionsApply = await ExtensionsApplyAsync(input, instance.FlowVersion, cancellationToken);
+                    var representationEtag = (isLatestRequest && !extensionsApply
+                            ? await ComputeInstanceEtagAsync(input, InstanceGetFingerprint.FromInstance(instance), cancellationToken)
+                            : null)
+                        ?? representationEtagService.Generate(response);
 
-                    if (!string.IsNullOrEmpty(input.IfNoneMatch) && representationEtag.MatchesIfNoneMatch(input.IfNoneMatch))
+                    if (!extensionsApply
+                        && !string.IsNullOrEmpty(input.IfNoneMatch)
+                        && representationEtag.MatchesIfNoneMatch(input.IfNoneMatch))
                     {
                         return ConditionalResult<GetInstanceOutput>.NotModified();
                     }
@@ -205,6 +232,78 @@ public sealed class InstanceQueryAppService(
                     return ConditionalResult<GetInstanceOutput>.Success(response);
                 },
                 onFailure: error => ConditionalResult<GetInstanceOutput>.Fail(error));
+    }
+
+    /// <summary>
+    /// The instance GET's 304 fast path: one instance-row projection, the fingerprint ETag, and — on a match — row
+    /// security before the 304 (it needs only the id). Null when the read must take the full path: an extension applies
+    /// (decided from the component cache: core extensions before the projection, the flow's own after it, for the
+    /// instance's flow version), no such instance (the full path answers the 404), roles that did not resolve, or an
+    /// ETag that does not match.
+    /// </summary>
+    private async Task<ConditionalResult<GetInstanceOutput>?> TryAnswerInstanceNotModifiedAsync(
+        GetInstanceInput input, CancellationToken cancellationToken)
+    {
+        if (await instanceExtensionService.HasApplicableCoreExtensionsAsync(
+                input.Extensions, ExtensionScope.GetInstance, cancellationToken))
+            return null;
+
+        var fingerprint = await instanceRepository.GetInstanceFingerprintAsync(input.Instance, cancellationToken);
+        if (fingerprint is null)
+            return null;
+
+        if (await FlowExtensionsApplyAsync(input, fingerprint.FlowVersion, cancellationToken))
+            return null;
+
+        var etag = await ComputeInstanceEtagAsync(input, fingerprint, cancellationToken);
+        if (etag is null || !etag.MatchesIfNoneMatch(input.IfNoneMatch))
+            return null;
+
+        if (await CheckGetRowSecurityAsync(input, fingerprint.Id, read: null, cancellationToken) is { } rowSecurityError)
+            return ConditionalResult<GetInstanceOutput>.Fail(rowSecurityError);
+
+        logger.InstanceGetEtagNotModified(input.Instance);
+        return ConditionalResult<GetInstanceOutput>.NotModified();
+    }
+
+    /// <summary>
+    /// Whether the GET body for <paramref name="flowVersion"/> carries extension output — exactly when
+    /// <see cref="BuildInstanceOutputAsync"/> runs an extension: the flow resolves, and a core or a flow extension is
+    /// selected for <see cref="ExtensionScope.GetInstance"/> under the request's <c>extensions</c>.
+    /// </summary>
+    private async Task<bool> ExtensionsApplyAsync(
+        GetInstanceInput input, string? flowVersion, CancellationToken cancellationToken)
+    {
+        var flow = await componentCacheStore.GetFlowAsync(input.Domain, input.Workflow, flowVersion, cancellationToken);
+        if (!flow.IsSuccess || flow.Value is null)
+            return false;
+
+        return await instanceExtensionService.HasApplicableCoreExtensionsAsync(
+                   input.Extensions, ExtensionScope.GetInstance, cancellationToken)
+               || await instanceExtensionService.HasApplicableWorkflowExtensionsAsync(
+                   input.Extensions, flow.Value, ExtensionScope.GetInstance, cancellationToken);
+    }
+
+    /// <summary>Whether an extension the flow itself references applies to this GET (core ones are asked apart).</summary>
+    private async Task<bool> FlowExtensionsApplyAsync(
+        GetInstanceInput input, string? flowVersion, CancellationToken cancellationToken)
+    {
+        var flow = await componentCacheStore.GetFlowAsync(input.Domain, input.Workflow, flowVersion, cancellationToken);
+        return flow.IsSuccess && flow.Value is not null
+               && await instanceExtensionService.HasApplicableWorkflowExtensionsAsync(
+                   input.Extensions, flow.Value, ExtensionScope.GetInstance, cancellationToken);
+    }
+
+    /// <summary>
+    /// The latest-data GET ETag for <paramref name="fingerprint"/> under the caller's resolved roles (memoized for the
+    /// request, so the fast path and the full path resolve them once). Null when the roles did not resolve: the full
+    /// path then falls back to the body hash, and the fast path does not answer.
+    /// </summary>
+    private async Task<string?> ComputeInstanceEtagAsync(
+        GetInstanceInput input, InstanceGetFingerprint fingerprint, CancellationToken cancellationToken)
+    {
+        var roles = await callerRoleResolver.ResolveRolesAsync(input.Headers, cancellationToken);
+        return roles.IsSuccess ? dataFunctionCache.ComputeInstanceEtag(input, roles.Value, fingerprint) : null;
     }
 
     public async Task<Result<InstanceListWithGroupsResponse<GetInstanceOutput>>> GetInstanceListAsync(
@@ -507,7 +606,7 @@ public sealed class InstanceQueryAppService(
     /// and on its latest data, whatever <c>?version=</c> the body is read at.
     /// </summary>
     private async Task<Error?> CheckGetRowSecurityAsync(
-        GetInstanceInput input, Instance instance, Activity? read, CancellationToken ct)
+        GetInstanceInput input, Guid instanceId, Activity? read, CancellationToken ct)
     {
         if (rowSecurityService is null || !input.ApplyRowSecurity)
             return null;
@@ -531,9 +630,9 @@ public sealed class InstanceQueryAppService(
                 ?? (flowResult.IsSuccess ? WorkflowErrors.InstanceNotFound(input.Instance) : flowResult.Error),
             { Outcome: RowSecurityOutcome.NotConfigured or RowSecurityOutcome.Unrestricted } => null,
             { Outcome: RowSecurityOutcome.Filtered, Predicate: { } predicate }
-                when await instanceRepository.IsVisibleAsync(instance.Id, predicate, schemaContext, ct) => null,
+                when await instanceRepository.IsVisibleAsync(instanceId, predicate, schemaContext, ct) => null,
             // No rows, a false probe, or a Filtered decision without a predicate (never planned): fail closed.
-            _ => ExcludedOrDenied(decision, input, instance, read)
+            _ => ExcludedOrDenied(decision, input, instanceId, read)
         };
     }
 
@@ -543,12 +642,12 @@ public sealed class InstanceQueryAppService(
     /// logged; a no-rows decision keeps the <c>denied-*</c> tag the service wrote. Either way the answer is the
     /// missing-instance error.
     /// </summary>
-    private Error ExcludedOrDenied(RowSecurityDecision decision, GetInstanceInput input, Instance instance, Activity? read)
+    private Error ExcludedOrDenied(RowSecurityDecision decision, GetInstanceInput input, Guid instanceId, Activity? read)
     {
         if (decision.Outcome == RowSecurityOutcome.Filtered)
         {
             InstanceReadActivityHelper.SetRowSecurityExcluded(read ?? Activity.Current);
-            logger.RowSecurityInstanceExcluded(input.Domain, input.Workflow, instance.Id.ToString());
+            logger.RowSecurityInstanceExcluded(input.Domain, input.Workflow, instanceId.ToString());
         }
 
         return WorkflowErrors.InstanceNotFound(input.Instance);
@@ -1417,35 +1516,17 @@ public sealed class InstanceQueryAppService(
     }
 
     /// <summary>
-    /// Version-aware instance loading. When a specific (non-latest) version is requested,
-    /// loads the full DataList so <see cref="Instance.FindData"/> can resolve any version.
-    /// For null/empty/"latest" requests, uses the optimized path that only loads IsLatest rows.
+    /// The data row a read asks for: the loaded latest row for a latest request, otherwise the resolved version's row
+    /// read alone (<see cref="IInstanceRepository.FindDataByVersionAsync"/>, narrowed by the version numbers in SQL) —
+    /// never the instance's whole data history.
     /// </summary>
-    private async Task<Result<Instance>> GetInstanceByIdOrKeyAsync(
-        string instanceIdentifier,
+    private async Task<InstanceData?> FindRequestedDataAsync(
+        Instance instance,
         string? version,
-        CancellationToken cancellationToken)
-    {
-        if (InstanceDataVersionComparer.IsRequestingLatest(version))
-        {
-            return await GetInstanceByIdOrKeyAsync(instanceIdentifier, cancellationToken);
-        }
-
-        return await GetInstanceWithFullHistoryAsync(instanceIdentifier, cancellationToken);
-    }
-
-    /// <summary>
-    /// Loads an instance with the full DataList history (no IsLatest filter). Only for a read that asks for a
-    /// specific, non-latest data version; transition history and runtime hot-paths must keep using
-    /// <see cref="GetInstanceByIdOrKeyAsync(string, CancellationToken)"/> which loads only the latest snapshot.
-    /// </summary>
-    private async Task<Result<Instance>> GetInstanceWithFullHistoryAsync(
-        string instanceIdentifier,
-        CancellationToken cancellationToken)
-    {
-        var instance = await instanceRepository.FindByIdentifierWithFullHistoryAsync(instanceIdentifier, cancellationToken);
-        return instance.EnsureNotNull(WorkflowErrors.InstanceNotFound(instanceIdentifier));
-    }
+        CancellationToken cancellationToken) =>
+        InstanceDataVersionComparer.IsRequestingLatest(version)
+            ? instance.FindData(version)
+            : await instanceRepository.FindDataByVersionAsync(instance.Id, version, cancellationToken);
 
     private async Task<Result<GetInstanceOutput>> BuildInstanceOutputAsync(
         string domain,
@@ -1575,7 +1656,7 @@ public sealed class InstanceQueryAppService(
             input.Domain, input.Workflow);
 
         // Railway chain: Get Instance → Load Flow (using instance.FlowVersion) → Match to ConditionalResult
-        return await GetInstanceByIdOrKeyAsync(input.Instance, input.Version, cancellationToken)
+        return await GetInstanceByIdOrKeyAsync(input.Instance, cancellationToken)
             .BindAsync(instance =>
                 componentCacheStore.GetFlowAsync(input.Domain, input.Workflow, instance.FlowVersion, cancellationToken)
                     .MapAsync(workflow => (flow: workflow, instance)))
@@ -1586,7 +1667,7 @@ public sealed class InstanceQueryAppService(
                     using var instanceScope = BeginInstanceScope(instance); // skipcq: CS-W1100 — held for its scope; disposing ends the instance log scope
 
 
-                    var instanceData = instance.FindData(input.Version);
+                    var instanceData = await FindRequestedDataAsync(instance, input.Version, cancellationToken);
                     var entityEtag = instanceData?.ETag ?? string.Empty;
 
                     // Data portion: reuse the validated cache entry (already field-filtered for
@@ -1626,11 +1707,11 @@ public sealed class InstanceQueryAppService(
                     }
 
                     // Same fingerprint the fast path projects. Pinned-version requests hash the
-                    // RESOLVED row's ETag instead of the latest one (a write into that version line
-                    // creates a new row with a new ULID).
+                    // RESOLVED row's Sequence instead of the head's (a write into that version line
+                    // creates a new row with a new Sequence).
                     var responseFingerprint = isLatestRequest
                         ? InstanceDataFingerprint.FromInstance(instance)
-                        : new InstanceDataFingerprint(instance.Id, instance.Key, instanceData?.ETag,
+                        : new InstanceDataFingerprint(instance.Id, instance.Key, instanceData?.Sequence,
                             instance.FlowVersion, instance.EffectiveState, instance.HasActiveSubFlow);
 
                     // Two identities, two questions — see IDataFunctionCache. The representation

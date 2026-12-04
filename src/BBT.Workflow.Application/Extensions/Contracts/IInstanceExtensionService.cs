@@ -26,6 +26,34 @@ public interface IInstanceExtensionService
         Definitions.Workflow workflow,
         ExtensionScope currentScope,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Whether a runtime-wide (core) extension would run for <paramref name="currentScope"/>: the same selection
+    /// <see cref="ProcessExtensionsAsync"/> applies to core extensions, decided from the component cache without running
+    /// anything.
+    /// </summary>
+    /// <param name="extensionRequested">Array of specifically requested extensions</param>
+    /// <param name="currentScope">Current execution scope</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    Task<bool> HasApplicableCoreExtensionsAsync(
+        string[]? extensionRequested,
+        ExtensionScope currentScope,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Whether an extension referenced by <paramref name="workflow"/> would run for <paramref name="currentScope"/>: the
+    /// same selection <see cref="ProcessExtensionsAsync"/> applies to workflow extensions, decided from the component
+    /// cache without running anything.
+    /// </summary>
+    /// <param name="extensionRequested">Array of specifically requested extensions</param>
+    /// <param name="workflow">Workflow containing extensions</param>
+    /// <param name="currentScope">Current execution scope</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    Task<bool> HasApplicableWorkflowExtensionsAsync(
+        string[]? extensionRequested,
+        Definitions.Workflow workflow,
+        ExtensionScope currentScope,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>Creates an isolated list operation that reuses extension definitions, never execution results.</summary>

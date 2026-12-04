@@ -241,9 +241,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// <summary>
     /// True when the aggregate was materialized with only the IsLatest data row (latest-only
     /// loading). History-dependent members fail fast in this mode instead of silently returning
-    /// wrong answers; use the repository full-history APIs
-    /// (<c>FindByIdentifierWithFullHistoryAsync</c> / <c>FindByIdentifierWithFullDataAsync</c>)
-    /// for version-line reads and line-targeted appends. Not persisted.
+    /// wrong answers; use the repository APIs (<c>FindDataByVersionAsync</c> for one version's row,
+    /// <c>FindByIdentifierWithFullDataAsync</c> for the whole history) for version reads and
+    /// line-targeted appends. Not persisted.
     /// </summary>
     public bool IsDataPartiallyLoaded { get; private set; }
 
@@ -384,6 +384,31 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     public bool HasActiveIncident { get; private set; }
 
     /// <summary>
+    /// Numeric MAJOR of the head data row (the <c>IsLatest</c> row); null while the instance has no data row or the
+    /// head's version has no numeric triple (<see cref="InstanceDataVersionNumbers"/>).
+    /// </summary>
+    /// <remarks>
+    /// The four <c>Data*</c> columns describe the head and are written ONLY by the InstanceData write service, in the
+    /// same statement that inserts the row taking <c>IsLatest</c> (one transaction, every write path). EF never writes
+    /// them on an update (after-save behaviour Ignore), so a detached whole-row save cannot put an older head back.
+    /// A single-instance read trusts these columns; lists, filters and attribute indexes trust <c>IsLatest</c>.
+    /// </remarks>
+    public int? DataMajor { get; private set; }
+
+    /// <summary>Numeric MINOR of the head data row; see <see cref="DataMajor"/>.</summary>
+    public int? DataMinor { get; private set; }
+
+    /// <summary>Numeric PATCH of the head data row; see <see cref="DataMajor"/>.</summary>
+    public int? DataPatch { get; private set; }
+
+    /// <summary>
+    /// <see cref="InstanceData.Sequence"/> of the head data row; null while the instance has no data row. Changes on
+    /// every write that moves the head, so it is the data term of the state, data and schema function fingerprints
+    /// and of the instance GET ETag.
+    /// </summary>
+    public long? DataSequence { get; private set; }
+
+    /// <summary>
     /// True once the unresolved incidents have been materialized on this aggregate (or the flag says
     /// there are none). Runtime-only marker, never persisted; guards
     /// <see cref="ResolveOpenIncidents"/> against silently resolving nothing.
@@ -465,6 +490,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     public IReadOnlyCollection<InstanceData> DataList => _dataList.AsReadOnly();
 
     private int _dataMemoCount = -1;
+    private long? _dataMemoSequence;
     private InstanceData? _latestRowMemo;
 
     // A transition hop's in-memory data line and task journal, outside the EF model. Shared by
@@ -632,19 +658,38 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     }
 
     /// <summary>
-    /// _dataList append-only'dir (Add yalnız ctor/CreateSnapshot/AcceptPersistedData'da; Remove yok —
-    /// keşifle doğrulandı), bu yüzden liste SAYISI değişmediyse latest satır da değişmemiştir:
-    /// sıralama+Attributes maliyeti erişim başına değil, append başına ödenir.
+    /// The head row: the <c>IsLatest</c> row with the highest <see cref="InstanceData.Sequence"/>. Memoized per list
+    /// count and <see cref="DataSequence"/>: rows are only ever added (never removed), and every change of the head
+    /// either adds a row or moves <see cref="DataSequence"/>.
     /// </summary>
+    /// <remarks>
+    /// Rows reach the list through <see cref="AcceptPersistedData"/> AND, on a tracked aggregate, through EF: relationship
+    /// fixup when the write service attaches a row written through another aggregate (a script snapshot) sharing the
+    /// DbContext, and identity resolution when a tracked query re-reads the instance with its data. Those paths add the
+    /// row and nothing else — the previous head keeps <c>IsLatest</c> in memory and <see cref="DataSequence"/> still
+    /// names it. The highest sequence among the <c>IsLatest</c> rows is the head regardless: every row that takes
+    /// <c>IsLatest</c> is inserted with the instance's highest sequence + 1 under the row lock, and a row written below
+    /// the head never carries <c>IsLatest</c>. The comparer decides only when no row has a sequence (an older cached
+    /// shape, a hand-built test row).
+    /// </remarks>
     private InstanceData? LatestRowLocked()
     {
         if (_dataBuffer?.PendingRow is { } pending)
             return pending;
 
-        if (_dataMemoCount != _dataList.Count)
+        if (_dataMemoCount != _dataList.Count || _dataMemoSequence != DataSequence)
         {
-            _latestRowMemo = _dataList.OrderByDescending(x => x, InstanceDataVersionComparer.Instance).FirstOrDefault();
+            InstanceData? head = null;
+            foreach (var row in _dataList)
+            {
+                if (row.IsLatest && row.Sequence > (head?.Sequence ?? 0))
+                    head = row;
+            }
+
+            _latestRowMemo = head
+                             ?? _dataList.OrderByDescending(x => x, InstanceDataVersionComparer.Instance).FirstOrDefault();
             _dataMemoCount = _dataList.Count;
+            _dataMemoSequence = DataSequence;
         }
         return _latestRowMemo;
     }
@@ -728,6 +773,10 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
             ModifiedByBehalfOf = ModifiedByBehalfOf,
             ExtraProperties = new ExtraPropertyDictionary(ExtraProperties),
             HasActiveIncident = HasActiveIncident,
+            DataMajor = DataMajor,
+            DataMinor = DataMinor,
+            DataPatch = DataPatch,
+            DataSequence = DataSequence,
             IncidentsLoaded = IncidentsLoaded
         };
 
@@ -1659,6 +1708,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
             if (_dataBuffer?.IsPendingRow(row.Id) == true)
                 return;
 
+            if (row.IsLatest)
+                AcceptPersistedHead(row);
+
             if (_dataList.Any(d => d.Id == row.Id))
             {
                 if (row.IsLatest)
@@ -1682,6 +1734,18 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
 
             _dataList.Add(row);
         }
+    }
+
+    /// <summary>
+    /// Mirrors the head columns the write service just persisted for <paramref name="row"/> (it took
+    /// <c>IsLatest</c>) onto this aggregate. Called only by that service, after the statement that wrote them.
+    /// </summary>
+    internal void AcceptPersistedHead(InstanceData row)
+    {
+        DataMajor = row.Major;
+        DataMinor = row.Minor;
+        DataPatch = row.Patch;
+        DataSequence = row.Sequence;
     }
 
     /// <summary>
@@ -1733,7 +1797,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
             }
 
             // Resolve the selected version back to InstanceData
-            // If multiple entries exist with the same version, return the highest by VersionNo
+            // If multiple entries exist with the same version, return the most recent write (highest Sequence)
             return _dataList
                 .Where(d => d.Version == bestVersion)
                 .OrderByDescending(d => d, InstanceDataVersionComparer.Instance)
@@ -1765,7 +1829,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
 
             return _dataList
                 .Where(d => d.Version == version)
-                .OrderBy(d => d.VersionNo)
+                .OrderBy(d => d.Sequence)
                 .ToList();
         }
     }
@@ -1779,7 +1843,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         {
             return _dataList
                 .Where(d => d.Version == version)
-                .OrderByDescending(d => d.VersionNo)
+                .OrderByDescending(d => d.Sequence)
                 .FirstOrDefault();
         }
     }

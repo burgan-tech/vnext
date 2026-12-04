@@ -66,18 +66,18 @@ public sealed class ComponentVersionLookupIntegrationTests(AttributeIndexPostgre
         for (var i = 0; i < Published.Length; i++)
         {
             component.AcceptPersistedData(new InstanceData(Guid.NewGuid(), component.Id, Published[i],
-                new JsonData("{\"body\":\"" + Published[i] + "\"}"), i == Published.Length - 1) { VersionNo = 1 });
+                new JsonData("{\"body\":\"" + Published[i] + "\"}"), i == Published.Length - 1) { Sequence = i + 1 });
         }
 
-        // A re-write of 1.0.0-pkg.1.0.123+core: same version string, next ordinal, newer body.
+        // A re-write of 1.0.0-pkg.1.0.123+core: same version string, a later write, newer body.
         component.AcceptPersistedData(new InstanceData(Guid.NewGuid(), component.Id, "1.0.0-pkg.1.0.123+core",
-            new JsonData("{\"body\":\"rewritten\"}"), false) { VersionNo = 2 });
+            new JsonData("{\"body\":\"rewritten\"}"), false) { Sequence = Published.Length + 1 });
 
         // Another key's versions must never leak into the list.
         var other = Instance.Create(Guid.NewGuid(), "sys-flows", "1.0.0", "other-flow");
         db.Instances.Add(other);
         other.AcceptPersistedData(new InstanceData(Guid.NewGuid(), other.Id, "9.0.0-pkg.1.0.0+core",
-            new JsonData("{}"), true) { VersionNo = 1 });
+            new JsonData("{}"), true) { Sequence = 1 });
 
         await db.SaveChangesAsync();
     }
@@ -148,7 +148,7 @@ public sealed class ComponentVersionLookupIntegrationTests(AttributeIndexPostgre
 
         row.ShouldNotBeNull();
         row.InstanceData.Version.ShouldBe("1.0.0-pkg.1.0.123+core");
-        row.InstanceData.VersionNo.ShouldBe(2);
+        row.InstanceData.Sequence.ShouldBe(Published.Length + 1); // the re-write, the later of the two
         row.InstanceData.Data.JsonElement.GetProperty("body").GetString().ShouldBe("rewritten");
     }
 

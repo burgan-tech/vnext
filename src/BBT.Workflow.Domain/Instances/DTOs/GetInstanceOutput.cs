@@ -319,8 +319,8 @@ public sealed class InstanceDataHistoryItemDto
     /// <summary>Semantic version of the row.</summary>
     public string Version { get; set; } = string.Empty;
 
-    /// <summary>1-based ordinal of the row within its <see cref="Version"/> line.</summary>
-    public long VersionNo { get; set; }
+    /// <summary>The row's place in the instance's write order (1, 2, 3 … across every version); unique per instance.</summary>
+    public long Sequence { get; set; }
 
     /// <summary>When the row was written (UTC); the global chronology of the history.</summary>
     public DateTime EnteredAt { get; set; }
@@ -340,7 +340,7 @@ public sealed class InstanceDataHistoryItemDto
     {
         Id = row.Id,
         Version = row.Version,
-        VersionNo = row.VersionNo,
+        Sequence = row.Sequence,
         EnteredAt = row.EnteredAt,
         ETag = row.ETag,
         IsLatest = row.IsLatest,

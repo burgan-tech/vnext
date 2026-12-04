@@ -28,9 +28,11 @@ namespace BBT.Workflow.Data;
 /// appends are buffered in memory and written as one version by the hop's flush (<see cref="WriteBufferAsync"/>);
 /// the short funnel (updateData, SubFlow output mapping, publish, creation) persists each append at once. Serializes concurrent writers with the per-instance PostgreSQL
 /// <c>FOR UPDATE</c> row lock and computes the ROW'S WHOLE IDENTITY under that lock from the
-/// authoritative head: <c>Version</c> = head version + strategy, <c>VersionNo</c> = the next
-/// ordinal WITHIN that Version line (1-based; each new semantic version restarts at 1), and
-/// the no-change dedup from the merged content's hash. The row is inserted directly (never
+/// authoritative head: <c>Version</c> = head version + strategy, <c>Sequence</c> = the instance's
+/// highest sequence + 1 (assigned inside the INSERT), and the no-change dedup from the merged content's hash. The
+/// statement that inserts a row taking <c>IsLatest</c> also writes the instance row's head columns
+/// (<c>DataMajor</c>/<c>DataMinor</c>/<c>DataPatch</c>/<c>DataSequence</c>) — one statement, one transaction, every
+/// write path; nothing else writes them. The row is inserted directly (never
 /// through the aggregate navigation) and the caller's aggregate — live or snapshot — has its
 /// in-memory latest refreshed via <c>Instance.AcceptPersistedData</c>.
 /// <para>
@@ -129,19 +131,17 @@ public sealed class InstanceDataWriteService(
         var schema = await LoadSchemaAsync(workflow, cancellationToken);
         using (await buffer.EnterAsync(cancellationToken))
         {
-            var baseVersion = buffer.BaseRow?.Version;
-            var baseId = buffer.BaseRow?.Id;
+            var baseRow = buffer.BaseRow;
 
             // The accumulated delta is merged onto the head read under the row lock INSIDE the flush transaction, so
             // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
             // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
             // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
-            return await RunLockedAsync(context, instance, cancellationToken, async head =>
+            return await RunLockedAsync(context, instance, baseRow, cancellationToken, async (head, moved) =>
             {
-                var moved = head?.Id != baseId;
                 buffer.RecordFlushHead(moved);
                 if (moved)
-                    logger.InstanceDataBufferDrift(instance.Id, baseVersion, head?.Version);
+                    logger.InstanceDataBufferDrift(instance.Id, baseRow?.Version, head?.Version);
 
                 var row = await AppendLockedAsync(
                     context, instance, head, buffer.AccumulatedDelta!, VersionStrategy.None, schema,
@@ -314,7 +314,7 @@ public sealed class InstanceDataWriteService(
     {
         var context = await dbContextProvider.GetDbContextAsync();
 
-        return await RunLockedAsync(context, instance, cancellationToken, head => AppendLockedAsync(
+        return await RunLockedAsync(context, instance, KnownHeadOf(instance), cancellationToken, (head, _) => AppendLockedAsync(
             context, instance, head, delta, versionStrategy, schemaLoad,
             versionResolver: null, touchInstance, acceptIntoAggregate: true, restoreSessionTimeouts: false, cancellationToken));
     }
@@ -372,17 +372,9 @@ public sealed class InstanceDataWriteService(
 
         var stored = Seal(instance.Id, content, encryption);
 
-        // A strategy append always sits at or above the head → it takes the latest flag.
-        // VersionNo is line-scoped: the next ordinal WITHIN the target Version string.
-        var row = new InstanceData(Guid.NewGuid(), instance.Id, plan.Version, stored, dataHash, isLatest: true)
-        {
-            // A new semantic-version line always starts at one. A same-version append continues
-            // the head's line, whose MAX(VersionNo) the head read already carried (LineMax) —
-            // no second query under the lock.
-            VersionNo = head is null || !string.Equals(plan.Version, head.Version, StringComparison.Ordinal)
-                ? 1
-                : head.LineMax + 1
-        };
+        // A strategy append always sits at or above the head → it takes the latest flag. Its Sequence is assigned by
+        // the INSERT itself (PersistAsync).
+        var row = new InstanceData(Guid.NewGuid(), instance.Id, plan.Version, stored, dataHash, isLatest: true);
 
         await PersistAsync(context, instance, row, demoteStaleLatest: head is not null, touchInstance, cancellationToken,
             restoreSessionTimeouts);
@@ -421,12 +413,12 @@ public sealed class InstanceDataWriteService(
 
         var context = await dbContextProvider.GetDbContextAsync();
 
-        var result = await RunLockedAsync<InstanceData>(context, instance, cancellationToken, async head =>
+        var result = await RunLockedAsync<InstanceData>(context, instance, KnownHeadOf(instance), cancellationToken, async (head, _) =>
         {
             // Publish-path dedup: the same explicit version is written once, ever.
             var existing = await context.InstancesData
                 .Where(d => d.InstanceId == instance.Id && d.Version == version)
-                .OrderByDescending(d => d.VersionNo)
+                .OrderByDescending(d => d.Sequence)
                 .FirstOrDefaultAsync(cancellationToken);
             if (existing is not null)
             {
@@ -453,14 +445,9 @@ public sealed class InstanceDataWriteService(
                 ? InstanceDataProtector.KeyedDataHash(content, encryption.Secret!)
                 : InstanceData.ComputeDataHash(content);
 
-            var row = new InstanceData(id, instance.Id, version, stored, dataHash, takesLatest)
-            {
-                // The head read carries its own line's maximum; any other line is read here (publish
-                // path, rare — an explicit version is usually a new line).
-                VersionNo = head is not null && string.Equals(version, head.Version, StringComparison.Ordinal)
-                    ? head.LineMax + 1
-                    : await ReadLineMaxAsync(context, instance.Id, version, cancellationToken) + 1
-            };
+            // A version below the head gets the next Sequence too (write order), but leaves the head — IsLatest and
+            // the instance row's head columns — where it is.
+            var row = new InstanceData(id, instance.Id, version, stored, dataHash, takesLatest);
 
             await PersistAsync(
                 context, instance, row, demoteStaleLatest: takesLatest && head is not null, touchInstance: false, cancellationToken);
@@ -475,8 +462,8 @@ public sealed class InstanceDataWriteService(
     /// Computes a strategy append's identity from the authoritative head: the full merged
     /// content, the no-change dedup verdict (hash of the MERGED result against the head's hash —
     /// a delta-only duplicate never matches raw), and the semantic version. Pure so the contract
-    /// is unit-testable; <see cref="AppendAsync"/> calls it under the row lock and then assigns
-    /// the line-scoped VersionNo from the target version line's current maximum.
+    /// is unit-testable; <see cref="AppendAsync"/> calls it under the row lock; the row's
+    /// Sequence is assigned by its INSERT.
     /// <para>
     /// <paramref name="legacyPipeline"/> is the <c>InstanceDataWrite:LegacyAppendPipeline</c>
     /// kill-switch (B9): true routes to the original multi-pass <see cref="PlanAppendLegacy"/>;
@@ -567,14 +554,15 @@ public sealed class InstanceDataWriteService(
     private async Task<T?> RunLockedAsync<T>(
         WorkflowDbContext context,
         Instance instance,
+        InstanceData? knownHead,
         CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, Task<T?>> body) where T : class
+        Func<InstanceDataHeadRow?, bool, Task<T?>> body) where T : class
     {
         var gate = ContextGates.GetValue(context, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            return await RunLockedCoreAsync(context, instance, cancellationToken, body);
+            return await RunLockedCoreAsync(context, instance, knownHead, cancellationToken, body);
         }
         finally
         {
@@ -585,8 +573,9 @@ public sealed class InstanceDataWriteService(
     private async Task<T?> RunLockedCoreAsync<T>(
         WorkflowDbContext context,
         Instance instance,
+        InstanceData? knownHead,
         CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, Task<T?>> body) where T : class
+        Func<InstanceDataHeadRow?, bool, Task<T?>> body) where T : class
     {
         var instanceId = instance.Id;
         var options = executionOptions.Value.InstanceDataWrite;
@@ -601,10 +590,16 @@ public sealed class InstanceDataWriteService(
         {
             try
             {
-                var (head, lockedState) = await LockAndReadHeadAsync(context, schema, instanceId, options, cancellationToken);
-                instance.NoteStateAtDataWrite(lockedState);
+                var locked = await LockAndReadHeadAsync(
+                    context, schema, instanceId, knownHead?.Sequence, options, cancellationToken);
+                instance.NoteStateAtDataWrite(locked.State);
 
-                var result = await body(head);
+                // The head did not move since this aggregate loaded it: the in-memory row is the head (rows are
+                // immutable and (InstanceId, Sequence) names one), so nothing was read from InstancesData.
+                var moved = locked.DataSequence != knownHead?.Sequence;
+                var head = moved ? locked.Head : InstanceDataHeadRow.From(knownHead);
+
+                var result = await body(head, moved);
 
                 if (transaction is not null)
                     await transaction.CommitAsync(cancellationToken);
@@ -626,14 +621,21 @@ public sealed class InstanceDataWriteService(
 
     /// <summary>
     /// The lock prologue as ONE network round-trip: the transaction-scoped timeouts (SET LOCAL —
-    /// PgBouncer transaction-mode safe), the parent <c>Instances</c> row lock, and the authoritative
-    /// head read — semantic version, content, its hash and the head line's current MAX(VersionNo),
-    /// which the merge, the no-change dedup, the version increment and the ordinal all need.
+    /// PgBouncer transaction-mode safe), the parent <c>Instances</c> row lock returning the row's
+    /// <c>CurrentState</c> and <c>DataSequence</c> (the head's identity — the head's numeric version parts come with
+    /// the head row itself), and the head read — only when the head is not the one the caller already holds.
+    /// <para>
+    /// The head statement joins the locked row to the data row it names
+    /// (<c>d."Sequence" = i."DataSequence"</c>, served by <c>UX_InstancesData_Instance_Sequence</c>) and is filtered by
+    /// <c>i."DataSequence" IS DISTINCT FROM <paramref name="knownHeadSequence"/></c>: when the head did not move since
+    /// the caller loaded it, the filter rejects the one <c>Instances</c> row and <c>InstancesData</c> is never read
+    /// (the caller's in-memory row is the head). A moved head — a concurrent updateData or sub-item write — or an
+    /// aggregate loaded without its data (<paramref name="knownHeadSequence"/> null) is read by (InstanceId, Sequence).
+    /// </para>
     /// <para>
     /// Pipelined through <see cref="NpgsqlBatch"/> (extended protocol): the statements still run
     /// strictly one after another on the server, so the head SELECT starts only after the
-    /// <c>FOR UPDATE</c> has been granted and takes its own READ COMMITTED snapshot — exactly the
-    /// ordering three separate commands gave, minus two round-trips. They are NOT merged into one
+    /// <c>FOR UPDATE</c> has been granted and takes its own READ COMMITTED snapshot. They are NOT merged into one
     /// statement on purpose: a single <c>SELECT … FOR UPDATE</c> joining the head would read the
     /// joined rows from a snapshot taken before the lock wait ended, and a writer that committed
     /// during that wait would be missed.
@@ -645,10 +647,11 @@ public sealed class InstanceDataWriteService(
     /// mapped by the caller exactly as before.
     /// </para>
     /// </summary>
-    private static async Task<(InstanceDataHeadRow? Head, string? LockedState)> LockAndReadHeadAsync(
+    private static async Task<LockedHead> LockAndReadHeadAsync(
         WorkflowDbContext context,
         string schema,
         Guid instanceId,
+        long? knownHeadSequence,
         InstanceDataWriteOptions options,
         CancellationToken cancellationToken)
     {
@@ -663,55 +666,77 @@ public sealed class InstanceDataWriteService(
         batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL statement_timeout = '{options.StatementTimeoutMs}ms'"));
 
         var lockCommand = new NpgsqlBatchCommand(
-            $"SELECT \"CurrentState\" FROM \"{schema}\".\"Instances\" WHERE \"Id\" = $1 FOR UPDATE");
+            $"SELECT \"CurrentState\", \"DataSequence\" " +
+            $"FROM \"{schema}\".\"Instances\" WHERE \"Id\" = $1 FOR UPDATE");
         lockCommand.Parameters.AddWithValue(instanceId);
         batch.BatchCommands.Add(lockCommand);
 
         var headCommand = new NpgsqlBatchCommand(
-            $"SELECT d.\"Id\", d.\"Version\", d.\"DataHash\", d.\"Data\"::text, " +
-            $"(SELECT COALESCE(MAX(m.\"VersionNo\"), 0) FROM \"{schema}\".\"InstancesData\" m " +
-            $" WHERE m.\"InstanceId\" = d.\"InstanceId\" AND m.\"Version\" = d.\"Version\") " +
-            $"FROM \"{schema}\".\"InstancesData\" d WHERE d.\"InstanceId\" = $1 AND d.\"IsLatest\"");
+            $"SELECT d.\"Id\", d.\"Version\", d.\"DataHash\", d.\"Data\"::text AS \"Data\", d.\"Sequence\" " +
+            $"FROM \"{schema}\".\"Instances\" i " +
+            $"JOIN \"{schema}\".\"InstancesData\" d ON d.\"InstanceId\" = i.\"Id\" AND d.\"Sequence\" = i.\"DataSequence\" " +
+            $"WHERE i.\"Id\" = $1 AND i.\"DataSequence\" IS DISTINCT FROM $2");
         headCommand.Parameters.AddWithValue(instanceId);
+        headCommand.Parameters.Add(new NpgsqlParameter { Value = (object?)knownHeadSequence ?? DBNull.Value, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Bigint });
         batch.BatchCommands.Add(headCommand);
 
         await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
 
         // The lock returns the row's CurrentState: under READ COMMITTED a FOR UPDATE that waited returns the row
-        // as the writer it waited for committed it, so this is the state at the moment of the write (read by an
-        // updateData to see a chain that moved the instance under it — ParkedGateRecheck). The head is the only
-        // result set with five columns, the lock the only one with one; walking by shape rather than by position
-        // keeps this independent of how the driver surfaces the row-less SET results.
-        string? lockedState = null;
+        // as the writer it waited for committed it, so this is the state (and the head) at the moment of the write
+        // (read by an updateData to see a chain that moved the instance under it — ParkedGateRecheck). Result sets
+        // are told apart by their first column's name rather than by position, which keeps this independent of how
+        // the driver surfaces the row-less SET results.
+        var locked = new LockedHead(null, null, null);
         do
         {
-            if (reader.FieldCount == 1)
+            if (reader.FieldCount == 0)
+                continue;
+
+            if (reader.GetName(0) == "CurrentState")
             {
-                if (await reader.ReadAsync(cancellationToken) && !await reader.IsDBNullAsync(0, cancellationToken))
-                    lockedState = reader.GetString(0);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    locked = new LockedHead(
+                        await reader.IsDBNullAsync(0, cancellationToken) ? null : reader.GetString(0),
+                        await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetInt64(1),
+                        null);
+                }
+
                 continue;
             }
 
-            if (reader.FieldCount != HeadColumnCount)
-                continue;
-
             if (!await reader.ReadAsync(cancellationToken))
-                return (null, lockedState);
+                return locked;
 
-            return (new InstanceDataHeadRow
+            return locked with
             {
-                Id = reader.GetGuid(0),
-                Version = reader.GetString(1),
-                DataHash = reader.GetString(2),
-                Data = reader.GetString(3),
-                LineMax = reader.GetInt64(4)
-            }, lockedState);
+                Head = new InstanceDataHeadRow
+                {
+                    Id = reader.GetGuid(0),
+                    Version = reader.GetString(1),
+                    DataHash = reader.GetString(2),
+                    Data = reader.GetString(3),
+                    Sequence = reader.GetInt64(4)
+                }
+            };
         } while (await reader.NextResultAsync(cancellationToken));
 
-        return (null, lockedState);
+        return locked;
     }
 
-    private const int HeadColumnCount = 5;
+    /// <summary>
+    /// What the lock prologue returned: the locked row's <c>CurrentState</c> and <c>DataSequence</c>, and the head
+    /// row when it was read (null when the caller's head is still current or there is no data row).
+    /// </summary>
+    private sealed record LockedHead(string? State, long? DataSequence, InstanceDataHeadRow? Head);
+
+    /// <summary>
+    /// The persisted head a caller already holds: the hop buffer's base row, else the aggregate's loaded latest row
+    /// (null when the aggregate was loaded without its data, which makes the lock prologue read the head).
+    /// </summary>
+    private static InstanceData? KnownHeadOf(Instance instance) =>
+        instance.DataBuffer is { } buffer ? buffer.BaseRow : instance.LatestData;
 
     /// <summary>
     /// Puts the transaction's <c>lock_timeout</c> / <c>statement_timeout</c> back to the session's values after the
@@ -738,40 +763,29 @@ public sealed class InstanceDataWriteService(
     }
 
     /// <summary>
-    /// Reads the target version line's current maximum VersionNo under the lock. VersionNo is
-    /// line-scoped: an ordinal WITHIN one semantic Version string (1-based), not an
-    /// instance-global sequence. Strategy appends whose planned version differs from the head
-    /// start directly at 1; only same-version appends reach this query.
-    /// </summary>
-    private async Task<long> ReadLineMaxAsync(
-        WorkflowDbContext context,
-        Guid instanceId,
-        string version,
-        CancellationToken cancellationToken)
-    {
-        var schema = SanitizeIdentifier(context.CurrentSchemaName ?? "public");
-        return await context.Database.SqlQueryRaw<long>(
-                $"SELECT COALESCE(MAX(\"VersionNo\"), 0) AS \"Value\" " +
-                $"FROM \"{schema}\".\"InstancesData\" WHERE \"InstanceId\" = {{0}} AND \"Version\" = {{1}}",
-                instanceId, version)
-            .FirstAsync(cancellationToken);
-    }
-
-    /// <summary>
     /// Demotes the stale latest row when needed and inserts the new row DIRECTLY (never via the
-    /// aggregate navigation) — the two statements pipelined in ONE round-trip, executed in order.
+    /// aggregate navigation) — the statements pipelined in ONE round-trip, executed in order.
     /// The caller takes the row into its aggregate (<see cref="AcceptIntoAggregate"/>): a direct append at
     /// once, the hop flush after its commit.
+    /// <para>
+    /// The INSERT assigns the row's <c>Sequence</c> itself — the instance's highest sequence + 1, an index-only probe
+    /// of <c>UX_InstancesData_Instance_Sequence</c> under the row lock this writer holds — and returns it. Not the head's
+    /// sequence + 1: a published version below the head takes a sequence without becoming the head, so the head is
+    /// not always the highest.
+    /// </para>
+    /// <para>
+    /// A row that takes <c>IsLatest</c> writes the instance row's head columns in the SAME statement
+    /// (<c>WITH ins AS (INSERT … RETURNING) UPDATE "Instances" …</c>): the demote, the new latest row and the instance's
+    /// <c>DataMajor</c>/<c>DataMinor</c>/<c>DataPatch</c>/<c>DataSequence</c> commit together on every write path, and no
+    /// path pays a command for it. With <paramref name="touchInstance"/> (updateData only, see
+    /// <see cref="IInstanceDataWriteService.AppendAsync"/>) that UPDATE also stamps <c>Instances.ModifiedAt</c> with the
+    /// row's <c>EnteredAt</c>.
+    /// </para>
     /// <para>
     /// The INSERT is written by hand rather than through <c>SaveChangesAsync</c> so it can share
     /// the round-trip with the demote; the column list is the entity's whole mapping
     /// (<c>InstancesModelCreatingExtensions</c>: no audit or concurrency columns), and the
     /// Testcontainers suite reads every row back through EF.
-    /// </para>
-    /// <para>
-    /// With <paramref name="touchInstance"/> (updateData only, see
-    /// <see cref="IInstanceDataWriteService.AppendAsync"/>) a third statement stamps
-    /// <c>Instances.ModifiedAt</c> with the row's <c>EnteredAt</c>.
     /// </para>
     /// </summary>
     private async Task PersistAsync(
@@ -803,43 +817,66 @@ public sealed class InstanceDataWriteService(
             batch.BatchCommands.Add(demote);
         }
 
-        var insert = new NpgsqlBatchCommand(
-            $"INSERT INTO \"{schema}\".\"InstancesData\" " +
-            "(\"Id\", \"InstanceId\", \"Version\", \"VersionNo\", \"IsLatest\", \"ETag\", \"DataHash\", \"Data\", \"EnteredAt\") " +
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, CAST($8 AS jsonb), $9)");
-        insert.Parameters.AddWithValue(row.Id);
-        insert.Parameters.AddWithValue(row.InstanceId);
-        insert.Parameters.AddWithValue(row.Version);
-        insert.Parameters.AddWithValue(row.VersionNo);
-        insert.Parameters.AddWithValue(row.IsLatest);
-        insert.Parameters.AddWithValue(row.ETag);
-        insert.Parameters.AddWithValue(row.DataHash);
-        insert.Parameters.AddWithValue(row.Data.Json);
-        insert.Parameters.AddWithValue(row.EnteredAt);
-        batch.BatchCommands.Add(insert);
-
-        // Same round-trip and same transaction as the insert, and the instance row is already held
-        // FOR UPDATE by this writer (LockAndReadHeadAsync): no extra lock, no extra commit.
-        if (touchInstance)
-        {
-            var touch = new NpgsqlBatchCommand(
-                $"UPDATE \"{schema}\".\"Instances\" SET \"ModifiedAt\" = $2 WHERE \"Id\" = $1");
-            touch.Parameters.AddWithValue(row.InstanceId);
-            touch.Parameters.AddWithValue(row.EnteredAt);
-            batch.BatchCommands.Add(touch);
-        }
+        batch.BatchCommands.Add(BuildInsert(schema, row, touchInstance));
 
         // The hop flush keeps its transaction open after the data write: the lock prologue's timeouts are sized for
         // this write, so they end with it — same round-trip, no extra command.
         if (restoreSessionTimeouts)
             AddSessionTimeoutReset(batch);
 
-        await batch.ExecuteNonQueryAsync(cancellationToken);
-        if (demote is { RecordsAffected: > 0 })
-            logger.InstanceDataStaleLatestDemoted(row.InstanceId, row.VersionNo);
+        await using (var reader = await batch.ExecuteReaderAsync(cancellationToken))
+        {
+            do
+            {
+                if (reader.FieldCount == 1 && reader.GetName(0) == nameof(InstanceData.Sequence)
+                    && await reader.ReadAsync(cancellationToken))
+                    row.Sequence = reader.GetInt64(0);
+            } while (await reader.NextResultAsync(cancellationToken));
+        }
 
-        if (touchInstance)
+        if (demote is { RecordsAffected: > 0 })
+            logger.InstanceDataStaleLatestDemoted(row.InstanceId, row.Sequence);
+
+        if (touchInstance && row.IsLatest)
             AcknowledgeModifiedAt(context, instance, row.EnteredAt);
+    }
+
+    /// <summary>
+    /// The row's INSERT, returning its <c>Sequence</c>; for a row taking <c>IsLatest</c> wrapped so that the same
+    /// statement writes the instance row's head columns (and <c>ModifiedAt</c> with <paramref name="touchInstance"/>).
+    /// A data-modifying CTE runs whether or not the outer query reads it, and the outer SELECT returns the sequence
+    /// even when the instance row is not there to update.
+    /// </summary>
+    private static NpgsqlBatchCommand BuildInsert(string schema, InstanceData row, bool touchInstance)
+    {
+        var insert =
+            $"INSERT INTO \"{schema}\".\"InstancesData\" " +
+            "(\"Id\", \"InstanceId\", \"Version\", \"Major\", \"Minor\", \"Patch\", \"Sequence\", \"IsLatest\", " +
+            "\"ETag\", \"DataHash\", \"Data\", \"EnteredAt\") " +
+            "VALUES ($1, $2, $3, $4, $5, $6, " +
+            $"(SELECT COALESCE(MAX(m.\"Sequence\"), 0) + 1 FROM \"{schema}\".\"InstancesData\" m WHERE m.\"InstanceId\" = $2), " +
+            "$7, $8, $9, CAST($10 AS jsonb), $11) RETURNING \"Sequence\"";
+
+        var sql = row.IsLatest
+            ? $"WITH ins AS ({insert}), head AS (UPDATE \"{schema}\".\"Instances\" SET " +
+              "\"DataMajor\" = $4, \"DataMinor\" = $5, \"DataPatch\" = $6, \"DataSequence\" = (SELECT \"Sequence\" FROM ins)" +
+              (touchInstance ? ", \"ModifiedAt\" = $11" : string.Empty) +
+              " WHERE \"Id\" = $2) SELECT \"Sequence\" FROM ins"
+            : insert;
+
+        var command = new NpgsqlBatchCommand(sql);
+        command.Parameters.AddWithValue(row.Id);
+        command.Parameters.AddWithValue(row.InstanceId);
+        command.Parameters.AddWithValue(row.Version);
+        command.Parameters.Add(new NpgsqlParameter { Value = (object?)row.Major ?? DBNull.Value, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Integer });
+        command.Parameters.Add(new NpgsqlParameter { Value = (object?)row.Minor ?? DBNull.Value, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Integer });
+        command.Parameters.Add(new NpgsqlParameter { Value = (object?)row.Patch ?? DBNull.Value, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Integer });
+        command.Parameters.AddWithValue(row.IsLatest);
+        command.Parameters.AddWithValue(row.ETag);
+        command.Parameters.AddWithValue(row.DataHash);
+        command.Parameters.AddWithValue(row.Data.Json);
+        command.Parameters.AddWithValue(row.EnteredAt);
+        return command;
     }
 
     /// <summary>
@@ -862,7 +899,32 @@ public sealed class InstanceDataWriteService(
         // write per hop (measured: once per start). Tell the tracker the column is in sync.
         if (demotedStaleLatest)
             AcknowledgeDemotedRows(context, row);
+
+        if (row.IsLatest)
+            AcknowledgeHeadColumns(context, instance);
     }
+
+    /// <summary>
+    /// The head columns AcceptPersistedData just mirrored are already persisted (the INSERT statement wrote them) and
+    /// EF never writes them anyway (after-save Ignore); marking them clean keeps them from counting as a change of
+    /// the row — the hop flush stamps <c>ModifiedAt</c> on a row it sees modified.
+    /// </summary>
+    private static void AcknowledgeHeadColumns(WorkflowDbContext context, Instance instance)
+    {
+        var entry = context.Entry(instance);
+        if (entry.State is not (EntityState.Unchanged or EntityState.Modified))
+            return;
+
+        foreach (var name in HeadColumns)
+        {
+            var property = entry.Property(name);
+            property.OriginalValue = property.CurrentValue;
+            property.IsModified = false;
+        }
+    }
+
+    private static readonly string[] HeadColumns =
+        [nameof(Instance.DataMajor), nameof(Instance.DataMinor), nameof(Instance.DataPatch), nameof(Instance.DataSequence)];
 
     /// <summary>
     /// Mirrors the batch's <c>ModifiedAt</c> write onto the caller's aggregate. When this context tracks
@@ -1166,17 +1228,23 @@ internal sealed class InstanceDataHeadRow
     public string DataHash { get; set; } = string.Empty;
     public string Data { get; set; } = string.Empty;
 
-    /// <summary>
-    /// MAX(VersionNo) of the head's own version line, read in the same statement as the head. A
-    /// same-version append continues at <c>LineMax + 1</c> without a second query under the lock.
-    /// </summary>
-    public long LineMax { get; set; }
+    /// <summary>The head row's per-instance write order.</summary>
+    public long Sequence { get; set; }
+
+    /// <summary>The head as the caller already holds it in memory (null passes through).</summary>
+    public static InstanceDataHeadRow? From(InstanceData? row) =>
+        row is null
+            ? null
+            : new InstanceDataHeadRow
+            {
+                Id = row.Id, Version = row.Version, DataHash = row.DataHash, Data = row.Data.Json, Sequence = row.Sequence
+            };
 }
 
 /// <summary>
 /// The identity of a strategy append computed from the authoritative head: merged content,
-/// dedup verdict, and the semantic version the new row will carry. The line-scoped VersionNo
-/// is assigned separately, from the target version line's current maximum.
+/// dedup verdict, and the semantic version the new row will carry. The row's Sequence
+/// is assigned by its INSERT.
 /// </summary>
 internal readonly record struct AppendPlan(
     JsonData Content,

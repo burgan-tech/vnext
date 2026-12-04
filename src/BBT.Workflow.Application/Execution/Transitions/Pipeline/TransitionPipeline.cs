@@ -682,7 +682,7 @@ public class TransitionPipeline
             var dataMoved = context.Instance.DataBuffer?.FlushedOntoMovedHead == true;
             return new ParkedGateRecheck(
                 context.Instance.CurrentState!,
-                dataMoved ? null : context.Instance.LatestData?.ETag,
+                dataMoved ? null : context.Instance.DataSequence,
                 dataMoved,
                 RequestingTransitionKey: null);
         }

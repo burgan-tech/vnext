@@ -136,7 +136,7 @@ public class InstanceQueryAppServiceDataHistoryTests : IDisposable
         output.Items.Select(i => i.Version).ShouldBe(["1.2.0", "1.1.0", "1.0.0"]);
         output.Items[0].IsLatest.ShouldBeTrue();
         output.Items[0].ETag.ShouldBe(newestFirst[0].ETag);
-        output.Items[0].VersionNo.ShouldBe(newestFirst[0].VersionNo);
+        output.Items[0].Sequence.ShouldBe(newestFirst[0].Sequence);
         output.Items[0].EnteredAt.ShouldBe(newestFirst[0].EnteredAt);
         output.Page.ShouldBe(2);
         output.PageSize.ShouldBe(3);

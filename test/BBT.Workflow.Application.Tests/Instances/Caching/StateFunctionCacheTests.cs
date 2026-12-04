@@ -77,11 +77,11 @@ public class StateFunctionCacheTests
         // declares one; v12 added `annotations` to scheduled entries and the `timeout` block; v13
         // restored the block for a non-terminating long poll, which never arms an acknowledge; v14
         // added `labels` and a `target` object to every transitions[] entry, plus `stateSubType` and
-        // `stateLabels`) cannot
+        // `stateLabels`; v16 put the instance row's DataSequence in the ETag material) cannot
         // be served from entries written by an earlier build.
         // Bump this literal in the same commit as ResponseShapeVersion — the assertion exists to make
         // a silent shape change impossible.
-        key.ShouldStartWith($"state-fn:v15:{TestDomain}:{TestWorkflow}:{TestInstance}:");
+        key.ShouldStartWith($"state-fn:v16:{TestDomain}:{TestWorkflow}:{TestInstance}:");
     }
 
     [Fact]
@@ -375,6 +375,22 @@ public class StateFunctionCacheTests
     }
 
     [Fact]
+    public void ComputeEtag_ChangesWhenOnlyTheDataSequenceMoves()
+    {
+        // An updateData writes a data row without moving state or status; the state body's data
+        // links and attributes follow it, so a parked poller must not keep getting 304.
+        var sut = CreateSut();
+        var input = CreateInput();
+        var fingerprint = CreateFingerprint();
+
+        var before = sut.ComputeEtag(input, fingerprint with { DataSequence = 4 });
+        var after = sut.ComputeEtag(input, fingerprint with { DataSequence = 5 });
+
+        after.ShouldNotBe(before);
+        sut.ComputeEtag(input, fingerprint with { DataSequence = 4 }).ShouldBe(before);
+    }
+
+    [Fact]
     public void ComputeEtag_ChangesWhenOnlyTheLongPollAckTokenClears()
     {
         // An ack-timeout resume commits the status flip first and clears the ack token in a later
@@ -442,9 +458,9 @@ public class StateFunctionCacheTests
         var subFlowEtag = sut.ComputeEtag(input, fingerprint with { HasActiveSubFlow = true },
             new GetInstanceStateOutput { State = "sub-review", Status = InstanceStatus.Busy });
 
-        key.ShouldBe("state-fn:v15:test-domain:test-flow:instance-1:b543189985b3b2e3");
-        etag.ShouldBe("ddb3fe14209e4aaad95aacde0043a3e2");
-        subFlowEtag.ShouldBe("29a7879742f32f7fdcb8be778d5a0305");
+        key.ShouldBe("state-fn:v16:test-domain:test-flow:instance-1:b543189985b3b2e3");
+        etag.ShouldBe("4001e9aed5aff2936d491cc4d62854bd");
+        subFlowEtag.ShouldBe("cf43b257668be76c74a1c654cbc17387");
 
         // Same answers on repeated calls with the same request (the per-request memo) ...
         sut.BuildKey(input).ShouldBe(key);

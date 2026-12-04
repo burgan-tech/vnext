@@ -265,7 +265,7 @@ public sealed class InstanceFilterQueryTests : IAsyncLifetime
 
         await ctx.Database.ExecuteSqlRawAsync(
             "INSERT INTO \"public\".\"InstancesData\" " +
-            "(\"Id\",\"InstanceId\",\"Version\",\"ETag\",\"DataHash\",\"Data\",\"EnteredAt\",\"VersionNo\",\"IsLatest\") " +
+            "(\"Id\",\"InstanceId\",\"Version\",\"ETag\",\"DataHash\",\"Data\",\"EnteredAt\",\"Sequence\",\"IsLatest\") " +
             "VALUES ({0},{1},'1.0.0',{2},'hash',{3}::jsonb,{4},0,false)",
             Guid.NewGuid(), instanceId, Ulid.NewUlid().ToString(), dataJson, createdAt);
     }
@@ -288,9 +288,9 @@ RETURNS trigger AS $$
 DECLARE next_version_no bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext(NEW.""InstanceId""::text));
-    SELECT COALESCE(MAX(""VersionNo""), 0) + 1 INTO next_version_no
+    SELECT COALESCE(MAX(""Sequence""), 0) + 1 INTO next_version_no
       FROM ""InstancesData"" WHERE ""InstanceId"" = NEW.""InstanceId"";
-    NEW.""VersionNo"" := next_version_no;
+    NEW.""Sequence"" := next_version_no;
     UPDATE ""InstancesData"" SET ""IsLatest"" = FALSE
      WHERE ""InstanceId"" = NEW.""InstanceId"" AND ""IsLatest"" = TRUE;
     NEW.""IsLatest"" := TRUE;

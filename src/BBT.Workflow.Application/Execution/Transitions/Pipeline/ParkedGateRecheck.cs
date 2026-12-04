@@ -81,7 +81,7 @@ public sealed class ParkedGateRecheckService(
         if (!recheck.DataMoved)
         {
             var fingerprint = await instanceRepository.GetDataFingerprintAsync(identifier, cancellationToken);
-            if (fingerprint is null || string.Equals(fingerprint.LatestDataEtag, recheck.SeenDataEtag, StringComparison.Ordinal))
+            if (fingerprint is null || fingerprint.DataSequence == recheck.SeenDataSequence)
                 return null;
         }
 

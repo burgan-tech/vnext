@@ -59,15 +59,26 @@ public sealed class InstanceData : Entity<Guid>, IHasVersion, IHasEtag
     public string Version { get; private set; }
 
     /// <summary>
-    /// Line-scoped ordinal: the row's 1-based sequence WITHIN its semantic <see cref="Version"/>
-    /// string (each new version line restarts at 1; same-version appends continue their line).
-    /// Assigned by the InstanceData write service under the per-instance <c>FOR UPDATE</c> row
-    /// lock from the line's current maximum, backed by the unique index
-    /// <c>UX_InstancesData_Instance_Version_VersionNo</c>. Cross-line ordering is semantic
-    /// (see <see cref="InstanceDataVersionComparer"/>); use <see cref="EnteredAt"/> for
-    /// global chronology.
+    /// The row's place in the instance's write order: 1, 2, 3 … across every version of the instance, assigned by
+    /// the InstanceData write service under the per-instance <c>FOR UPDATE</c> row lock (the next value is the
+    /// instance's current maximum plus one, read inside the insert). Unique per instance
+    /// (<c>UX_InstancesData_Instance_Sequence</c>), so (<see cref="InstanceId"/>, <see cref="Sequence"/>) names one
+    /// row. A version's identity is (<see cref="Major"/>, <see cref="Minor"/>, <see cref="Patch"/>, <see cref="Sequence"/>);
+    /// <see cref="Version"/> keeps the full spelling (pre-release, <c>-pkg.</c>, <c>+metadata</c>).
     /// </summary>
-    public long VersionNo { get; internal set; }
+    public long Sequence { get; internal set; }
+
+    /// <summary>
+    /// Numeric MAJOR of <see cref="Version"/> (<see cref="InstanceDataVersionNumbers"/>); null when the version does
+    /// not start with <c>MAJOR.MINOR.PATCH</c>.
+    /// </summary>
+    public int? Major { get; private set; }
+
+    /// <summary>Numeric MINOR of <see cref="Version"/>; null exactly when <see cref="Major"/> is.</summary>
+    public int? Minor { get; private set; }
+
+    /// <summary>Numeric PATCH of <see cref="Version"/>; null exactly when <see cref="Major"/> is.</summary>
+    public int? Patch { get; private set; }
 
     /// <summary>
     /// Indicates if this is the latest data for the instance. Decided by the write service
@@ -114,6 +125,7 @@ public sealed class InstanceData : Entity<Guid>, IHasVersion, IHasEtag
     private void SetVersion(string version)
     {
         Version = Check.NotNullOrWhiteSpace(version, nameof(Version), WorkflowConstants.MaxVersionLength);
+        (Major, Minor, Patch) = InstanceDataVersionNumbers.Parse(Version);
     }
 
     /// <summary>
@@ -135,7 +147,7 @@ public sealed class InstanceData : Entity<Guid>, IHasVersion, IHasEtag
 
     /// <summary>
     /// Wrapper snapshot: copies the scalar row fields (so <see cref="MarkAsNotLatest"/> on either
-    /// side stays isolated — <see cref="IsLatest"/>/<see cref="VersionNo"/> are mutated on the
+    /// side stays isolated — <see cref="IsLatest"/>/<see cref="Sequence"/> are mutated on the
     /// row) while SHARING the immutable <see cref="JsonData"/> by reference. The payload is the
     /// expensive part (parse/normalize memos live on it) and it never changes after construction,
     /// so per-snapshot re-parsing bought nothing.
@@ -147,7 +159,10 @@ public sealed class InstanceData : Entity<Guid>, IHasVersion, IHasEtag
             Id = Id,
             InstanceId = InstanceId,
             Version = Version,
-            VersionNo = VersionNo,
+            Sequence = Sequence,
+            Major = Major,
+            Minor = Minor,
+            Patch = Patch,
             IsLatest = IsLatest,
             ETag = ETag,
             DataHash = DataHash,

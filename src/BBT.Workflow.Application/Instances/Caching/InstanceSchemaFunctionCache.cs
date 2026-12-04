@@ -65,7 +65,7 @@ public sealed class InstanceSchemaFunctionCache(
         HashEtag(string.Join('|',
             ResponseShapeVersion,
             fingerprint.Id,
-            fingerprint.LatestDataEtag ?? string.Empty,
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             fingerprint.FlowVersion ?? string.Empty,
             BuildCallerHash(input.Roles, input.Headers, input.Version)));
 
@@ -74,7 +74,7 @@ public sealed class InstanceSchemaFunctionCache(
         HashEtag(string.Join('|',
             ResponseShapeVersion,
             fingerprint.Id,
-            fingerprint.LatestDataEtag ?? string.Empty,
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             fingerprint.EffectiveState ?? string.Empty,
             fingerprint.FlowVersion ?? string.Empty,
             BuildCallerHash(input.Roles, input.Headers, input.Version),

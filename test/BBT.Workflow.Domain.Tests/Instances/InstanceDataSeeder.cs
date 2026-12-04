@@ -15,7 +15,7 @@ namespace BBT.Workflow.Instances;
 public static class InstanceDataSeeder
 {
     // The removed aggregate methods computed identity and mutated the list under one lock; the
-    // seeder reads (LatestData, VersionNo max) and accepts in separate steps, so concurrent
+    // seeder reads (LatestData, Sequence max) and accepts in separate steps, so concurrent
     // seeding tests need the whole seed serialized per instance.
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instance, object> SeedLocks = new();
 
@@ -69,7 +69,7 @@ public static class InstanceDataSeeder
     public static InstanceData SeedStoredData(this Instance instance, string storedJson)
     {
         var row = new InstanceData(Guid.NewGuid(), instance.Id, WorkflowConstants.DefaultVersion,
-            new JsonData(storedJson), dataHash: "seeded", isLatest: true) { VersionNo = 1 };
+            new JsonData(storedJson), dataHash: "seeded", isLatest: true) { Sequence = NextSequence(instance) };
         instance.AcceptPersistedData(row);
         return row;
     }
@@ -81,18 +81,13 @@ public static class InstanceDataSeeder
         JsonData content,
         bool isLatest)
     {
-        // Line-scoped VersionNo: 1-based ordinal within the target Version string, matching
-        // the write service's assignment.
-        var row = new InstanceData(id, instance.Id, version, content, isLatest)
-        {
-            VersionNo = instance.DataList
-                .Where(d => d.Version == version)
-                .Select(d => d.VersionNo)
-                .DefaultIfEmpty(0L)
-                .Max() + 1
-        };
+        // Per-instance write order: next = max + 1, as the write service assigns it.
+        var row = new InstanceData(id, instance.Id, version, content, isLatest) { Sequence = NextSequence(instance) };
 
         instance.AcceptPersistedData(row);
         return row;
     }
+
+    private static long NextSequence(Instance instance) =>
+        instance.DataList.Select(d => d.Sequence).DefaultIfEmpty(0L).Max() + 1;
 }

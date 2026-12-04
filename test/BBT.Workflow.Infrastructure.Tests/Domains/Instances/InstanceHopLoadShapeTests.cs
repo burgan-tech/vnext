@@ -488,9 +488,9 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
             instance.ModifiedByBehalfOf = modifiedBy;
         }
         var history = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0", new JsonData("{\"step\":1}"), false)
-            { VersionNo = 1 };
+            { Sequence = 1 };
         var latest = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.1", new JsonData("{\"step\":2}"), true)
-            { VersionNo = 1 };
+            { Sequence = 2 };
         instance.AcceptPersistedData(history);
         instance.AcceptPersistedData(latest);
 

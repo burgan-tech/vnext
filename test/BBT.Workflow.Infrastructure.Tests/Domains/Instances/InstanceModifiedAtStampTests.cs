@@ -330,23 +330,28 @@ public sealed class InstanceModifiedAtStampTests(InstanceModifiedAtStampTests.Po
 
     /// <summary>
     /// The hot path: request bodies and task outputs are appended inside a transition, whose outcome
-    /// stamps the instance once. The append itself must write no instance row version.
+    /// stamps the instance once. The append moves only the head columns (in its own INSERT statement);
+    /// it never stamps <c>ModifiedAt</c>.
     /// </summary>
     [Fact]
-    public async Task Append_inside_a_transition_writes_no_instance_row()
+    public async Task Append_inside_a_transition_moves_the_head_columns_but_not_ModifiedAt()
     {
         var seeded = await CreateInstanceAsync();
         var before = await ReadRowAsync(seeded.Id);
 
+        InstanceData? row;
         await using (var ctx = CreateContext())
         {
             var instance = Instance.Create(seeded.Id, seeded.Flow, seeded.FlowVersion);
-            var row = await CreateService(ctx).AppendAsync(
+            row = await CreateService(ctx).AppendAsync(
                 instance, new JsonData("{\"amount\":1}"), null, CancellationToken.None);
             row.ShouldNotBeNull();
         }
 
-        (await ReadRowAsync(seeded.Id)).ShouldBe(before);
+        (await ReadRowAsync(seeded.Id)).ModifiedAt.ShouldBe(before.ModifiedAt);
+        await using var read = CreateContext();
+        (await read.Instances.AsNoTracking().Where(i => i.Id == seeded.Id).Select(i => i.DataSequence).SingleAsync())
+            .ShouldBe(row.Sequence);
     }
 
     /// <summary>updateData: no state change, so the data row is the modification and stamps its EnteredAt.</summary>
