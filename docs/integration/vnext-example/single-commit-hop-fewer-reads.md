@@ -1,6 +1,6 @@
 ---
 product: vnext-example
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
