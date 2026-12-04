@@ -41,6 +41,7 @@ public sealed class SubflowCancellationServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowCancellationService>> _logger = new();
+    private readonly Mock<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore> _pendingCorrelations = new();
 
     public SubflowCancellationServiceTests()
     {
@@ -91,6 +92,34 @@ public sealed class SubflowCancellationServiceTests
             It.IsAny<LockAcquireWait>(),
             It.IsAny<CancellationToken>()), Times.Once);
         _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationAsync_WhenTheCorrelationIsMissing_RedeliversOnlyWhileThePendingRecordExists(bool pending)
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0", "parent-key");
+        var input = CreateCanceledInput(parent.Id, Guid.NewGuid());
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        _pendingCorrelations
+            .Setup(x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(pending);
+
+        if (pending)
+        {
+            (await Should.ThrowAsync<SubItemCorrelationPendingException>(() => CreateService().CancellationAsync(input)))
+                .Code.ShouldBe(WorkflowErrorCodes.SubItemCorrelationPending);
+        }
+        else
+        {
+            await CreateService().CancellationAsync(input);
+        }
+
+        _pendingCorrelations.Verify(
+            x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -562,6 +591,7 @@ public sealed class SubflowCancellationServiceTests
         _terminalGuard.Object,
         _eventBus.Object,
         Options.Create(new WorkflowExecutionOptions()),
+        _pendingCorrelations.Object,
         _logger.Object,
         policy);
 

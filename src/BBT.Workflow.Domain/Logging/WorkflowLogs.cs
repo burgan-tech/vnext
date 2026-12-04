@@ -1111,6 +1111,20 @@ public static partial class WorkflowLogs
         Guid instanceId,
         string transitionKey);
 
+    /// <summary>
+    /// Logs when a job a hop armed could not be enqueued after the hop's flush committed. The hop is written and its
+    /// job row stays; the scheduler never received the job, so it does not fire.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10288,
+        Level = LogLevel.Error,
+        Message = "Enqueue of a job armed by transition {TransitionKey} failed after its hop was written. InstanceId={InstanceId}")]
+    public static partial void FlushedJobArmFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
 
     /// <summary>
     /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent
@@ -2047,6 +2061,35 @@ public static partial class WorkflowLogs
         Message = "Correlation not found for SubInstance {SubInstanceId} in parent {ParentInstanceId}")]
     public static partial void SubFlowStateChangeCorrelationNotFound(
         this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId);
+
+    /// <summary>
+    /// Logs when a sub item's terminal or state-change delivery finds no correlation row while the parent's pending
+    /// record says the parent started that sub item and has not committed the relation yet. The delivery fails
+    /// retryably instead of being dropped.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40142,
+        Level = LogLevel.Information,
+        Message = "Correlation for sub item {SubInstanceId} of parent {ParentInstanceId} is not committed yet; {Signal} delivery will be retried")]
+    public static partial void SubItemCorrelationPending(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string signal);
+
+    /// <summary>
+    /// Logs when the pending-relation record of a SubProcess start could not be written. The child is started anyway;
+    /// a terminal delivery that outruns the parent's commit is then dropped, as without the record.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40143,
+        Level = LogLevel.Warning,
+        Message = "Pending correlation record for sub item {SubInstanceId} of parent {ParentInstanceId} could not be written")]
+    public static partial void PendingSubItemCorrelationWriteFailed(
+        this ILogger logger,
+        Exception exception,
         Guid subInstanceId,
         Guid parentInstanceId);
 

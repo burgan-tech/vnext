@@ -9,6 +9,8 @@ using BBT.Workflow.Logging;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowStateService" />
@@ -18,6 +20,7 @@ public sealed class SubflowStateService(
     ITransitionLockScopeFactory transitionLockScopeFactory,
     IPostCommitRelayDispatcher relayDispatcher,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowStateService> logger)
     : ISubflowStateService
 {
@@ -172,6 +175,8 @@ public sealed class SubflowStateService(
         var correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
         if (correlation == null)
         {
+            await pendingCorrelations.ThrowIfPendingAsync(
+                logger, input.ParentInstanceId, input.SubInstanceId, "state-changed", cancellationToken);
             logger.SubFlowStateChangeCorrelationNotFound(input.SubInstanceId, input.ParentInstanceId);
             activity?.SetTag(ResultTag, "correlation_not_found");
             return null;

@@ -237,9 +237,35 @@ What one flush sends, in this order inside one transaction:
    **detected and kept**: the hop's delta lands on top of it (`InstanceDataBufferDrift` logged), it is never
    overwritten. A merge that changes nothing writes no row;
 3. the journal rows: a new one joins the `SaveChanges`, a row a retried hop reused is updated set-based;
-4. one `SaveChanges`: the instance `UPDATE` (changed columns only, `ModifiedAt` stamped by the flush), the
-   transition record `INSERT` — once, already completed by `FinalizeTransitionStep`, before the journal rows
-   that reference it — and any other row the hop tracked (a SubFlow correlation, incidents).
+4. one `SaveChanges`: the instance `UPDATE` (changed columns only — the long-poll acknowledge marker step 75 arms
+   included — `ModifiedAt` stamped by the flush), the transition record `INSERT` — once, already completed by
+   `FinalizeTransitionStep`, before the journal rows that reference it — and any other row the hop tracked: a
+   SubFlow or SubProcess correlation, incidents, and the `InstanceJobs` row of each job the hop armed (step 75's
+   long-poll fallback, step 90's timers).
+
+**Jobs are armed after the commit.** A step that arms a job stages its tracking row on the hop's change set (the job
+id is chosen there) and defers the scheduler enqueue with `PipelineDirectives.DeferJobArmUntilFlushed`;
+`TransitionPipeline.CommitHopAsync` runs the deferred enqueues only once the flush committed, and Aether calls the
+scheduler after the unit of work completes, as for every enqueue. A discarded hop drops them, so it leaves neither
+a job row nor a scheduler entry. An enqueue that fails after the commit is logged (`FlushedJobArmFailed`, 10288)
+and leaves the row without a scheduler entry; the hop stays written. The enqueue with the stage's unit of work
+ambient only ADDS the scheduler's own row (`sys_queues.BackgroundJobs`, `MessagingDbContext`); it is saved by the
+stage commit (`TransitionRunner`, `uow.CommitAsync`) and the scheduler is armed after it. So a process that dies
+between the hop's flush and the stage commit leaves an active `InstanceJobs` row with no scheduler row: the timer
+never fires and a long-poll pause has no fallback. That window ends at the stage commit exactly as before Phase 4
+(then the `InstanceJobs` row was even durable earlier, at step 90); nothing re-arms such a row today — the arming
+poller only arms existing `BackgroundJobs` rows, the stranded-Busy recovery runs only from a firing transition job.
+It closes with the outbox-atomicity work (decision 2026-12-03, option A: an Aether transactional section, so the
+scheduler row and the outbox rows commit in the hop's flush transaction); by the same decision no recovery sweep is
+added in the meantime. A reader of the hop's own unit of work that
+must count the hop's jobs before the flush — the terminal-cleanup probe of a Finish state that armed a timer —
+counts the staged rows too (`IInstanceJobRepository.AnyActiveExceptAsync`).
+
+**A SubProcess correlation joins the hop.** A SubProcess task started inside a hop adds its correlation to the
+running hop's aggregate (`HopDataView.RunningHopOf`, under `InstanceWriteGate` for parallel fan-out items); the
+flush writes it. Outside a hop (a function or extension task list) it is saved at once. The child is started — and
+may finish — before that commit; the pending-relation record that keeps its early terminal from being dropped is
+described in [SubFlow execution § SubProcess pending correlation](subflow-execution.md#subprocess-pending-correlation).
 
 A column another unit of work wrote set-based during the hop (a sub-state or effective-status projection) is
 not overwritten unless this hop changed it too. A lost release CAS writes no status: the run's pending status
@@ -270,8 +296,9 @@ A hop that fails — a step or task failure, an abort, a flush that throws — i
 work is written. `IHopCommitter.DiscardAsync` clears the flow unit of work's change tracker (that unit of work
 commits after the fault and serves this chain alone; every hop before the failed one is already flushed), rolls
 the data buffer back to the last completed hop, empties the journal, the aggregate's pending incidents and
-domain events; the pipeline drops the hop's deferred events, post-commit jobs and next transition. The instance
-stays at its last committed state and data.
+domain events; the pipeline drops the hop's deferred events, post-commit jobs, deferred job enqueues and next
+transition. The job rows, the long-poll marker and the SubProcess correlation the hop staged go with the change
+tracker. The instance stays at its last committed state and data.
 
 The fault then writes, in ONE transaction of its own (`IHopCommitter.CommitFaultAsync`, `PersistFaultAsync`):
 
@@ -325,15 +352,16 @@ Accepted as the model's behaviour (decision 2026-12-03). Each item: what changed
    a reroute `transition`) or the task's accepted status codes — so the hop completes and writes it, or read the
    output from `functions/tasks`.
 
-Still committed **mid-hop**, deliberately, until later phases of the single-commit-hop plan move them
-into the flush — a failed hop's discard cannot undo them:
+What a failed hop can still have **done** — it happens mid-hop and a discard cannot undo it:
 
-- job rows (`InstanceJobs`): `ScheduleTransitionsStep` inserts its row with `autoSave`, which saves the whole hop
-  change set at that point (a hop failing after it — Finish, Finalize — is partly written), and
-  `CancelScheduledJobsStep` marks the source state's timers processed set-based (a hop failing after it rests in
-  its source state with those timers gone);
-- the SubProcess correlation written by `SubProcessTaskExecutor` (`autoSave` on the hop's DbContext: like the job row,
-  it saves the hop change set at that point);
+- `CancelScheduledJobsStep` (39) deletes the source state's timer entries in the scheduler and marks their
+  `InstanceJobs` rows processed, set-based, in a unit of work of its own (a hop failing after it rests in its
+  source state with those timers gone). It stays there on purpose: the scheduler deletions are external and
+  irreversible, so the processed marker must be written with them — moved into the flush alone it would leave
+  active rows whose scheduler entries are gone; moving the whole cancel after the commit would let a timer of the
+  state being left fire in between;
+- anything a called service did, including a SubProcess child the hop started (it keeps running; its terminal
+  delivery is dropped once the pending-relation record has expired).
 
 The outbox rows are **not** part of the flush: they live in `MessagingDbContext` (`sys_queues`), a
 different DbContext, and are still staged by `TransitionRunner` after the chain, in a commit of their own.
@@ -376,7 +404,7 @@ A failed rule or context load logs `ParkedGateRecheckFailed` (10287) and leaves 
 - Chain depth is capped to prevent infinite automatic transition loops.
 - A process crash during an inline auto-chain keeps every hop that already flushed: the hop's unit of
   work is not transactional, each hop is its own commit. The hop in progress has written nothing of
-  its own, except the mid-hop commits listed under [Hop flush](#hop-flush). A failure is the same as a crash
+  its own, except the mid-hop effects listed under [Hop flush](#hop-flush). A failure is the same as a crash
   for the failed hop (discard), plus the fault write. The initial Dapr job is
   retried for async entry; there is no per-automatic-hop Scheduler checkpoint.
 - A hop whose flush fails is a hop failure: the instance is faulted against its last committed state,

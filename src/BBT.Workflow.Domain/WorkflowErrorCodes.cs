@@ -174,6 +174,13 @@ public static class WorkflowErrorCodes
     /// </summary>
     public const string ProtectedArrayWriteRefused = "Instance:100056";
 
+    /// <summary>
+    /// A sub item's terminal or state-change delivery found no correlation row while the parent's pending-relation
+    /// record says the parent started it and has not committed the relation yet. Transient (503): the delivery is
+    /// redelivered until the row is committed or the record expires.
+    /// </summary>
+    public const string SubItemCorrelationPending = "Instance:100057";
+
     #endregion
 
     #region AI Agent Errors (issue #1105)

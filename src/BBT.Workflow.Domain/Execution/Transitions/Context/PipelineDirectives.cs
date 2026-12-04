@@ -23,6 +23,7 @@ public sealed class PipelineDirectives
     private readonly List<IPostCommitJob> _postCommitJobs = new();
     private readonly HashSet<string> _postCommitJobKeys = new(StringComparer.Ordinal);
     private readonly List<DomainEventEnvelope> _deferredEvents = new();
+    private readonly List<Func<CancellationToken, Task>> _flushedJobArms = new();
 
     /// <summary>
     /// Gets the order number from which to resume pipeline execution.
@@ -304,6 +305,30 @@ public sealed class PipelineDirectives
         var copy = _postCommitJobs.ToArray();
         _postCommitJobs.Clear();
         _postCommitJobKeys.Clear();
+        return copy;
+    }
+
+    /// <summary>
+    /// Defers a scheduler enqueue until this hop's flush has committed. A step that arms a job (a timer, a long-poll
+    /// fallback) stages the job's tracking row on the hop's change set and registers its enqueue here: the job then
+    /// exists only once the hop it belongs to is written, and a discarded hop never enqueues it.
+    /// </summary>
+    /// <param name="arm">The enqueue to run after the hop's flush.</param>
+    public void DeferJobArmUntilFlushed(Func<CancellationToken, Task> arm)
+    {
+        ArgumentNullException.ThrowIfNull(arm);
+        _flushedJobArms.Add(arm);
+    }
+
+    /// <summary>
+    /// Consumes and clears the enqueues deferred by <see cref="DeferJobArmUntilFlushed"/>: run them after the hop's
+    /// flush committed, or drop them with a discarded hop.
+    /// </summary>
+    /// <returns>The deferred enqueues, in the order they were registered.</returns>
+    public IReadOnlyList<Func<CancellationToken, Task>> ConsumeJobArms()
+    {
+        var copy = _flushedJobArms.ToArray();
+        _flushedJobArms.Clear();
         return copy;
     }
 

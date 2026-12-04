@@ -1,6 +1,7 @@
 using BBT.Workflow.Execution.Evaluation;
 using System.Diagnostics;
 using BBT.Aether.BackgroundJob;
+using BBT.Aether.Guids;
 using BBT.Aether.Results;
 using BBT.Workflow.BackgroundJobs.Handlers;
 using BBT.Workflow.BackgroundJobs.Payloads;
@@ -28,6 +29,7 @@ public sealed class ScheduleTransitionsStep(
     ICallerScopedTimerEvaluator timerEvaluator,
     IScriptContextFactory scriptContextFactory,
     IInstanceJobRepository jobRepository,
+    IGuidGenerator guidGenerator,
     IInstanceRepository instanceRepository,
     ILogger<ScheduleTransitionsStep> logger,
     IRuntimeInfoProvider runtimeInfoProvider) : ITransitionStep
@@ -102,13 +104,13 @@ public sealed class ScheduleTransitionsStep(
             return Result.Ok(); // Skip, not an error
         }
 
-        // Railway chain: Branch context -> Evaluate timer -> Build payload -> Enqueue -> Persist.
+        // Railway chain: Branch context -> Evaluate timer -> Build payload -> Stage row + defer enqueue.
         // The branch is a copy-on-write view of the step's single build, retargeted so the timer
         // script sees ITS transition — not a fresh (expensive) context per timer.
         return await Result.Ok(baseScriptContext.CreateBranchFor(scheduledTransition))
             .BindAsync(scriptContext => timerEvaluator.EvaluateAsync(context, scheduledTransition, scriptContext, cancellationToken))
             .Map(timerSchedule => BuildSchedulingInfo(context, scheduledTransition, timerSchedule))
-            .ThenAsync(info => EnqueueAndPersistAsync(info, cancellationToken));
+            .ThenAsync(info => StageAsync(info, cancellationToken));
     }
 
     /// <summary>
@@ -185,20 +187,15 @@ public sealed class ScheduleTransitionsStep(
     }
 
     /// <summary>
-    /// Enqueues the job and persists the instance job record.
+    /// Stages the timer's tracking row on the hop's change set and defers its scheduler enqueue until the hop's
+    /// flush has committed (<see cref="PipelineDirectives.DeferJobArmUntilFlushed"/>). A discarded hop thus leaves
+    /// neither the row nor a scheduler job; the job id is chosen here so both carry the same one.
     /// </summary>
-    private async Task<Result> EnqueueAndPersistAsync(
+    private async Task<Result> StageAsync(
         TransitionSchedulingInfo info,
         CancellationToken cancellationToken)
     {
-        var jobId = await backgroundJobService.EnqueueAsync(
-            TransitionTimerJobHandler.HandlerName,
-            info.JobName.Value,
-            info.Payload,
-            info.ScheduleExpression,
-            metadata: info.Metadata,
-            directly: true,
-            cancellationToken: cancellationToken);
+        var jobId = guidGenerator.Create();
 
         await jobRepository.InsertAsync(
             InstanceJob.Create(
@@ -209,8 +206,18 @@ public sealed class ScheduleTransitionsStep(
                 info.Context.WorkflowKey,
                 info.Context.InstanceId,
                 info.ExecuteAt),
-            true,
+            false,
             cancellationToken);
+
+        info.Context.Directives.DeferJobArmUntilFlushed(ct => backgroundJobService.EnqueueAsync(
+            TransitionTimerJobHandler.HandlerName,
+            info.JobName.Value,
+            info.Payload,
+            info.ScheduleExpression,
+            metadata: info.Metadata,
+            directly: true,
+            jobId: jobId,
+            cancellationToken: ct));
 
         return Result.Ok();
     }

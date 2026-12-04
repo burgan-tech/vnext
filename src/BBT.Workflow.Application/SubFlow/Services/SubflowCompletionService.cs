@@ -17,6 +17,8 @@ using BBT.Workflow.Execution.Services;
 using BBT.Workflow.Shared;
 using BBT.Workflow.SubFlow.Headers;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowCompletionService" />
@@ -33,6 +35,7 @@ public sealed class SubflowCompletionService(
     ISubItemTerminalGuard terminalGuard,
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowCompletionService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null,
@@ -220,6 +223,8 @@ public sealed class SubflowCompletionService(
                     var correlation = parentInstance.FindCorrelationBySubInstanceId(completedInput.SubInstanceId);
                     if (correlation == null)
                     {
+                        await pendingCorrelations.ThrowIfPendingAsync(
+                            logger, completedInput.InstanceId, completedInput.SubInstanceId, "completed", cancellationToken);
                         logger.SubFlowCorrelationNotFound(completedInput.SubInstanceId);
                         activity?.SetTag("vnext.subflow.result", "correlation_not_found");
                         await correlationUow.CommitAsync(cancellationToken);

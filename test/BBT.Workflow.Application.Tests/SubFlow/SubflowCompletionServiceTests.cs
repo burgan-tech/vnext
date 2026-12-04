@@ -47,6 +47,7 @@ public sealed class SubflowCompletionServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowCompletionService>> _logger = new();
+    private readonly Mock<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore> _pendingCorrelations = new();
 
     public SubflowCompletionServiceTests()
     {
@@ -123,6 +124,45 @@ public sealed class SubflowCompletionServiceTests
             It.IsAny<LockAcquireWait>(),
             It.IsAny<CancellationToken>()), Times.Once);
         _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheCorrelationIsMissingButThePendingRecordExists_ShouldThrowRetryable()
+    {
+        // The SubProcess child finished before its parent's hop committed the correlation: redeliver, never drop.
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0", "parent-key");
+        var input = CreateInput(parent.Id, Guid.NewGuid());
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        _pendingCorrelations
+            .Setup(x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var exception = await Should.ThrowAsync<SubItemCorrelationPendingException>(
+            () => CreateService().CompletionAsync(input));
+
+        exception.Code.ShouldBe(WorkflowErrorCodes.SubItemCorrelationPending);
+        _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WhenTheCorrelationIsMissingAndNothingIsPending_ShouldDropAsBefore()
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0", "parent-key");
+        var input = CreateInput(parent.Id, Guid.NewGuid());
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        _pendingCorrelations
+            .Setup(x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+
+        await CreateService().CompletionAsync(input);
+
+        _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
+        _pendingCorrelations.Verify(
+            x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -294,6 +334,7 @@ public sealed class SubflowCompletionServiceTests
             new SubItemTerminalGuard(correlationRepository.Object, guardLogger.Object),
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
+            _pendingCorrelations.Object,
             _logger.Object);
     }
 
@@ -1147,6 +1188,7 @@ public sealed class SubflowCompletionServiceTests
             _terminalGuard.Object,
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
+            _pendingCorrelations.Object,
             _logger.Object,
             carriedHeaderPolicy: policy,
             cleanupDecider: cleanupDecider);

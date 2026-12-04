@@ -173,11 +173,17 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
     {
         var instanceId = await SeedBusyInstanceAsync();
         await using var db = CreateContext();
-        var (committer, instances, _) = CreateCommitter(db);
+        var (committer, _, _) = CreateCommitter(db);
         var instance = await db.Instances.SingleAsync(i => i.Id == instanceId);
         instance.ChangeState(State("review"));
         await Task.Delay(20);
-        await instances.ArmLongPollAckAsync(instanceId, Guid.NewGuid());
+        await using (var other = CreateContext())
+        {
+            // A set-based stamp another unit of work takes while the hop runs (a sub-state projection, say).
+            await other.Instances.Where(i => i.Id == instanceId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(i => i.ModifiedAt, DateTime.UtcNow));
+        }
+
         DateTime armedAt;
         await using (var read = CreateContext())
             armedAt = (await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).ModifiedAt!.Value;
@@ -479,6 +485,90 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         (await CountAsync<InstanceData>(instanceId)).ShouldBe(1);
     }
 
+    /// <summary>
+    /// Phase 4: the job a hop arms (a timer, a long-poll fallback) and the SubProcess correlation it starts are staged
+    /// on the hop and written by its flush — in the same transaction as the state they belong to, never before it.
+    /// </summary>
+    [Fact]
+    public async Task A_job_row_a_long_poll_marker_and_a_subprocess_correlation_are_written_by_the_hops_flush()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        var recorder = new Recorder();
+        await using var db = CreateContext(recorder);
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var job = NewJob(instanceId);
+        var correlation = NewSubProcessCorrelation(instanceId);
+        var token = Guid.NewGuid();
+        instance.ChangeState(State("review"));
+        await CreateJobRepository(db).InsertAsync(job, false);
+        instance.AddCorrelation(correlation);
+        instance.ArmLongPollAck(token);
+
+        // Nothing of it is in the database while the hop runs.
+        await using (var during = CreateContext())
+        {
+            (await during.InstanceJobs.AsNoTracking().AnyAsync(j => j.Id == job.Id)).ShouldBeFalse();
+            (await during.InstanceCorrelations.AsNoTracking().AnyAsync(c => c.Id == correlation.Id)).ShouldBeFalse();
+            (await during.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).LongPollAckToken.ShouldBeNull();
+        }
+
+        recorder.Reset();
+        await committer.CommitAsync(instance, Flow);
+
+        recorder.Commits.ShouldBe(1);
+        recorder.InTransaction.ShouldAllBe(inside => inside);
+        await using var read = CreateContext();
+        (await read.InstanceJobs.AsNoTracking().SingleAsync(j => j.Id == job.Id)).IsActive.ShouldBeTrue();
+        (await read.InstanceCorrelations.AsNoTracking().SingleAsync(c => c.Id == correlation.Id))
+            .SubFlowType.ShouldBe(SubFlowType.SubProcess);
+        var stored = await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId);
+        stored.CurrentState.ShouldBe("review");
+        stored.LongPollAckToken.ShouldBe(token);
+    }
+
+    /// <summary>Phase 4: a discarded hop leaves neither the job it armed nor the SubProcess correlation it started.</summary>
+    [Fact]
+    public async Task A_discarded_hop_leaves_no_job_row_and_no_subprocess_correlation()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var job = NewJob(instanceId);
+        var correlation = NewSubProcessCorrelation(instanceId);
+        await CreateJobRepository(db).InsertAsync(job, false);
+        instance.AddCorrelation(correlation);
+        instance.ArmLongPollAck(Guid.NewGuid());
+
+        await committer.DiscardAsync(instance, null);
+        await db.SaveChangesAsync(); // the flow's unit of work commits after the fault
+
+        await using var read = CreateContext();
+        (await read.InstanceJobs.AsNoTracking().AnyAsync(j => j.InstanceId == instanceId)).ShouldBeFalse();
+        (await read.InstanceCorrelations.AsNoTracking().AnyAsync(c => c.ParentInstanceId == instanceId)).ShouldBeFalse();
+        (await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).LongPollAckToken.ShouldBeNull();
+    }
+
+    /// <summary>
+    /// The terminal-cleanup probe runs inside the hop (a Finish state that armed a timer): it must count the job the
+    /// hop only staged, and still ignore the job that is executing.
+    /// </summary>
+    [Fact]
+    public async Task The_cleanup_probe_counts_a_job_the_running_hop_staged()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        await using var db = CreateContext();
+        var jobs = CreateJobRepository(db);
+        var job = NewJob(instanceId);
+
+        (await jobs.AnyActiveExceptAsync(instanceId, null)).ShouldBeFalse();
+        await jobs.InsertAsync(job, false);
+
+        (await jobs.AnyActiveExceptAsync(instanceId, null)).ShouldBeTrue();
+        (await jobs.AnyActiveExceptAsync(instanceId, job.JobName)).ShouldBeFalse();
+    }
+
     /// <summary>A record already in the database (a retry's reused one) is not the fault's to insert.</summary>
     [Fact]
     public async Task A_discarded_hop_does_not_hand_over_a_record_that_is_already_written()
@@ -662,6 +752,20 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         NullLogger<InstanceDataWriteService>.Instance);
 
     private static State State(string key) => Definitions.State.Create(key, StateType.Intermediate, StateSubType.None, VersionStrategy.IncreaseMinor.Code);
+
+    private static InstanceJob NewJob(Guid instanceId)
+    {
+        var id = Guid.NewGuid();
+        return InstanceJob.Create(
+            id, JobName.ForScheduledTransition(instanceId, "review", "expire", Guid.NewGuid()), id,
+            "core", "hop-flow", instanceId, DateTimeOffset.UtcNow.AddMinutes(5));
+    }
+
+    private static InstanceCorrelation NewSubProcessCorrelation(Guid parentId) => InstanceCorrelation.Create(
+        Guid.NewGuid(), parentId, "review", Guid.NewGuid(), SubFlowType.SubProcess.Code, "core", "child-flow", "1.0.0");
+
+    private static EfCoreInstanceJobRepository CreateJobRepository(WorkflowDbContext db)
+        => new(new FixedProvider(db), new ServiceCollection().BuildServiceProvider());
 
     private static InstanceTransition NewRecord(Guid instanceId) => InstanceTransition.Create(
         Guid.NewGuid(), instanceId, "submit", "draft", TriggerType.Manual, new JsonData("{}"), new JsonData("{}"));

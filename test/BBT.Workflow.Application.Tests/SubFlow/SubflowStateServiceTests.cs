@@ -39,6 +39,7 @@ public sealed class SubflowStateServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IPostCommitRelayDispatcher> _relayDispatcher = new();
     private readonly Mock<ILogger<SubflowStateService>> _logger = new();
+    private readonly Mock<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore> _pendingCorrelations = new();
 
     public SubflowStateServiceTests()
     {
@@ -60,6 +61,7 @@ public sealed class SubflowStateServiceTests
         _lockScopeFactory.Object,
         _relayDispatcher.Object,
         Options.Create(new WorkflowExecutionOptions()),
+        _pendingCorrelations.Object,
         _logger.Object);
 
     /// <summary>
@@ -112,6 +114,33 @@ public sealed class SubflowStateServiceTests
         NewStateSubType = StateSubType.None,
         ChangedAt = changedAt
     };
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_Missing_Correlation_Is_Redelivered_Only_While_The_Pending_Record_Exists(bool pending)
+    {
+        var parent = Instance.Create(Guid.NewGuid(), ParentFlow, "1.0.0", "parent-key");
+        var subInstanceId = Guid.NewGuid();
+        Loads(parent, subInstanceId);
+        _pendingCorrelations
+            .Setup(x => x.IsPendingAsync(parent.Id, subInstanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(pending);
+
+        if (pending)
+        {
+            (await Should.ThrowAsync<SubItemCorrelationPendingException>(
+                    () => CreateSut().UpdateParentStateAsync(Input(parent.Id, subInstanceId, DateTime.UtcNow))))
+                .Code.ShouldBe(WorkflowErrorCodes.SubItemCorrelationPending);
+        }
+        else
+        {
+            await CreateSut().UpdateParentStateAsync(Input(parent.Id, subInstanceId, DateTime.UtcNow));
+        }
+
+        _instanceRepository.Verify(
+            x => x.UpdateAsync(It.IsAny<Instance>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
 
     [Fact]
     public async Task Applies_The_Change_And_Persists_The_Parent()

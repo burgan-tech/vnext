@@ -613,6 +613,8 @@ public static class WorkflowApiBaseServiceCollectionExtensions
             // Subflow terminal-outcome lock contention is expected & retryable, not an internal
             // error. 503 is transient (TransientHttpStatus) so the inbox relay redelivers.
             opt.Map(WorkflowErrorCodes.SubflowTerminalLockNotAcquired, HttpStatusCode.ServiceUnavailable);
+            // A sub item's delivery that outran its parent's commit (pending-relation record present): redelivered.
+            opt.Map(WorkflowErrorCodes.SubItemCorrelationPending, HttpStatusCode.ServiceUnavailable);
             opt.Map(WorkflowErrorCodes.InstanceBusy, HttpStatusCode.Conflict);
             // InstanceData write funnel: FOR UPDATE lock wait exceeded → caller-retryable
             // conflict; statement cancelled by statement_timeout → transient (retried by relays).

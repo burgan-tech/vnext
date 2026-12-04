@@ -59,7 +59,8 @@ public sealed class SubProcessCorrelationPinVersionTests
             Substitute.For<IRemoteInvokerService>(), Substitute.For<IInstanceCommandGateway>(),
             repository, Substitute.For<IGuidGenerator>(), new ConfigurationBuilder().Build(),
             Substitute.For<IDomainDiscoveryResolver>(),
-            Substitute.For<BBT.Aether.Users.ICurrentUser>(), logger);
+            Substitute.For<BBT.Aether.Users.ICurrentUser>(),
+            Substitute.For<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore>(), logger);
 
         var task = SubProcessTask.Create(JsonSerializer.SerializeToElement(new
         {

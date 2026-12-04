@@ -2031,6 +2031,96 @@ public class TransitionPipelineTests
             Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    public async Task AJobArmedByTheHop_IsEnqueuedOnlyAfterTheHopsFlushCommitted()
+    {
+        // Phase 4: the job row joins the flush; the scheduler is reached only once that flush committed.
+        var context = CreateTransitionExecutionContext();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        var order = new List<string>();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Schedule)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().Directives.DeferJobArmUntilFlushed(_ =>
+                {
+                    order.Add("arm");
+                    return Task.CompletedTask;
+                });
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+        _hopCommitter
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(),
+                Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                order.Add("flush");
+                return call.Arg<Func<CancellationToken, Task>>()(call.Arg<CancellationToken>());
+            });
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        order.ShouldBe(["flush", "arm"]);
+        context.Directives.ConsumeJobArms().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AJobArmedByAHopThatFailsLater_IsNeverEnqueued()
+    {
+        // Phase 4: a discarded hop leaves no job — neither its row (cleared with the hop's change set) nor a scheduler
+        // entry (its deferred enqueue is dropped with the hop).
+        var context = CreateTransitionExecutionContext();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        var armed = false;
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Schedule)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().Directives.DeferJobArmUntilFlushed(_ =>
+                {
+                    armed = true;
+                    return Task.CompletedTask;
+                });
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Finalize)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom"))));
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        armed.ShouldBeFalse();
+        await _hopCommitter.Received(1).DiscardAsync(Arg.Any<Instance>(), Arg.Any<InstanceTransition?>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default!, default);
+    }
+
+    [Fact]
+    public async Task AJobEnqueueThatFailsAfterTheFlush_DoesNotFaultTheWrittenHop()
+    {
+        var context = CreateTransitionExecutionContext();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Schedule)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().Directives.DeferJobArmUntilFlushed(
+                    _ => throw new InvalidOperationException("scheduler down"));
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldNotBe(InstanceStatus.Faulted);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().DiscardAsync(default!, default, default);
+    }
+
     #endregion
 
     #region Fault Handling Tests

@@ -12,6 +12,7 @@ using BBT.Workflow.Instances;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Runtime;
 using BBT.Workflow.Scripting;
+using BBT.Workflow.SubFlow.PendingCorrelation;
 using BBT.Workflow.Tasks.Mapping;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -22,7 +23,9 @@ namespace BBT.Workflow.Tasks.Executors;
 /// Executor for SubProcess tasks that start new subprocess workflow instances.
 /// Domain-aware: uses local IInstanceCommandAppService for same domain,
 /// RemoteInvokerService for cross-domain execution.
-/// Correlation is ALWAYS saved locally regardless of execution path.
+/// Correlation is ALWAYS saved locally regardless of execution path: inside a transition hop it joins the hop's
+/// flush, so a discarded hop leaves none. Because the child is started (and may finish) before that commit, a
+/// short-lived pending-relation record is written first (<see cref="IPendingSubItemCorrelationStore"/>).
 /// </summary>
 public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessTask>
 {
@@ -32,6 +35,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
     private readonly IConfiguration _configuration;
     private readonly IDomainDiscoveryResolver _endpointResolver;
     private readonly ICurrentUser _currentUser;
+    private readonly IPendingSubItemCorrelationStore _pendingCorrelations;
 
     /// <summary>
     /// Initializes a new instance of SubProcessTaskExecutor.
@@ -46,6 +50,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         IConfiguration configuration,
         IDomainDiscoveryResolver endpointResolver,
         ICurrentUser currentUser,
+        IPendingSubItemCorrelationStore pendingCorrelations,
         ILogger<SubProcessTaskExecutor> logger,
         ITaskMappingRunner? mappingRunner = null)
         : base(scriptEngine, runtimeInfoProvider, remoteInvoker, logger, mappingRunner)
@@ -56,6 +61,7 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         _configuration = configuration;
         _endpointResolver = endpointResolver;
         _currentUser = currentUser;
+        _pendingCorrelations = pendingCorrelations;
     }
 
     /// <inheritdoc />
@@ -77,6 +83,8 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
 
         Logger.LogDebug("SubProcess task {TaskKey} targeting domain {TargetDomain}, same domain: {IsSameDomain}",
             task.Key, task.TriggerDomain, isSameDomain);
+
+        await RecordPendingCorrelationAsync(task, context, subFlowInstanceId, correlationId, cancellationToken);
 
         TaskInvocationResult result;
 
@@ -130,6 +138,41 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
 
         Logger.LogWarning("SubProcess task {TaskKey} result ignored correlation", task.Key);
         return Result.Ok();
+    }
+
+    /// <summary>
+    /// Records the relation the start is about to create before the child exists: the child can finish before the
+    /// parent commits the correlation row, and its terminal delivery must then be redelivered, not dropped. Best
+    /// effort — a cache failure is logged and the start proceeds, the delivery then falling back to the drop.
+    /// </summary>
+    private async Task RecordPendingCorrelationAsync(
+        SubProcessTask task,
+        TaskExecutorContext context,
+        Guid subFlowInstanceId,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        var parent = context.ScriptContext.Instance;
+        try
+        {
+            await _pendingCorrelations.RecordAsync(
+                new PendingSubItemCorrelation
+                {
+                    ParentInstanceId = parent.Id,
+                    SubInstanceId = subFlowInstanceId,
+                    CorrelationId = correlationId,
+                    SubFlowType = SubFlowType.SubProcess.Code,
+                    ParentState = parent.GetCurrentState,
+                    Domain = task.TriggerDomain,
+                    Flow = task.TriggerFlow,
+                    Version = task.TriggerVersion
+                },
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            Logger.PendingSubItemCorrelationWriteFailed(ex, subFlowInstanceId, parent.Id);
+        }
     }
 
     private async Task<TaskInvocationResult> ExecuteLocalAsync(
@@ -426,10 +469,20 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 // It is the SAME gate InstanceDataWriteService takes, deliberately: a per-item
                 // correlation write and the parent's data append really do overlap, and two
                 // separate striped arrays would not serialize against each other at all.
-                // Splitting the gate back in two reintroduces the bug.
+                // Splitting the gate back in two reintroduces the bug. Inside a hop the gate serializes the
+                // fan-out items' additions to the hop aggregate's correlation list, which is not thread-safe.
                 var instanceId = context.ScriptContext.Instance.Id;
                 using var gate = await InstanceWriteGate.AcquireAsync(instanceId, ct);
 
+                // Inside a transition hop the relation joins the hop: added to the running hop's aggregate, written
+                // by its flush with the state it belongs to, never by a discarded hop.
+                if (HopDataView.RunningHopOf(instanceId) is { } hopInstance)
+                {
+                    hopInstance.AddCorrelation(correlation);
+                    return;
+                }
+
+                // Outside a hop (a function or extension task list) nothing else writes it: save it here.
                 // Correlation-only shape: AddCorrelation needs the correlation navigation and
                 // nothing else — GetAsync(id, includeDetails: true) also dragged the full
                 // DataList in through a single cartesian JOIN.
