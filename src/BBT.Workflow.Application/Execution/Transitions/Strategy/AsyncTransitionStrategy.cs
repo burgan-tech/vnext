@@ -83,10 +83,14 @@ public sealed class AsyncTransitionStrategy(
         CancellationToken cancellationToken)
     {
         var activity = Activity.Current;
+
+        // Read before the factory consumes it: the request that created the instance holds no job for it yet.
+        var createdByThisRequest = context.CreatedInstance is not null;
         return ctxFactory.CreateAsync(context, cancellationToken)
             .BindAsync(ctx => ValidateAsync(ctx, context.PayloadSchemaValidated, cancellationToken))
             .BindAsync(ctx => ApplyFilesAsync(ctx, context, cancellationToken))
-            .BindAsync(ctx => EnqueueJobAndReturnContextAsync(ctx, context, activity, cancellationToken));
+            .BindAsync(ctx => EnqueueJobAndReturnContextAsync(
+                ctx, context, activity, createdByThisRequest, cancellationToken));
     }
 
     /// <summary>
@@ -151,6 +155,7 @@ public sealed class AsyncTransitionStrategy(
         TransitionExecutionContext ctx,
         WorkflowExecutionContext context,
         Activity? activity,
+        bool createdByThisRequest,
         CancellationToken cancellationToken)
     {
         // One id, one name, built ONCE here: the job name is unique per enqueue (see JobName), so
@@ -179,6 +184,11 @@ public sealed class AsyncTransitionStrategy(
         // for the same reason, so the guard would also be an unserialized check-then-insert here.
         var admissionKind = admissionService.Classify(ctx);
 
+        // The async start of an instance this request has just created: no job can exist for it yet, and any
+        // competitor would have had to flip it Busy first — which the flip below would then refuse. The probe
+        // would read nothing.
+        var probesActiveJob = admissionKind != AdmissionKind.Unconditional && !createdByThisRequest;
+
         // The accept's ONE distributed lock. Admission takes the status lock on ctx.LockKey,
         // performs the kind's status flip, and runs the callback below while still holding it —
         // the duplicate-job guard is a check-then-insert with no database constraint behind it,
@@ -188,7 +198,7 @@ public sealed class AsyncTransitionStrategy(
             ctx,
             async (flip, ct) =>
             {
-                if (admissionKind != AdmissionKind.Unconditional
+                if (probesActiveJob
                     && await jobRepository.AnyActiveTransitionJobAsync(
                         ctx.InstanceId,
                         JobType.AsyncTransition,

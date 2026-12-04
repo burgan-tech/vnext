@@ -535,6 +535,59 @@ public class AsyncTransitionStrategyTests
     }
 
     [Fact]
+    public async Task ExecuteAsync_AsyncStartOfACreatedInstance_ShouldSkipTheDuplicateJobGuard()
+    {
+        // The request that has just created the instance holds the only reference to a job for it; the
+        // probe would read nothing (a competitor would have to flip the instance Busy first, which the
+        // accept's own flip then refuses). The flip still runs.
+        var (wfCtx, txCtx) = SetupSuccessfulContext();
+        wfCtx.CreatedInstance = txCtx.Instance;
+        _mockJobRepository
+            .Setup(x => x.AnyActiveTransitionJobAsync(
+                It.IsAny<Guid>(),
+                It.IsAny<JobType>(),
+                It.IsAny<string>(),
+                It.IsAny<string>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var result = await _strategy.ExecuteAsync(wfCtx, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        _mockJobRepository.Verify(
+            x => x.AnyActiveTransitionJobAsync(
+                It.IsAny<Guid>(),
+                It.IsAny<JobType>(),
+                It.IsAny<string>(),
+                It.IsAny<string>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+        _mockAdmissionService.Verify(
+            x => x.AcceptAsync(
+                It.IsAny<TransitionExecutionContext>(),
+                It.IsAny<Func<AcceptFlip, CancellationToken, Task<Result>>>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_WithoutACreatedInstance_ShouldStillProbeForAnActiveJob()
+    {
+        var (wfCtx, _) = SetupSuccessfulContext();
+
+        await _strategy.ExecuteAsync(wfCtx, CancellationToken.None);
+
+        _mockJobRepository.Verify(
+            x => x.AnyActiveTransitionJobAsync(
+                It.IsAny<Guid>(),
+                It.IsAny<JobType>(),
+                It.IsAny<string>(),
+                It.IsAny<string>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_UpdateData_ShouldSkipTheDuplicateJobGuard_AndAcceptInParallel()
     {
         // updateData must accept EVERY request: two parallel accepts share the same logical job

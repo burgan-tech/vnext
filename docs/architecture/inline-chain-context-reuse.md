@@ -97,10 +97,15 @@ the created instance over (`WorkflowExecutionContext.CreatedInstance`, transport
 - the post-load steps run exactly as after a load (active incidents, x-encryption secret preload);
 - admission is unchanged: the reserve CAS still decides who owns the instance, as it did after a load.
 
+An async start hands it to its **accept** the same way (the accept validates and flips Busy on it); the
+job, a later request, still loads. That accept also skips the duplicate-job probe: no job can exist for an
+instance this request has just created, and a competitor would have had to flip it Busy first, which the
+accept's own flip would then refuse.
+
 It falls back to the load when the instance still carries domain events (a save would publish them
-again), when the stage already tracks one of its keys, when the carried id does not match, for an
-async start (the accept and the job load), and for a `history: none` flow (its creation buffers the
-payload in memory, which a loaded instance would not carry). `Transition.LoadContext` reports
+again), when the stage already tracks one of its keys, when the carried id does not match, and for a
+`history: none` flow (its creation buffers the payload in memory, which a loaded instance would not
+carry; its async accept keeps the probe too). `Transition.LoadContext` reports
 `vnext.context.source=created` for the handover.
 
 ## Data Consistency
@@ -135,8 +140,8 @@ Production SQL counts and end-to-end p50/p95 latency should be measured separate
 ## Observability and Verification
 
 `Transition.LoadContext` is tagged with `vnext.context.source=storage` for the first/fresh load,
-`vnext.context.source=preloaded` for a reused hop and `vnext.context.source=created` for a sync start
-hop that took the instance its request created. There is no dedicated context metric meter.
+`vnext.context.source=preloaded` for a reused hop and `vnext.context.source=created` for a start hop or
+async start accept that took the instance its request created. There is no dedicated context metric meter.
 
 Run the focused tests with:
 

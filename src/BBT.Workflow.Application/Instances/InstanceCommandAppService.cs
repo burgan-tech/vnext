@@ -499,13 +499,13 @@ public sealed class InstanceCommandAppService(
         callerMode == ExecMode.Sync ? pipelineInstance : null;
 
     /// <summary>
-    /// Whether the start hop may take the created instance instead of loading it
-    /// (<see cref="WorkflowExecutionContext.CreatedInstance"/>). Sync only: an async start's accept and its
-    /// job keep their own loads. Not for <c>history: none</c>: its creation buffers the payload in memory,
-    /// which a loaded instance would not carry, so the hop would see different data.
+    /// Whether the start may take the created instance instead of loading it
+    /// (<see cref="WorkflowExecutionContext.CreatedInstance"/>): the sync start hop, or the async start's accept
+    /// (its job, a later request, still loads). Not for <c>history: none</c>: its creation buffers the payload in
+    /// memory, which a loaded instance would not carry, so the hop would see different data.
     /// </summary>
-    internal static bool HandsCreatedInstanceToStartHop(Definitions.Workflow workflow, ExecMode mode) =>
-        mode == ExecMode.Sync && !workflow.SuppressesHistory;
+    internal static bool HandsCreatedInstanceToStartHop(Definitions.Workflow workflow) =>
+        !workflow.SuppressesHistory;
 
     /// <summary>
     /// Whether <see cref="MapAndAppendInstanceDataAsync"/> stored the start payload exactly as the start hop will
@@ -567,9 +567,9 @@ public sealed class InstanceCommandAppService(
         // local/cross-domain subflow starts, since every start funnels through here.
         context.IsPreReserved = data.Instance.IsBusy;
 
-        // The sync start hop takes the instance this request has just committed instead of reading the
-        // row back (two SELECTs per start: the instance with its data row, and its correlations).
-        context.CreatedInstance = HandsCreatedInstanceToStartHop(data.Workflow, context.Mode) ? data.Instance : null;
+        // The sync start hop, or the async start's accept, takes the instance this request has just committed
+        // instead of reading the row back.
+        context.CreatedInstance = HandsCreatedInstanceToStartHop(data.Workflow) ? data.Instance : null;
 
         // Exactly the requests that run the enrichment below, which re-reads the row: only they may take a
         // skipped settlement's status from that read (TransitionRunner.IsSettleFreeClientHandoff).

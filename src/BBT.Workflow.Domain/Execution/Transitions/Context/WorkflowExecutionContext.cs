@@ -83,10 +83,11 @@ public sealed class WorkflowExecutionContext
     public bool InitialDataPersisted { get; set; }
 
     /// <summary>
-    /// The instance this request has just created and committed, handed to its own sync start hop so
-    /// the hop does not read the row back. The context factory attaches it Unchanged to the hop's unit
-    /// of work (<c>IInstanceRepository.TryAttachCreatedAsync</c>) and clears this field, so it is used
-    /// once; when it cannot be attached the hop loads the row as before.
+    /// The instance this request has just created and committed, handed to its own start — the sync start
+    /// hop, or the async start's accept — so it does not read the row back. The context factory attaches it
+    /// Unchanged to the unit of work (<c>IInstanceRepository.TryAttachCreatedAsync</c>) and clears this field,
+    /// so it is used once; when it cannot be attached the row is loaded as before. An async accept that
+    /// receives it also skips the duplicate-job probe: no job can exist for an instance this request created.
     /// <para>
     /// Set only by the start path, and only where nothing outside the mapped columns differs between
     /// the created and a loaded instance: not for a <c>history: none</c> flow (its creation leaves the
