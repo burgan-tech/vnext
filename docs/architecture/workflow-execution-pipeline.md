@@ -222,7 +222,7 @@ second writer out of the hop.
 | --- | --- |
 | an automatic continuation | `CommitAsync(continuesInline: true)`, before the next hop's context is built on the same instance |
 | a post-commit handoff (SubFlow start, forward) | `CommitAsync`, before the runner hands the work off |
-| a rest point | `CommitAtRestAsync`: the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) runs first inside the flush transaction; the state notification job is armed after it commits |
+| a rest point | `CommitAtRestAsync`: the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) runs inside the flush transaction. The pipeline decides it before the flush (`TransitionSettlement.PlanBusyRelease`, the settlement's own guard); when the hop writes data, the CAS is the first statement of the data write's lock batch (`Db.LockAndReadHead`) and the settlement reads its outcome (`BusyRelease.Released`) instead of sending it, otherwise it runs first, on its own. The state notification job is armed after the commit |
 | a failure that faults | none — the hop is **discarded** (`DiscardAsync`); the fault writes in its own transaction (`CommitFaultAsync`, see below) |
 | a rejection (`onConflict: reject`) | none — the change set is discarded |
 

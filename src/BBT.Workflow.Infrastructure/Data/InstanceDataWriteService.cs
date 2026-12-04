@@ -157,11 +157,16 @@ public sealed class InstanceDataWriteService(
     public async Task<InstanceData?> WriteBufferAsync(
         Instance instance,
         Definitions.Workflow? workflow,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        BusyRelease? release = null)
     {
         var buffer = instance.DataBuffer;
         if (buffer is null || !buffer.HasPendingChanges)
+        {
+            if (release is not null)
+                throw new InvalidOperationException("A Busy release rides a data write; this hop writes no data.");
             return null;
+        }
 
         var context = await dbContextProvider.GetDbContextAsync();
         if (context.Database.CurrentTransaction is null)
@@ -179,7 +184,7 @@ public sealed class InstanceDataWriteService(
             // encryption, hashing, sanitizing and validation run exactly as for a direct append; the version is ONE bump
             // of the persisted head by the strongest strategy the buffer accepted (no gaps). A head that moved since the hop loaded its base (a
             // concurrent updateData or sub-item write) is detected here and kept — the hop's delta lands on top of it.
-            return await RunLockedAsync(context, instance, baseRow, cancellationToken, async (head, moved) =>
+            return await RunLockedAsync(context, instance, baseRow, cancellationToken, release: release, body: async (head, moved) =>
             {
                 buffer.RecordFlushHead(moved);
                 if (moved)
@@ -599,13 +604,14 @@ public sealed class InstanceDataWriteService(
         Instance instance,
         InstanceData? knownHead,
         CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, bool, Task<T?>> body) where T : class
+        Func<InstanceDataHeadRow?, bool, Task<T?>> body,
+        BusyRelease? release = null) where T : class
     {
         var gate = ContextGates.GetValue(context, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            return await RunLockedCoreAsync(context, instance, knownHead, cancellationToken, body);
+            return await RunLockedCoreAsync(context, instance, knownHead, cancellationToken, body, release);
         }
         finally
         {
@@ -618,7 +624,8 @@ public sealed class InstanceDataWriteService(
         Instance instance,
         InstanceData? knownHead,
         CancellationToken cancellationToken,
-        Func<InstanceDataHeadRow?, bool, Task<T?>> body) where T : class
+        Func<InstanceDataHeadRow?, bool, Task<T?>> body,
+        BusyRelease? release) where T : class
     {
         var instanceId = instance.Id;
         var options = executionOptions.Value.InstanceDataWrite;
@@ -634,7 +641,7 @@ public sealed class InstanceDataWriteService(
             try
             {
                 var locked = await LockAndReadHeadAsync(
-                    context, schema, instanceId, knownHead?.Sequence, options, cancellationToken);
+                    context, schema, instanceId, knownHead?.Sequence, options, cancellationToken, release);
                 instance.NoteStateAtDataWrite(locked.State);
 
                 // The head did not move since this aggregate loaded it: the in-memory row is the head (rows are
@@ -689,6 +696,12 @@ public sealed class InstanceDataWriteService(
     /// has no head. A lock wait beyond <c>lock_timeout</c> surfaces as 55P03 from the batch and is
     /// mapped by the caller exactly as before.
     /// </para>
+    /// <para>
+    /// A resting hop's guarded Busy → Active release (<paramref name="release"/>) is the batch's FIRST statement: it
+    /// is the same set-based CAS <c>TryReleaseBusyAsync</c> sends on its own (guard in the WHERE, <c>ModifiedAt</c>, the
+    /// effective status when the row owns it), placed before the timeouts so its row-lock wait is governed exactly as
+    /// before; the row lock it takes is the one the <c>FOR UPDATE</c> then already holds.
+    /// </para>
     /// </summary>
     private static async Task<LockedHead> LockAndReadHeadAsync(
         WorkflowDbContext context,
@@ -696,7 +709,8 @@ public sealed class InstanceDataWriteService(
         Guid instanceId,
         long? knownHeadSequence,
         InstanceDataWriteOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        BusyRelease? release = null)
     {
         using var activity = PipelineStepActivityHelper.StartOperationActivity("Db.LockAndReadHead");
         activity?.SetTag(TelemetryConstants.TagNames.InstanceId, instanceId);
@@ -705,6 +719,8 @@ public sealed class InstanceDataWriteService(
         var transaction = (NpgsqlTransaction?)context.Database.CurrentTransaction?.GetDbTransaction();
 
         await using var batch = new NpgsqlBatch(connection, transaction);
+        if (release is not null)
+            batch.BatchCommands.Add(BuildBusyRelease(schema, instanceId, release));
         batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL lock_timeout = '{options.LockTimeoutMs}ms'"));
         batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL statement_timeout = '{options.StatementTimeoutMs}ms'"));
 
@@ -731,28 +747,47 @@ public sealed class InstanceDataWriteService(
         // are told apart by their first column's name rather than by position, which keeps this independent of how
         // the driver surfaces the row-less SET results.
         var locked = new LockedHead(null, null, null);
+        var released = false;
+        try
+        {
+            return await ReadLockedHeadAsync();
+        }
+        finally
+        {
+            // Every result set before the lock's has been read by then; a failure leaves the release unsent.
+            if (release is not null && locked.Read)
+                release.Complete(released);
+        }
+
+        async Task<LockedHead> ReadLockedHeadAsync()
+        {
         do
         {
             if (reader.FieldCount == 0)
                 continue;
 
+            if (reader.GetName(0) == ReleasedColumn)
+            {
+                released = await reader.ReadAsync(cancellationToken);
+                continue;
+            }
+
             if (reader.GetName(0) == "CurrentState")
             {
-                if (await reader.ReadAsync(cancellationToken))
-                {
-                    locked = new LockedHead(
+                locked = await reader.ReadAsync(cancellationToken)
+                    ? new LockedHead(
                         await reader.IsDBNullAsync(0, cancellationToken) ? null : reader.GetString(0),
                         await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetInt64(1),
-                        null);
-                }
-
+                        null)
+                    : locked;
+                locked = locked with { Read = true };
                 continue;
             }
 
             if (!await reader.ReadAsync(cancellationToken))
                 return locked;
 
-            return locked with
+            return locked = locked with
             {
                 Head = new InstanceDataHeadRow
                 {
@@ -766,13 +801,36 @@ public sealed class InstanceDataWriteService(
         } while (await reader.NextResultAsync(cancellationToken));
 
         return locked;
+        }
+    }
+
+    private const string ReleasedColumn = "Released";
+
+    /// <summary>
+    /// The guarded Busy → Active CAS of <c>EfCoreInstanceRepository.TryReleaseBusyAsync</c>, as a batch statement that
+    /// returns one row when it matched.
+    /// </summary>
+    private static NpgsqlBatchCommand BuildBusyRelease(string schema, Guid instanceId, BusyRelease release)
+    {
+        var setEffective = release.EffectiveStatus is null ? string.Empty : ", \"EffectiveStatus\" = $5";
+        var command = new NpgsqlBatchCommand(
+            $"UPDATE \"{schema}\".\"Instances\" SET \"Status\" = $2, \"ModifiedAt\" = $3{setEffective} " +
+            $"WHERE \"Id\" = $1 AND \"Status\" = $4 RETURNING 1 AS \"{ReleasedColumn}\"");
+        command.Parameters.AddWithValue(instanceId);
+        command.Parameters.AddWithValue(InstanceStatus.Active.Code);
+        command.Parameters.AddWithValue(DateTime.UtcNow);
+        command.Parameters.AddWithValue(InstanceStatus.Busy.Code);
+        if (release.EffectiveStatus is not null)
+            command.Parameters.AddWithValue(release.EffectiveStatus.Code);
+        return command;
     }
 
     /// <summary>
     /// What the lock prologue returned: the locked row's <c>CurrentState</c> and <c>DataSequence</c>, and the head
-    /// row when it was read (null when the caller's head is still current or there is no data row).
+    /// row when it was read (null when the caller's head is still current or there is no data row). <c>Read</c>: the
+    /// lock's result set was reached, so every statement before it ran.
     /// </summary>
-    private sealed record LockedHead(string? State, long? DataSequence, InstanceDataHeadRow? Head);
+    private sealed record LockedHead(string? State, long? DataSequence, InstanceDataHeadRow? Head, bool Read = false);
 
     /// <summary>
     /// The persisted head a caller already holds: the hop buffer's base row, else the aggregate's loaded latest row

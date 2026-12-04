@@ -31,15 +31,16 @@ public sealed class HopCommitter(
         Definitions.Workflow workflow,
         bool continuesInline = false,
         CancellationToken cancellationToken = default)
-        => FlushAsync(instance, workflow, restWrites: null, continuesInline, cancellationToken);
+        => FlushAsync(instance, workflow, release: null, restWrites: null, continuesInline, cancellationToken);
 
     /// <inheritdoc />
     public Task CommitAtRestAsync(
         Instance instance,
         Definitions.Workflow workflow,
+        BusyRelease? release,
         Func<CancellationToken, Task> restWrites,
         CancellationToken cancellationToken = default)
-        => FlushAsync(instance, workflow, restWrites, continuesInline: false, cancellationToken);
+        => FlushAsync(instance, workflow, release, restWrites, continuesInline: false, cancellationToken);
 
     /// <inheritdoc />
     public async Task<DiscardedHop> DiscardAsync(
@@ -136,19 +137,21 @@ public sealed class HopCommitter(
     private async Task FlushAsync(
         Instance instance,
         Definitions.Workflow workflow,
+        BusyRelease? release,
         Func<CancellationToken, Task>? restWrites,
         bool continuesInline,
         CancellationToken cancellationToken)
     {
         using (PipelineStepActivityHelper.StartOperationActivity(FlushActivityName))
         {
-            await FlushInSpanAsync(instance, workflow, restWrites, continuesInline, cancellationToken);
+            await FlushInSpanAsync(instance, workflow, release, restWrites, continuesInline, cancellationToken);
         }
     }
 
     private async Task FlushInSpanAsync(
         Instance instance,
         Definitions.Workflow workflow,
+        BusyRelease? release,
         Func<CancellationToken, Task>? restWrites,
         bool continuesInline,
         CancellationToken cancellationToken)
@@ -179,12 +182,23 @@ public sealed class HopCommitter(
         {
             try
             {
-                // The rest-point writes go first so their in-memory consequences (the aligned status, a pending
-                // ModifiedAt stamp) are part of the save that follows.
+                // A hop that rests and writes data sends its Busy release in the data write's lock round trip
+                // (first statement, before the timeouts); its in-memory consequences are taken right after, so the
+                // rest-point writes below read the outcome instead of sending the CAS.
+                var releaseRidesDataWrite = writesData && release is not null;
+                if (releaseRidesDataWrite)
+                {
+                    written = await instanceDataWriteService.WriteBufferAsync(
+                        instance, workflow, cancellationToken, release);
+                    await instanceRepository.AcceptBusyReleaseAsync(instance, release!, cancellationToken);
+                }
+
+                // The rest-point writes go before the save so their in-memory consequences (the aligned status, a
+                // pending ModifiedAt stamp) are part of it.
                 if (restWrites is not null)
                     await restWrites(cancellationToken);
 
-                if (writesData)
+                if (writesData && !releaseRidesDataWrite)
                     written = await instanceDataWriteService.WriteBufferAsync(instance, workflow, cancellationToken);
 
                 await WriteJournalAsync(journal, replacesRowsOf, inserted, cancellationToken);

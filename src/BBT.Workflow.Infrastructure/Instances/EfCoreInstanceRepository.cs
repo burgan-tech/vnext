@@ -672,23 +672,30 @@ public sealed class EfCoreInstanceRepository(
     /// <inheritdoc />
     public async Task<bool> TryReleaseBusyAsync(Instance instance, CancellationToken cancellationToken = default)
     {
-        var effectiveStatus = instance.HasActiveSubFlow ? null : InstanceStatus.Active;
+        var release = BusyRelease.For(instance);
+        release.Complete(await TryTransitionStatusAsync(
+            instance.Id, InstanceStatus.Busy, InstanceStatus.Active, cancellationToken, release.EffectiveStatus));
+        await AcceptBusyReleaseAsync(instance, release, cancellationToken);
+        return release.Released!.Value;
+    }
 
-        if (!await TryTransitionStatusAsync(
-                instance.Id, InstanceStatus.Busy, InstanceStatus.Active, cancellationToken, effectiveStatus))
+    /// <inheritdoc />
+    public async Task AcceptBusyReleaseAsync(
+        Instance instance, BusyRelease release, CancellationToken cancellationToken = default)
+    {
+        if (release.Released is not true)
         {
             // Lost: the row is no longer Busy, so its status belongs to whoever changed it. A status the run
             // still carries as a pending change — Busy mirrored from an admission that flipped the row in
             // another unit of work — must not reach the row through the save that closes the hop.
             await AlignStatusBaselineAsync(instance);
-            return false;
+            return;
         }
 
         instance.Active();
-        if (effectiveStatus is not null)
-            instance.SetEffectiveStatus(effectiveStatus);
+        if (release.EffectiveStatus is not null)
+            instance.SetEffectiveStatus(release.EffectiveStatus);
         await AlignStatusBaselineAsync(instance);
-        return true;
     }
 
     /// <inheritdoc />

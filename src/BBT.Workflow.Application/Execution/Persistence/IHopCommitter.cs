@@ -46,14 +46,22 @@ public interface IHopCommitter
     /// Busy→Active release and its in-memory consequences — runs inside the flush's transaction,
     /// before the save, so the resting status commits atomically with the state it rests in. A lost
     /// guard is reported by <paramref name="restWrites"/> itself and never overwritten by the save.
+    /// <para>
+    /// When the hop decided on a release (<paramref name="release"/>) and writes data, the release's CAS travels in
+    /// the data write's lock round trip (<see cref="IInstanceDataWriteService.WriteBufferAsync"/>) and its in-memory
+    /// consequences are taken before <paramref name="restWrites"/> runs, which then reads its outcome instead of
+    /// sending it. A hop that writes no data leaves the CAS to <paramref name="restWrites"/>.
+    /// </para>
     /// </summary>
     /// <param name="instance">The hop's change-tracked instance.</param>
     /// <param name="workflow">The instance's workflow definition.</param>
+    /// <param name="release">The guarded Busy release the rest point decided on, or null.</param>
     /// <param name="restWrites">The set-based rest-point writes; they run on the flush's transaction.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     Task CommitAtRestAsync(
         Instance instance,
         Definitions.Workflow workflow,
+        BusyRelease? release,
         Func<CancellationToken, Task> restWrites,
         CancellationToken cancellationToken = default);
 

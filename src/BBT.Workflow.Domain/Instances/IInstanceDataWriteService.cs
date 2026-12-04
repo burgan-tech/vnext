@@ -129,12 +129,19 @@ public interface IInstanceDataWriteService
     /// <param name="instance">The hop's aggregate; its <see cref="Instance.DataBuffer"/> is written.</param>
     /// <param name="workflow">The instance's workflow definition, naming the master schema.</param>
     /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    /// <param name="release">
+    /// The resting hop's guarded Busy → Active release, sent as the first statement of the lock prologue's round trip
+    /// (before its timeouts, so the CAS waits for the row exactly as it would on its own) and completed with its
+    /// outcome; the caller takes its in-memory consequences (<see cref="IInstanceRepository.AcceptBusyReleaseAsync"/>).
+    /// Null: no release.
+    /// </param>
     /// <returns>The written row, or <c>null</c> when nothing was pending or the merge changed nothing.</returns>
     /// <exception cref="InvalidOperationException">No transaction is open on the flow's context.</exception>
     Task<InstanceData?> WriteBufferAsync(
         Instance instance,
         Definitions.Workflow? workflow,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        BusyRelease? release = null);
 
     /// <summary>
     /// Completes a committed <see cref="WriteBufferAsync"/>: the written row becomes the aggregate's latest and the

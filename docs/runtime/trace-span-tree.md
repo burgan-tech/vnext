@@ -61,7 +61,8 @@ TransitionJob.Execute/start-login          the transaction (async path)
 │  └─ Step.HandleSubFlow → Subflow.*     → Script.* mapping children
 ├─ Transition.{key}                      ONLY for a chained hop (2nd+ in one call)
 │  └─ Step.* …                           that hop's own steps
-├─ Transition.Settle                     end of the chain: the Busy→Active CAS (vnext.settle.cas),
+├─ Transition.Settle                     end of the chain: the Busy→Active CAS (vnext.settle.cas; sent in the
+│                                          data write's Db.LockAndReadHead batch when the hop writes data),
 │                                          `instance.available` event on a real flip — pre-commit
 ├─ Instance.Fault                        failure path only: status lock + fresh UoW + reload + commit;
 │                                          the `faulted` Instance.Activation is emitted inside it, after the commit

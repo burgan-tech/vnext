@@ -455,6 +455,14 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     Task<bool> TryReleaseBusyAsync(Instance instance, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The in-memory half of <see cref="TryReleaseBusyAsync(Instance,CancellationToken)"/> for a release another
+    /// writer already sent (<see cref="BusyRelease"/>, the hop flush's data-write batch): <c>Active()</c> and the
+    /// effective status on a match, and in either case the change-tracker baseline aligned so the next save does not
+    /// write the status again.
+    /// </summary>
+    Task AcceptBusyReleaseAsync(Instance instance, BusyRelease release, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Compare-and-set Faulted → Active for a retry: one set-based UPDATE that also clears
     /// <c>CompletedAt</c>, <c>Duration</c> and <c>HasActiveIncident</c>, then applies
     /// <c>Unfault()</c> in memory and aligns the change tracker's baseline for those columns.
