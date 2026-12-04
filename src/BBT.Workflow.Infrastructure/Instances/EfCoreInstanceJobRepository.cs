@@ -51,6 +51,21 @@ public sealed class EfCoreInstanceJobRepository(
                 cancellationToken);
     }
 
+    public async Task<bool> AnyActiveExceptAsync(Guid instanceId, string? exceptJobName,
+        CancellationToken cancellationToken = default)
+    {
+        var query = (await GetDbSetAsync())
+            .AsNoTracking()
+            .Where(p => p.InstanceId == instanceId && p.IsActive == true);
+
+        if (exceptJobName is not null)
+        {
+            query = query.Where(p => p.JobName != exceptJobName);
+        }
+
+        return await query.AnyAsync(cancellationToken);
+    }
+
     public async Task<InstanceJob?> FindByJobIdAsReadOnlyAsync(Guid jobId,
         CancellationToken cancellationToken = default)
     {

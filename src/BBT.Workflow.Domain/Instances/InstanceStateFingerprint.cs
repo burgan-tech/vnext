@@ -34,6 +34,11 @@ namespace BBT.Workflow.Instances;
 /// recorded. The state body carries an <c>incident</c> block, and an error-boundary transition can
 /// open (Abort + transition) or close (<c>FinalizeTransitionStep</c>) an incident without moving state
 /// or status — so the flag must take part in cache validation.</param>
+/// <param name="IsAwaitingLongPollAck">True while a long-poll acknowledge token is armed
+/// (<c>Instance.LongPollAckToken</c> not null). The state body's <c>interaction</c> block is present
+/// exactly while it is set. Status alone does not cover it: a resume writes the status flip and the
+/// token clear in two separate commits, and a poll that rebuilds the body between them would otherwise
+/// cache the still-armed <c>interaction</c> under the final ETag and serve it until the entry expires.</param>
 /// <remarks>
 /// The four correlation members must be computed over the <em>full</em> correlation set — active and
 /// completed. See <see cref="FromInstance"/>: the aggregate's own collection is loaded with an
@@ -55,7 +60,8 @@ public sealed record InstanceStateFingerprint(
     int CompletedCorrelationCount,
     DateTime? LastCorrelationCompletedAt,
     DateTime? LastSubFlowStateChangedAt,
-    bool HasActiveIncident = false)
+    bool HasActiveIncident = false,
+    bool IsAwaitingLongPollAck = false)
 {
     /// <summary>
     /// Builds the fingerprint from an already-loaded aggregate — the full-build path uses this
@@ -79,5 +85,6 @@ public sealed record InstanceStateFingerprint(
             allCorrelations.Count(c => c.IsCompleted),
             allCorrelations.Select(c => c.CompletedAt).Max(),
             allCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
-            instance.HasActiveIncident);
+            instance.HasActiveIncident,
+            instance.IsAwaitingLongPollAck);
 }

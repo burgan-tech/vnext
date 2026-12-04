@@ -37,7 +37,8 @@ public sealed class HandleFinishStep(
     IResourceLockService? resourceLockService = null,
     IUnitOfWorkManager? uowManager = null,
     IClock? clock = null,
-    ICarriedHeaderPolicy? carriedHeaderPolicy = null) : ITransitionStep
+    ICarriedHeaderPolicy? carriedHeaderPolicy = null,
+    ITerminalCleanupDecider? cleanupDecider = null) : ITransitionStep
 {
     /// <inheritdoc />
     public int Order => LifecycleOrder.Finish;
@@ -58,6 +59,11 @@ public sealed class HandleFinishStep(
             ? null
             : await subItemDataResolver.ResolveOrStoredAsync(context.Instance, cancellationToken);
 
+        // Decided before Complete raises anything, in this hop's unit of work, so the job rows this hop
+        // inserted are visible to the probe. A cancel raises no cleanup event of its own here.
+        var publishCleanup = context.IsCancelTransition()
+                             || await IsCleanupNeededAsync(context, cancellationToken);
+
         // history: none (vnext#1006): the buffered data is written here, once, in the same
         // transaction as the completion — a Completed instance never commits without its data.
         if (context.Instance.IsDataBuffered && instanceDataWriteService is not null)
@@ -67,7 +73,7 @@ public sealed class HandleFinishStep(
                 context.Workflow,
                 async ct =>
                 {
-                    UpdateInstanceStatus(context, subItemData);
+                    UpdateInstanceStatus(context, subItemData, publishCleanup);
                     context.ExtractAndDeferInstanceEvents();
                     await instanceRepository.UpdateAsync(context.Instance, true, ct);
                 },
@@ -79,7 +85,7 @@ public sealed class HandleFinishStep(
 
         // Railway chain: Update status -> Extract events -> Persist -> Mark finish
         return await Result.Ok(context)
-            .Tap(ctx => UpdateInstanceStatus(ctx, subItemData))
+            .Tap(ctx => UpdateInstanceStatus(ctx, subItemData, publishCleanup))
             .Tap(ctx => ctx.ExtractAndDeferInstanceEvents())
             .TapAsync(ctx => instanceRepository.UpdateAsync(ctx.Instance, true, cancellationToken))
             .Tap(ctx => ctx.Items["IsFinishState"] = true)
@@ -193,7 +199,22 @@ public sealed class HandleFinishStep(
     /// <summary>
     /// Updates instance status based on transition type.
     /// </summary>
-    private void UpdateInstanceStatus(TransitionExecutionContext context, System.Text.Json.JsonElement? subItemData)
+    /// <summary>
+    /// Whether the completion must raise <c>InstanceCompletedCleanupEvent</c>. No decider (a test
+    /// composition) keeps the old behaviour: always raise it.
+    /// </summary>
+    private async Task<bool> IsCleanupNeededAsync(TransitionExecutionContext context, CancellationToken cancellationToken)
+    {
+        if (cleanupDecider is null)
+            return true;
+
+        var reason = await cleanupDecider.DecideAsync(
+            context.Instance, context.Workflow, context.Target, cancellationToken);
+        return reason.RequiresCleanup();
+    }
+
+    private void UpdateInstanceStatus(TransitionExecutionContext context, System.Text.Json.JsonElement? subItemData,
+        bool publishCleanup)
     {
         // The headers of the request that settles this child ride the terminal event to the parent;
         // a root instance has no parent to carry them to.
@@ -211,7 +232,7 @@ public sealed class HandleFinishStep(
         {
             logger.InstanceCompleting(context.Instance.Id);
             context.Instance.Complete(context.Domain, context.CallerMode == ExecMode.Sync, subItemData,
-                carriedHeaders: carriedHeaders);
+                carriedHeaders: carriedHeaders, publishCleanup: publishCleanup);
         }
     }
 }

@@ -105,6 +105,8 @@ internal static class TransitionSettlement
         // `flipped` is the status half of the trigger: an episode that ends in the state it started
         // in still has to tell the ancestors it is no longer Busy, or the projection the accept
         // stamped on the way down never clears and a long-polling client waits on a finished chain.
+        // A Completed rest point (finish, cancel, exit) consumes the pending change and raises nothing:
+        // HandleFinishStep already deferred the terminal event that carries it.
         if (ShouldPublishSubState(context, hasOpenSubFlow, chainSettled) &&
             context.Instance.PublishPendingSubStateChange(statusChanged: flipped))
         {

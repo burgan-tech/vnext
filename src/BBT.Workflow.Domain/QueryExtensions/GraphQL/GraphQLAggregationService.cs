@@ -393,9 +393,9 @@ public static class GraphQLAggregationService
         if (path.StartsWith("attributes.", StringComparison.OrdinalIgnoreCase)) path = path[11..].Trim();
 
         // groupBy keys are returned to the caller unfiltered and aggregates over ciphertext are meaningless.
-        if (context?.IsEncryptedOrAncestor(path) == true)
+        if (context?.IsProtectedOrAncestor(path) == true)
             throw new BBT.Workflow.ExceptionHandling.SchemaFilterValidationException(
-                $"Field '{path}' is encrypted (x-encryption type 'encrypt') and cannot be grouped or aggregated.");
+                $"Field '{path}' holds or contains a protected value (x-encryption 'encrypt', or x-masking / x-encryption inside array items) and cannot be grouped or aggregated.");
 
         // Same reason for a path the caller's roles do not open (x-roles) or that it reads masked (x-masking):
         // a group key and a min/max ARE the stored value, and count/sum/avg over it are statistics of it.

@@ -65,6 +65,9 @@ public sealed class JobTimeoutRecoveryService(
                 boundaryLevel: "Job");
 
             instance.AddIncident(incident);
+            // The cleanup event stays unconditional here: recovery holds no status lock (the
+            // lock-conflict branch runs exactly while another holder may still be running a hop that
+            // arms job rows after any probe), and no definition is loaded on this path.
             instance.Fault(args.Domain,
                 subItemData: await subItemDataResolver.ResolveOrStoredAsync(instance, cancellationToken));
 

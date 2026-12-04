@@ -310,7 +310,8 @@ callerHash = h(roles | actor identity | culture | version)   # extensions delibe
   path answering 304 to a client holding a pre-masking ETag — with its unmasked body. The masking
   switch is part of the generation for the same reason: it changes what a body means without a data
   write. (`hash` is applied on write, so its digest is data and needs no generation segment.) `v3` retired every entry written before
-  `x-encryption.type: encrypt` (those bodies served `persisted`/`transport` fields in clear). See
+  `x-encryption.type: encrypt` (those bodies served `persisted`/`transport` fields in clear); `v4` every entry
+  written before `x-roles` / `x-masking` inside array `items` took effect (vnext#1261). See
   [Field Masking and Encryption](../domain/field-masking.md).
 - **A row carrying `encrypt` tokens is never cached.** An allow-listed caller's body holds the plaintext (Redis
   would keep it at rest), and a body built while a secret was unavailable holds tokens that must not outlive that.

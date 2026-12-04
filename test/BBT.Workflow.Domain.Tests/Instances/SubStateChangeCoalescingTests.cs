@@ -233,4 +233,141 @@ public class SubStateChangeCoalescingTests : DomainTestBase<DomainEntryPoint>
         var sequences = SubStateEvents(instance).Select(e => e.NotificationSeq).ToArray();
         sequences.ShouldBe([1L, 2L]);
     }
+
+    // ─── terminal Completed rest points: the terminal event owns them ────────
+
+    private static State Finish(string key = "done") => StateFactory.CreateDefault(key, StateType.Finish, StateSubType.Success);
+
+    private static T[] EventsOf<T>(Instance instance) =>
+        instance.GetDomainEvents().Select(e => e.Event).OfType<T>().ToArray();
+
+    /// <summary>
+    /// A finish state: <c>HandleFinishStep</c> calls <see cref="Instance.Complete"/> before the
+    /// settlement flushes the episode. The notification would carry the child's terminal Completed
+    /// status, which no receiver ever applied; only <c>sub:completed</c> is raised.
+    /// </summary>
+    [Fact]
+    public void AFinishStateRestPoint_RaisesNoSubStateEvent_ButStillTheCompletionEvent()
+    {
+        var instance = CreateSubFlow();
+        instance.ChangeState(S("b"));
+        instance.PublishPendingSubStateChange();
+        instance.ClearDomainEvents();
+
+        instance.ChangeState(Finish());
+        instance.Complete("child-domain");
+
+        instance.PublishPendingSubStateChange().ShouldBeFalse();
+
+        SubStateEvents(instance).ShouldBeEmpty();
+        EventsOf<InstanceSubCompletedEvent>(instance).ShouldHaveSingleItem().CompletedState.ShouldBe("done");
+        instance.SubStateNotificationSeq.ShouldBe(1L);
+    }
+
+    /// <summary>
+    /// <c>exit</c> ends in a finish state through <see cref="Instance.Complete"/> as well — the same
+    /// rest point as a finish state, reached from the well-known transition. Pinned separately so the
+    /// exit path stays covered even if the two diverge.
+    /// </summary>
+    [Fact]
+    public void AnExitRestPoint_RaisesNoSubStateEvent_ButStillTheCompletionEvent()
+    {
+        var instance = CreateSubFlow();
+        instance.Busy();
+        instance.ClearDomainEvents();
+
+        instance.ChangeState(Finish("exited"));
+        instance.Complete("child-domain", sync: true);
+
+        instance.PublishPendingSubStateChange(statusChanged: true).ShouldBeFalse();
+
+        SubStateEvents(instance).ShouldBeEmpty();
+        EventsOf<InstanceSubCompletedEvent>(instance).ShouldHaveSingleItem().CompletedState.ShouldBe("exited");
+    }
+
+    /// <summary>A cancel writes Completed too; only <c>sub:canceled</c> is raised.</summary>
+    [Fact]
+    public void ACancelRestPoint_RaisesNoSubStateEvent_ButStillTheCancelEvent()
+    {
+        var instance = CreateSubFlow();
+        instance.ChangeState(S("b"));
+        instance.PublishPendingSubStateChange();
+        instance.ClearDomainEvents();
+
+        instance.ChangeState(StateFactory.CreateDefault("canceled", StateType.Finish, StateSubType.Cancelled));
+        instance.Cancel("child-domain");
+
+        instance.PublishPendingSubStateChange(statusChanged: true).ShouldBeFalse();
+
+        SubStateEvents(instance).ShouldBeEmpty();
+        EventsOf<InstanceSubCanceledEvent>(instance).ShouldHaveSingleItem().CanceledState.ShouldBe("canceled");
+        instance.SubStateNotificationSeq.ShouldBe(1L);
+    }
+
+    /// <summary>
+    /// A child whose start transition lands directly in a finish state. Its creation flush still
+    /// publishes the initial state (the parent's first notification, sequence 1); the start hop's
+    /// rest point publishes nothing more, and the counter stays at 1.
+    /// </summary>
+    [Fact]
+    public void AStartTransitionIntoAFinishState_PublishesOnlyTheCreationNotification()
+    {
+        var instance = CreateSubFlow();
+        var initial = StateFactory.CreateDefault("start", StateType.Initial);
+
+        // InstanceCommandAppService.CreateAndPrepareInstanceAsync
+        instance.ChangeState(initial);
+        instance.PublishPendingSubStateChange().ShouldBeTrue();
+        instance.Busy();
+
+        // The start hop: ChangeStateStep → HandleFinishStep → TransitionSettlement.
+        instance.ChangeState(Finish());
+        instance.Complete("child-domain");
+        instance.PublishPendingSubStateChange(statusChanged: true).ShouldBeFalse();
+
+        var only = SubStateEvents(instance).ShouldHaveSingleItem();
+        only.NewState.ShouldBe("start");
+        only.NewStatus.ShouldBe(InstanceStatus.Active.Code);
+        only.NotificationSeq.ShouldBe(1L);
+        instance.SubStateNotificationSeq.ShouldBe(1L);
+        EventsOf<InstanceSubCompletedEvent>(instance).ShouldHaveSingleItem();
+    }
+
+    /// <summary>
+    /// Non-terminal rest points are unchanged: one event per episode, carrying the status at rest.
+    /// </summary>
+    [Fact]
+    public void ANonTerminalRestPoint_StillPublishesExactlyOnce()
+    {
+        var instance = CreateSubFlow();
+        instance.Busy();
+
+        instance.ChangeState(S("b"));
+        instance.ChangeState(StateFactory.CreateDefault("hold", StateType.Intermediate, StateSubType.Busy));
+        instance.PublishPendingSubStateChange().ShouldBeTrue();
+        instance.PublishPendingSubStateChange(statusChanged: true).ShouldBeTrue();
+
+        var events = SubStateEvents(instance);
+        events.Length.ShouldBe(2);
+        events[0].NewState.ShouldBe("hold");
+        events[0].NewStatus.ShouldBe(InstanceStatus.Busy.Code);
+        events.Select(e => e.NotificationSeq).ShouldBe([1L, 2L]);
+    }
+
+    /// <summary>A SubProcess child never published this notification, terminal or not.</summary>
+    [Fact]
+    public void ASubProcessChild_NeverPublishes()
+    {
+        var instance = CreateSubFlow();
+        instance.ExtraProperties[DomainConsts.MetaDataKeys.FlowType] = WorkflowType.SubProcess.Code;
+
+        instance.ChangeState(S("b"));
+        instance.PublishPendingSubStateChange(statusChanged: true).ShouldBeFalse();
+        instance.ChangeState(Finish());
+        instance.Complete("child-domain");
+        instance.PublishPendingSubStateChange(statusChanged: true).ShouldBeFalse();
+
+        SubStateEvents(instance).ShouldBeEmpty();
+        EventsOf<InstanceSubCompletedEvent>(instance).ShouldHaveSingleItem();
+    }
 }

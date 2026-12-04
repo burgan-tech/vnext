@@ -1,4 +1,10 @@
 {
+  "0.0.108": {
+    "array-item-field-protection": "734462f2d0bf04e760dd9dbaa5b14427a6c048cce7331b912bbadd0ac385cc05",
+    "migration-inline-fk-schema": "e7519eccc0988d147ad825256dc3aaba5a4b5576c2ba04aa122a61f1b0fccead",
+    "native-redis-system-cache-lock": "6775583a8feb2f484ae5e245c4ac45db441c47b51d1da776317d4c100a29d4f6",
+    "state-fn-stale-interaction-after-ack-resume": "9a36a6ef0101c65820b7221419e6c4ba2abdbe993144b34dbf363494b500ac7c"
+  },
   "0.0.107": {
     "ai-agent-state": "6472d63425e43dcf42a3c62b3abbebd3ac150aae9e115a216762a7d7cca1bd45",
     "client-disconnect-run-cancellation": "fe533eafe8f7121684415ff911cbd13f3fbc4d1977812367ad95e4121207e737",

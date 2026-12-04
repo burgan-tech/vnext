@@ -22,6 +22,63 @@ and nothing else looks at it. A property carries at most one transform: `x-maski
 `x-encryption` is rejected at publish. The ordering is structural in the writer (`InstanceDataRoleFilter.Apply`):
 a pruned path is skipped before its value is read.
 
+## Inside array items
+
+Since [vnext#1261](https://github.com/burgan-tech/vnext/issues/1261), `x-roles`, `x-masking` and `x-encryption` declared
+on a property inside an array's `items` protect that field in **every element**, at any depth: arrays of objects, arrays
+inside element objects, arrays of arrays, and a scalar `items` schema.
+
+| Declaration | Rule key | Effect |
+|---|---|---|
+| `documents.items.properties.addedBy` with `x-roles` | `documents.addedBy` | removed from every element the caller may not see |
+| `documents.items.properties.pages.items.properties.reviewer` with `x-roles` | `documents.pages.reviewer` | the same, one level deeper |
+| `grid.items.items.properties.secret` (array of arrays) with `x-roles` | `grid.secret` | the same |
+| `phones.items` (`type: "string"`) with `x-masking` | `phones` | every element masked |
+| `documents.items.properties.ssn` with `x-encryption: encrypt` | `documents.ssn` | every element sealed as its own token |
+| `codes.items` (`type: "string"`) with `x-encryption: hash` | `codes` | every element stored as its digest |
+| `x-roles` on the array property `accounts` itself | `accounts` | the whole array hidden (unchanged) |
+
+- An array adds no segment: a rule key never holds an element position. List queries refuse a position as a field
+  name (a segment must start with a letter); the list-query guard and row security also read one under its rule key
+  (`ExposurePath`: `documents.0.ssn` and `documents[0].ssn` are `documents.ssn`).
+- Grants are evaluated once per path, never per element: `x-roles` removes a **field** from every element, it never
+  drops elements, and a `$.context` grant cannot vary by element.
+- `encrypt` inside items: every element gets its own token, keyed by its **concrete path** (`documents[0].ssn`,
+  `grid[1][0].cell`, `codes[2]`) in the opened view, the carry-forward and `context.Instance.DecryptAsync(path)`. The
+  cipher binds the **binding path** (`documents[].ssn`): a token survives a reorder, insert or delete within its array and
+  never opens in another field. Only numeric positions become `[]`; outside every array the cipher binds the concrete path
+  as it is (a property named `a[b]` included), so tokens sealed before stay valid. Below an array a property whose own
+  name ends in a numeric position (`x[0]`) binds like an element (`x[]`) — accepted: only two such encrypted properties of one element could swap tokens. An unchanged element keeps its token by position, never by value — equal plaintexts in two elements get two
+  tokens. The funnel never seals a string that already is a token (`Instance:100040`).
+- `hash` inside items: every element is replaced by its digest on write.
+- An echo inside an array: a merge replaces an array whole, so a body or a mapping that edits one element sends the others'
+  tokens and digests back, possibly at shifted positions. A reserved value is an echo when the head stores it under the
+  same rule key. A request may send each stored value at most as often as it is stored there (400 `Instance:100041`
+  otherwise, before admission); a mapping is not capped (it runs on the stored form and could copy the plaintext anyway).
+  A digest at a hash rule key inside an array must be such an echo, so none can be planted.
+- An item-level `x-roles` that is not an array, or has any entry that does not parse, hides the field from everyone
+  (`deny $Everyone`): item grants were never validated at publish before this release, and dropping one bad entry
+  would turn an allow-list into a blacklist. Root and nested-object grants keep the lenient read.
+
+**Write guard.** A merge replaces an array whole, where an object is merged member by member. A caller that is shown an
+element without a field, or with it masked, and sends the array back would erase that field, or store the mask, in
+every element. So a request whose body writes such an array is refused with **400 `Instance:100056`** before
+admission, whatever the array holds; the message names the array, never the hidden fields.
+- Scope is the master-schema preview's: a Manual hop with a body and no data mapping, not relayed to an active SubFlow,
+  on an existing instance. A transition with a mapping reads the stored data unfiltered (`context.Instance.Data`) and
+  can append to or edit the array without loss — that is the way for a caller that reads the elements incompletely.
+- `x-encryption` rules inside items do not trigger it (a token or digest sent back is written as the stored value);
+  the array's own `x-roles` does not either — `x-roles` does not govern writes of a whole field, here as anywhere.
+- It costs a role resolution only when the body carries an array with a guarded or masked path inside its items.
+- Not covered: a Get* task that reads an instance as its caller and writes the result back through a mapping
+  (known issue `item-field-protection-getstar-writeback`).
+
+**Queries.** A filter, sort, groupBy or aggregation on an `x-masking` / `x-encryption` path inside items, or on any
+ancestor of one (the array itself: `includes` matches part of an element), is refused (400 `Validation:900010`)
+whatever `EnforceMasterSchemaFiltering` says, and publish refuses `x-filterOperators`, `x-sortable` and `x-indexed` on
+such an ancestor. An item-level `x-roles` path can still be probed with `includes`, like every `x-roles` path
+(known issue `list-filter-probes-guarded-fields`).
+
 ## Where the read-side controls apply — and where they do not
 
 | Surface | `x-roles` | `x-masking` | `encrypt` | `hash` |
@@ -252,7 +309,9 @@ Funnel order: open the head → sanitize the request → merge → **hash** `has
 **encrypt** `encrypt` paths → persist.
 
 - A request may not introduce a string starting with `ENCRYPTED:AES256:` or `HASHED:` (400 `Instance:100041`),
-  except the very value already stored at the same path (an echoed token becomes a no-op, an echoed digest stays).
+  except a value already stored under the same rule key — the very value at that path, or inside an array the value of
+  another element of that field, at most as often as it is stored (an echoed token becomes a no-op, an echoed digest
+  stays).
   Checked in request validation (`TransitionValidationService.ValidateSchemaAsync`), before admission, so a refusal
   never faults the instance. The funnel repeats it for values a mapping produces, with one difference: there
   `HASHED:` is reserved only on the schema's hash paths. The engine sees digests, so a script copying a hashed field
@@ -361,7 +420,9 @@ baseline `baselines/2026-09-30-field-encryption.md`).
 The schema component's `attributes.type` is not checked; the keywords take effect wherever the schema is
 referenced as `workflow.schema`. A declaration is rejected when it:
 
-- is not reachable through nested `properties` (under `items`, `$defs`, combinators or conditionals);
+- is not reachable through nested `properties` and object-form `items` (under `$defs`/`$ref`, combinators,
+  conditionals, `additionalProperties`, `patternProperties`, `prefixItems` or a tuple `items`);
+- sits inside array items below an ancestor that declares `x-filterOperators`, `x-sortable` or `x-indexed`;
 - sits on a property that does not declare `type: "string"` (optionally with `"null"`);
 - uses an unknown operator/type/key or the other operator's parameters;
 - lists a `deny` grant or a malformed dynamic role (`roles` on `hash` is rejected outright);
@@ -369,9 +430,16 @@ referenced as `workflow.schema`. A declaration is rejected when it:
 - is a `hash` with `pattern`/`format`/`minLength`/`maxLength`/`enum`/`const`;
 - declares `hash`/`encrypt` on a host with `SchemaEncryption:EncryptWrites=false` (`SchemaComponentValidator`).
 
+`x-roles` follows the same placement rule since vnext#1261, as a publish **warning** (logged, the publish succeeds):
+such a declaration always published and was silently ignored, so refusing it now would break schemas that publish
+today. Reported: `x-roles` where the runtime never reads it (the list above), on an `items` schema itself (declare it on
+the array property), a non-array value, two declarations on one rule key. A grant inside `x-roles` that does not parse is
+an error wherever the walk reaches it, items included.
+
 ## Cache and ETag
 
-The data-function cache generation is `v3` (+ `-nomask`), in the key **and** the ETag material. A row that
+The data-function cache generation is `v4` (+ `-nomask`), in the key **and** the ETag material (`v4`: bodies cached
+before item-level `x-roles` / `x-masking` took effect served those fields in clear). A row that
 carries `encrypt` tokens is never cached — an allow-listed caller's body holds plaintext. **Known gap**:
 re-publishing a schema at the same version changes nothing the ETag is built from; bump the schema version when
 you change these keywords.
@@ -433,7 +501,15 @@ The implementation rules the developer quick-reference card points at, kept here
   (`SerializeReadCredential`); same-domain the executor reads under `ICurrentUser.Change(...)` from it (`ReadAs`), ALWAYS
   — `ChangeFromHeaders` is a no-op for an empty set and `ICurrentUser` (AsyncLocal) wins over headers. `SystemRead` is
   deleted.
-- Data-function cache generation (`v3` + `-nomask`) is in the key AND the ETag; rows carrying tokens are never cached.
+- Data-function cache generation (`v4` + `-nomask`) is in the key AND the ETag; rows carrying tokens are never cached.
+- **Inside array `items` the rule key is the array's path plus the field — no position, any depth** (`SchemaRolesParser`,
+  `ExposurePath`). Every consumer of rule keys (read filter, file reads, list-query guard, row security) must accept that
+  form; never key a rule with a position. Tokens are keyed by the **concrete** path (`InstanceDataPath`,
+  `documents[0].ssn`) and the cipher binds the **binding** path (`documents[].ssn`) below an array and the concrete path
+  itself outside every array; every protector walker carries both forms and seal and open must agree
+  (`FieldEncryptionArrayItemsTests`, incl. a token built the pre-#1261 way). The write guard (`SchemaExposurePlan.ObscuresElementsOf`, 400
+  `Instance:100056`) is part of the contract: element pruning and wholesale array merge must not combine into silent
+  erasure.
 - **`InstanceData.Data` IS the column as stored** — tokens included — on the live aggregate, on a script snapshot and
   after a reload. There is no plaintext view on the entity and no materialization interceptor; nothing decrypts a row in
   place. Decryption happens only where it is asked for, through `IInstanceDataProtector.UnprotectAsync` (async only):

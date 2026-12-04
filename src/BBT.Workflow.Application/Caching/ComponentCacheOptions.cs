@@ -28,8 +28,10 @@ namespace BBT.Workflow.Caching;
 /// unreachable at once — including request spellings no publish could have enumerated, such as the
 /// leading-zero package-version aliases accepted by
 /// <see cref="Instances.InstanceDataVersionComparer.FindBestMatch"/>. Because invalidation is complete,
-/// <see cref="ResolutionTtlSeconds"/> is garbage collection rather than a correctness backstop, and
-/// there is no recurring database load to keep resolutions fresh.
+/// <see cref="ResolutionTtlSeconds"/> is garbage collection rather than a correctness backstop. The
+/// recurring database load that remains is one version-list read per component each time its token
+/// expires (<see cref="GenerationTtlSeconds"/>) and one body read each time a body expires
+/// (<see cref="FullVersionTtlSeconds"/>).
 /// <para>
 /// Determinism is unaffected by any of this: a running instance is pinned to its
 /// <c>Instance.FlowVersion</c>, which is a full version, so it reads an immutable body. Only component
@@ -45,35 +47,45 @@ public sealed class ComponentCacheOptions
     public const string SectionName = "ComponentCache";
 
     /// <summary>
-    /// Gets or sets the TTL in seconds for immutable full-version bodies. Default is 1800.
-    /// Purely a memory bound — the content behind a full version never changes.
+    /// Gets or sets the TTL in seconds for immutable full-version bodies. Default is 7200.
+    /// A memory bound — the content behind a full version does not change — and the interval at which
+    /// each body is re-read from the database.
     /// </summary>
+    /// <remarks>
+    /// The one case where it bounds staleness is a forced re-publish of an <b>unchanged version
+    /// number</b>: the publishing pod overwrites the shared entry, but a body another pod already holds
+    /// in process is served until it expires. Publish a new version instead of relying on this bound.
+    /// </remarks>
     [Range(60, 86400)]
-    public int FullVersionTtlSeconds { get; set; } = 1800;
+    public int FullVersionTtlSeconds { get; set; } = 7200;
 
     /// <summary>
-    /// Gets or sets the TTL in seconds for a component's generation token. Default is 3600.
+    /// Gets or sets the TTL in seconds for a component's generation token. Default is 21600.
     /// </summary>
     /// <remarks>
     /// Any token value is valid; only its <i>change</i> on publish carries meaning. This TTL exists
     /// solely as a last-resort backstop for the one failure mode that can reintroduce staleness: a
     /// publish whose token write fails after the body was written. Expiry forces a fresh token, which
     /// re-resolves everything. Lowering it buys a tighter staleness ceiling at the cost of one
-    /// version-list load per component per interval.
+    /// version-list load per component per interval — the token expires on a fixed schedule, publish
+    /// or not, and every resolution entry keyed under it dies with it. The default was 3600 until that
+    /// recurring load was measured as a steady database cost around the clock on idle components.
     /// </remarks>
     [Range(60, 86400)]
-    public int GenerationTtlSeconds { get; set; } = 3600;
+    public int GenerationTtlSeconds { get; set; } = 21600;
 
     /// <summary>
-    /// Gets or sets the TTL in seconds for resolution entries. Default is 3600.
+    /// Gets or sets the TTL in seconds for resolution entries. Default is 21600.
     /// </summary>
     /// <remarks>
     /// This is garbage collection, not correctness: a generation bump already makes stale entries
     /// unreachable, and this bound just stops orphaned entries from older generations occupying memory
     /// indefinitely. It is safe to raise; raising it does not extend how long stale data can be served.
+    /// An entry is unreachable once its generation token expires, so a value above
+    /// <see cref="GenerationTtlSeconds"/> keeps nothing alive longer; the two defaults move together.
     /// </remarks>
     [Range(60, 86400)]
-    public int ResolutionTtlSeconds { get; set; } = 3600;
+    public int ResolutionTtlSeconds { get; set; } = 21600;
 
     /// <summary>
     /// Gets or sets the TTL in seconds for negative (no matching version) resolution entries.

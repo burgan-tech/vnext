@@ -531,6 +531,36 @@
       "description": "A child in another domain settles its parent through one post-commit relay call to the parent domain's complete endpoint. That call has no durable backup: the child domain's Inbox drops a completion whose parent lives elsewhere. This was already true for any failed relay. With the sub-endpoint gate in Enforce on complete, a relay without a valid runtime-caller token (child domain not yet signing, a different key ring, or a clock outside MaxClockSkewSeconds) is refused with 403 Authorization:110001, and the parent waits with no automatic recovery. A durable retry is a separate issue (council condition C-5).",
       "workaround": "Keep CompleteMode=Observe until every domain hosting the flow's children signs, and enforce complete last. To recover a parked parent, fix the key ring, then re-post the completion from the child domain's outbox row (instance.sub.completed) to the parent's complete endpoint as an operator role admitted by Workflow:SubEndpointGate:Grants (docs/runtime/sub-endpoint-gate.md, Failure modes).",
       "fixedIn": null
+    },
+    {
+      "id": "item-field-protection-getstar-writeback",
+      "affectedVersions": ">=0.0.108",
+      "severity": "low",
+      "component": "runtime",
+      "path": "GetInstance / GetInstances / GetInstanceData task → mapping → instance data",
+      "title": "A Get* task reads an instance as its credential, so a protected field inside array items comes back pruned or masked; a mapping that writes that array back stores it without the field (or with the mask) in every element. The write guard (Instance:100056) covers client bodies only.",
+      "workaround": "In a mapping, edit arrays from context.Instance.Data (unfiltered) rather than from a Get* task's result, or read with a credential that sees every element field.",
+      "fixedIn": null
+    },
+    {
+      "id": "item-field-protection-rollout-floor",
+      "affectedVersions": ">=0.0.108",
+      "severity": "medium",
+      "component": "runtime",
+      "path": "schema.properties[].items.properties[].x-roles | x-masking | x-encryption",
+      "title": "A runtime older than this release ignores x-roles and x-masking inside array items and cannot open or keep array tokens: during a rolling upgrade, and after a binary downgrade, old pods serve those fields in clear, refuse a client that sends array tokens back, and fault a SubFlow parent whose child holds array tokens",
+      "workaround": "Publish schemas that rely on item-level protection only after every orchestration pod runs this release; before a binary downgrade, re-publish without item-level masking, and roll back encryption with SchemaEncryption__EncryptWrites=false rather than a binary downgrade.",
+      "fixedIn": null
+    },
+    {
+      "id": "item-field-encryption-token-move",
+      "affectedVersions": ">=0.0.108",
+      "severity": "low",
+      "component": "runtime",
+      "path": "AesGcmFieldCipher binding path documents[].ssn",
+      "title": "An array element's x-encryption token is bound to its field (documents[].ssn), not to its position, so it can be moved to another element of the same array field: a client within the per-value count of the stored form, a mapping or a database writer without limit. No plaintext is revealed.",
+      "workaround": "Accepted: position binding would break every reorder, insert and delete of the array. Extends field-encryption-same-instance-token-swap.",
+      "fixedIn": null
     }
   ]
 }

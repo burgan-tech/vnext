@@ -644,7 +644,7 @@ public sealed class InstanceQueryAppService(
             if (schemaResult.IsSuccess)
             {
                 schemaContext = SchemaFilterMetadataResolver.Resolve(schemaResult.Value!.Schema);
-                exposure = SchemaRolesParser.ParseExposure(schemaResult.Value!.Schema);
+                exposure = SchemaRolesParser.ExposureOf(schemaResult.Value);
             }
         }
 
@@ -653,12 +653,8 @@ public sealed class InstanceQueryAppService(
             var ready = !schemaContext.Fields.Values.Any(f => f.Indexed)
                 ? new HashSet<string>()
                 : await attributeIndexCatalog.GetReadyAsync(currentSchema.Name ?? workflow, ct);
-            schemaContext = new SchemaFilterContext(schemaContext.Fields)
-            {
-                EnforceFiltering = instanceFilteringOptions.Value.EnforceMasterSchemaFiltering,
-                ReadyIndexes = ready,
-                EncryptedPaths = exposure.EncryptPaths
-            };
+            schemaContext = schemaContext.ForListQuery(
+                exposure, instanceFilteringOptions.Value.EnforceMasterSchemaFiltering, ready);
         }
 
         return (schemaContext, exposure);

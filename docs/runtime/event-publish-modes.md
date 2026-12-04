@@ -31,7 +31,7 @@ outbox; it no longer knows about hooks, `EventHookMode`, or per-event dispatch.
 |---|---|
 | `InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`, `InstanceSubCanceledEvent` | Outbox + PostCommitRelay (the three share terminal-settlement semantics; each has its own relay class over a common base) |
 | `InstanceSubStateChangedEvent` | Outbox + PostCommitRelay (receiver guard = the per-sub-item lock plus the monotonic `SubFlowStateChangedAt` stamp in `SubflowStateService`) |
-| `InstanceCanceledEvent`, `InstanceCompletedCleanupEvent`, `InstanceFaultedCleanupEvent`, `ChildSubflow*`, `TransitionContinuationRequested` | Pure Outbox |
+| `InstanceCanceledEvent`, `InstanceCompletedCleanupEvent`, `InstanceFaultedCleanupEvent`, `ChildSubflow*`, `TransitionContinuationRequested` | Pure Outbox (the two cleanup events are raised only when the cleanup can have work — [Terminal cleanup events are conditional](#terminal-cleanup-events-are-conditional)) |
 
 **The DI registration is the opt-in — there is no marker interface and no central switch.** Adding
 the relay mode to a new event is one relay class plus one
@@ -100,27 +100,36 @@ hop, waking long-pollers for states they could not use (`EffectiveState` and
 **The value is unchanged, only the count:** the old burst's last event carried the final
 `CurrentState`, and so does the single coalesced event.
 
-Rest points that publish: became Active, reached a finish state, or deliberately rests Busy — a
-parked auto-gate (`BusyParked`) or a Busy-subtype state. Two exclusions: an **open SubFlow
+Rest points that publish: became Active, or deliberately rests Busy — a parked auto-gate
+(`BusyParked`) or a Busy-subtype state. A finish state (complete, cancel, exit) publishes nothing —
+see the terminal paragraph below. Two exclusions: an **open SubFlow
 correlation** (the parent is Busy for the child's lifetime and the state the client observes is the
 child's, so the parent's own move into the SubFlow state is superseded by the child's notification
 travelling up) and **Faulted** (`InstanceSubFaultedEvent` already carries the faulted state upward;
 this channel reports progression, not failure).
 
-A notification reporting the child's terminal **`Completed`** status (finish state, cancel or exit) is
-still published — the outbox keeps it as a fact for `instance.sub.*` subscribers — but it is **not
-applied**: the relay declines it (`skipped`, reason `terminal_superseded`) and `SubflowStateService`
-drops it on either delivery path before any read or lock. The terminal event raised in the same
-commit owns that transition. `HandleFinishStep` (100) defers it before `TransitionSettlement` adds
-the state change, the dispatcher relays in order, and its settlement records the child's final state
-on the correlation, closes it and re-derives the parent's projection — moving every parent
-fingerprint member the long-poll ETag reads. So the state change only ever arrived after that, to an
-already-closed correlation (`Correlation not found`, no write), or — when the terminal relay failed
-or the backup won the race — projected a finished child onto a parent about to resume, and on a
-nested chain carried it to the grandparent, which the terminal settlement never corrects upward.
-SubProcess children are unaffected: `PublishPendingSubStateChange` never publishes for them
-(`IsSubFlow`). A notification without `NewStatus` (a publisher that predates the field) keeps the
-old handling.
+A notification that would report the child's terminal **`Completed`** status (finish state, cancel
+or exit — `Instance.Complete` and `Instance.Cancel` both write `Completed`) is **not raised**: no
+outbox row, no broker hop, no `NotificationSeq` number (`Instance.PublishSubStateChangedEvent`). The
+terminal event raised in the same commit (`sub:completed` / `sub:canceled`) owns that transition.
+`HandleFinishStep` (100) defers it, and its settlement records the child's final state on the
+correlation, closes it and re-derives the parent's projection — moving every parent fingerprint
+member the long-poll ETag reads. The state change, when it was still published, was never applied:
+it only ever arrived after that, to an already-closed correlation (`Correlation not found`, no
+write), or — when the terminal relay failed or the backup won the race — projected a finished child
+onto a parent about to resume, and on a nested chain carried it to the grandparent, which the
+terminal settlement never corrects upward. Each one cost an outbox insert, an outbox-worker round, a
+broker hop, four Inbox DB commands and a forward that did nothing.
+
+The **receiver-side guards stay** (`SubStateTerminalStatus`): during a rolling deploy an older
+publisher, or an outbox row committed before the change, still delivers such a notification, and
+the relay declines it (`skipped`, reason `terminal_superseded`) while `SubflowStateService` drops it
+on either delivery path before any read or lock. A child whose start transition lands directly in a
+finish state publishes only its creation notification (sequence 1); the start response's
+`SubStateSnapshot` then reports the finished child, and `SubflowStarter` leaves that `Completed`
+status to the terminal event too. SubProcess children are unaffected: `PublishPendingSubStateChange`
+never publishes for them (`IsSubFlow`). A notification without `NewStatus` (a publisher that predates
+the field) keeps the old handling.
 
 Instance **creation** flushes explicitly: it pre-positions the instance into its initial state and
 commits in a unit of work that has no settlement. That is load-bearing when a child's start
@@ -263,6 +272,80 @@ The relay and the outbox/Inbox pipeline are deliberately independent along four 
 4. **Resource independence** — the relay does not mark or suppress the outbox row. The event stays
    published as a fact (so future domain event-triggers on `instance.sub.*` topics keep working);
    the duplicate delivery costs one guard probe, nothing more.
+
+## Terminal cleanup events are conditional
+
+`InstanceCompletedCleanupEvent` and `InstanceFaultedCleanupEvent` drive `POST …/instances/{id}/cancel-cleanup`
+(`InstanceCancellationService`), which releases the instance's tracked resource locks and cancels its
+active `InstanceJobs`. For most instances there is neither, and the whole chain — an outbox row, the
+broker, four Inbox commands, the Dapr call and a detailed instance load — ended with nothing to do; in
+nonprod these two events were 73–99 % of all outbox traffic. They are now raised only when the cleanup
+can have work. **Conservative by contract: anything not proven empty keeps the event.**
+
+`ITerminalCleanupDecider` answers before `Instance.Complete` (`HandleFinishStep`) and before
+`Instance.Fault` on the paths listed under [Which fault paths decide](#which-fault-paths-decide). It keeps
+the event when any of these holds, checked cheapest first:
+
+| Reason | Why the event is still needed |
+|---|---|
+| The instance tracks resource locks | On a fault nothing releases them in-request; on a completion `HandleFinishStep` releases them best-effort and the event is the retry. On a fault the reloaded copy's locks count too. |
+| A flow timeout is in force (definition, parent override, or a malformed override) — **unless this instance's own flow-timeout job is the one executing** | The start request arms the timeout job only **after** the start transition ran, so a start that finishes or faults in its first hop (or whose async start job, or a fast timer, settles before the request tail arms it) has no row yet. When the hop runs inside the instance's own `flow.timeout` job (`RunningJobScope` decodes to `JobType.Timeout` for this instance id), that arm is already behind it and runs once per instance, so the rule steps aside and the probe below decides. |
+| The completing state has state notifications | `TransitionSettlement` arms them after `HandleFinishStep`. |
+| Another active `InstanceJobs` row exists | One `EXISTS` on the active-job index, in the hop's own unit of work (job inserts use `autoSave`, so this hop's rows are visible). The job executing right now is excluded: its handler closes its own row, and `RunningJobScope` names it. |
+| The probe failed | E.g. the failed hop's transaction is already aborted — the event is raised as before. |
+
+Why the flow-timeout rule is not narrowed further: proving "the arm has already happened" from any
+other hop needs either a lookup of the timeout row in any status — `InstanceJobs` has only the partial
+`IsActive = true` index on `InstanceId`, so that is a scan without a migration — or a serialization
+between the start request's arm and the terminal hop's probe (the arm holds no instance lock and runs
+concurrently with the start job, a timer or any other hop that can reach a terminal state). Without one of those, the rule stays.
+
+It was measured before deciding not to pay for either (nonprod Elastic APM, 24 h to 2026-12-02, every
+`vnext-*-app` service): about 3 750 `Instance.Timeout.Schedule` spans against about 191 000
+`cancel-cleanup` calls, so instances with an armed flow timeout are roughly 2 % of the cleanup traffic,
+and 140 of them ended through their own timeout job (already covered above). Most of the rest still
+hold an armed timeout job when they finish, so their cleanup event has work to do. Reopen with a
+count of `TerminalCleanupReason.FlowTimeout` decisions from production once the conditional event is
+deployed; production volume was not measured, and a runtime older than the span would under-count.
+
+Scope and compatibility:
+
+- **Contracts, topics, Inbox handlers and `cancel-cleanup` are unchanged.** A message already in flight
+  is handled exactly as before; a skipped event is simply never written.
+- `InstanceCanceledEvent` is not affected.
+- The pipeline's fault decision runs on the **failed hop's** unit of work, before the fault's own
+  `RequiresNew` scope: that hop's uncommitted job rows are visible only there, and the outer unit of work
+  commits after the fault.
+- Parent/child events (`InstanceSubCompletedEvent`, `InstanceSubFaultedEvent`,
+  `ChildSubflowFaultRequestedEvent`) are raised exactly as before.
+- A skipped decision logs `TerminalCleanupEventNotNeeded` (20524, Debug); a failed probe logs
+  `TerminalCleanupProbeFailed` (20525, Warning).
+
+Residual risk: if the handler of the job executing now dies before its `finally`, its own row stays
+active on a terminal instance — before, a late cleanup could have closed it (any OTHER stale row still
+keeps the event). The row then shows up only in the active-job monitor listings. A flow-timeout decision reads the definition the hop ran with; a hot republish of
+the same version that removes `timeout` in the few milliseconds between a start's first hop and its
+timeout arm would leave that one armed timeout to fire into a completed instance, where its handler is
+a no-op. A flow timeout whose deadline elapses before the start request's arm has committed its
+`InstanceJobs` row can fire first; its hop then decides without the timeout rule, and the row the arm
+inserts afterwards stays active (no scheduler entry behind it) — again visible only in the monitor
+listings.
+
+### Which fault paths decide
+
+| `Instance.Fault` caller | Decides? | Why |
+|---|---|---|
+| `TransitionPipeline` fault path | yes | Failed hop's unit of work; the reloaded copy's locks also keep the event. |
+| `SubflowFaultService` — child fault resolved to abort, no boundary transition | yes | Parent and its definition are loaded in the settlement's unit of work; the probe reads that unit of work. |
+| `SubflowCompletionService` — output mapping failed permanently | yes | Same as above. |
+| `PostCommitParentMutationService.FaultAsync` | yes | Fresh reload under the instance status lock, after the originating hop committed (its job rows are visible); the definition rides the snapshot. The job executing now (the parent's own job on an async chain) is excluded and closed by its handler. |
+| `SubflowFaultService` / `SubflowCompletionService` — parent definition could not be loaded | no, always raises | No definition to read the flow timeout from; rare. |
+| `ChildSubflowFaultService` (downward cascade) | no, always raises | No definition loaded and no status lock held: a hop admitted on the child concurrently can arm a job row after any probe, and the later cleanup is what cancels it. |
+| `JobTimeoutRecoveryService` | no, always raises | No status lock — the lock-conflict branch runs exactly while another holder may still run a hop that arms job rows — and no definition loaded. |
+
+Every deciding path asks before `Instance.Fault`, on the aggregate it faults (tracked resource locks ride
+`ExtraProperties`, so they are always loaded); a caller built without a decider raises the event
+(`TerminalCleanupDeciderExtensions.IsFaultCleanupNeededAsync`).
 
 ## Re-arm on phase-2 resume failure
 

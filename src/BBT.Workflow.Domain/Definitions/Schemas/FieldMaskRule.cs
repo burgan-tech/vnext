@@ -84,11 +84,30 @@ public sealed class SchemaExposureMetadata
 
     public SchemaExposureMetadata(
         IReadOnlyDictionary<string, IReadOnlyList<RoleGrant>> pathRoleGrants,
-        IReadOnlyDictionary<string, FieldMaskRule> pathMaskRules)
+        IReadOnlyDictionary<string, FieldMaskRule> pathMaskRules,
+        IReadOnlySet<string>? itemPaths = null)
     {
         PathRoleGrants = pathRoleGrants;
         PathMaskRules = pathMaskRules;
+        ItemPaths = itemPaths ?? new HashSet<string>(0);
     }
+
+    /// <summary>
+    /// The keys of <see cref="PathRoleGrants"/> and <see cref="PathMaskRules"/> declared inside an array's
+    /// <c>items</c> (vnext#1261). Their value sits in every element, so an <c>includes</c> containment on any ancestor
+    /// reaches it and a client merge that resends the array overwrites it in every element.
+    /// </summary>
+    public IReadOnlySet<string> ItemPaths { get; }
+
+    private IReadOnlySet<string>? _itemTransformPaths;
+
+    /// <summary>
+    /// Keys of <see cref="PathMaskRules"/> inside array items (<c>x-masking</c>, <c>hash</c>, <c>encrypt</c>). A filter,
+    /// sort or aggregation on one of them or an ancestor is refused (<see cref="SchemaFilterContext"/>).
+    /// </summary>
+    public IReadOnlySet<string> ItemTransformPaths => _itemTransformPaths ??= PathMaskRules.Keys
+        .Where(ItemPaths.Contains)
+        .ToHashSet(StringComparer.Ordinal);
 
     /// <summary>Property path → <c>x-roles</c> grants. Paths without grants are visible to all.</summary>
     public IReadOnlyDictionary<string, IReadOnlyList<RoleGrant>> PathRoleGrants { get; }

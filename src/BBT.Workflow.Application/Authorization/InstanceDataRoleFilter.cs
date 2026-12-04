@@ -62,7 +62,7 @@ public static class InstanceDataRoleFilter
             throw new ArgumentNullException(nameof(maskingEngine), "Mask rules are active but no masking engine was supplied.");
 
         if (data.ValueKind == JsonValueKind.Object)
-            return FilterObject(data, string.Empty, new WalkContext(
+            return FilterObject(data, string.Empty, string.Empty, new WalkContext(
                 pathsWithRoles, visiblePaths, activeMaskRules, maskingEngine, storedTokens ?? NoTokens));
 
         return data;
@@ -77,7 +77,11 @@ public static class InstanceDataRoleFilter
         IFieldMaskingEngine? Engine,
         IReadOnlyDictionary<string, string> StoredTokens);
 
-    private static JsonElement FilterObject(JsonElement obj, string parentPath, WalkContext ctx)
+    /// <summary>
+    /// <paramref name="parentPath"/> is the rule key (no array positions) the rules are looked up with;
+    /// <paramref name="parentConcrete"/> the concrete path (<see cref="InstanceDataPath"/>) the stored tokens are keyed by.
+    /// </summary>
+    private static JsonElement FilterObject(JsonElement obj, string parentPath, string parentConcrete, WalkContext ctx)
     {
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = false }))
@@ -90,7 +94,7 @@ public static class InstanceDataRoleFilter
                     continue;
 
                 writer.WritePropertyName(property.Name);
-                WriteFilteredValue(property.Value, path, ctx, writer);
+                WriteFilteredValue(property.Value, path, InstanceDataPath.Property(parentConcrete, property.Name), ctx, writer);
             }
             writer.WriteEndObject();
         }
@@ -102,34 +106,28 @@ public static class InstanceDataRoleFilter
     private static void WriteFilteredValue(
         JsonElement value,
         string currentPath,
+        string concretePath,
         WalkContext ctx,
         Utf8JsonWriter writer)
     {
         switch (value.ValueKind)
         {
             case JsonValueKind.Object:
-                var filtered = FilterObject(value, currentPath, ctx);
+                var filtered = FilterObject(value, currentPath, concretePath, ctx);
                 filtered.WriteTo(writer);
                 break;
             case JsonValueKind.Array:
+                // An element takes the array's own path (rules inside items carry no position, vnext#1261), and an
+                // element that is itself an array is walked the same way — copying it verbatim would serve every
+                // rule below it in clear. The concrete path keeps the position: each element has its own token.
                 writer.WriteStartArray();
-                for (var i = 0; i < value.GetArrayLength(); i++)
-                {
-                    var item = value[i];
-                    if (item.ValueKind == JsonValueKind.Object)
-                    {
-                        var filteredObj = FilterObject(item, currentPath, ctx);
-                        filteredObj.WriteTo(writer);
-                    }
-                    else
-                    {
-                        WriteLeaf(item, currentPath, ctx, writer);
-                    }
-                }
+                var index = 0;
+                foreach (var item in value.EnumerateArray())
+                    WriteFilteredValue(item, currentPath, InstanceDataPath.Element(concretePath, index++), ctx, writer);
                 writer.WriteEndArray();
                 break;
             default:
-                WriteLeaf(value, currentPath, ctx, writer);
+                WriteLeaf(value, currentPath, concretePath, ctx, writer);
                 break;
         }
     }
@@ -139,7 +137,7 @@ public static class InstanceDataRoleFilter
     /// (a value that contradicts its own <c>type: string</c> declaration — the publish validator admits
     /// nothing else) is masked as its raw text rather than leaked; null stays null.
     /// </summary>
-    private static void WriteLeaf(JsonElement value, string path, WalkContext ctx, Utf8JsonWriter writer)
+    private static void WriteLeaf(JsonElement value, string path, string concretePath, WalkContext ctx, Utf8JsonWriter writer)
     {
         if (ctx.MaskRules.Count == 0 || !ctx.MaskRules.TryGetValue(path, out var rule))
         {
@@ -149,7 +147,7 @@ public static class InstanceDataRoleFilter
 
         if (rule.IsAtRestEncryption)
         {
-            WriteEncryptedLeaf(value, path, rule, ctx, writer);
+            WriteEncryptedLeaf(value, concretePath, rule, ctx, writer);
             return;
         }
 
@@ -182,10 +180,11 @@ public static class InstanceDataRoleFilter
     }
 
     /// <summary>
-    /// A caller outside the exemption list: the stored token for a value that was encrypted; the value itself when
-    /// it already is a token (one this host could not open); a full mask for a legacy plaintext value; null stays null.
+    /// A caller outside the exemption list: the stored token for a value that was encrypted (looked up by its concrete
+    /// path, so every array element gets its own); the value itself when it already is a token (one this host could not
+    /// open); a full mask for a legacy plaintext value; null stays null.
     /// </summary>
-    private static void WriteEncryptedLeaf(JsonElement value, string path, FieldMaskRule rule, WalkContext ctx, Utf8JsonWriter writer)
+    private static void WriteEncryptedLeaf(JsonElement value, string concretePath, FieldMaskRule rule, WalkContext ctx, Utf8JsonWriter writer)
     {
         if (value.ValueKind == JsonValueKind.Null)
         {
@@ -193,7 +192,7 @@ public static class InstanceDataRoleFilter
             return;
         }
 
-        if (ctx.StoredTokens.TryGetValue(path, out var token))
+        if (ctx.StoredTokens.TryGetValue(concretePath, out var token))
         {
             writer.WriteStringValue(token);
             return;

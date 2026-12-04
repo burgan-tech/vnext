@@ -144,7 +144,10 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 
 - Order `x-roles → x-masking → x-encryption` in ONE pass (`SchemaFieldFilterService` →
   `InstanceDataRoleFilter.Apply`), one evaluator. Never add a second masking stage — the data-function
-  cache stores the filtered body (generation `v3` + `-nomask` in key AND ETag; token rows never cached).
+  cache stores the filtered body (generation `v4` + `-nomask` in key AND ETag; token rows never cached).
+- Inside array `items` (#1261) a rule key is the array path + field, no position, any depth; tokens are keyed by the
+  concrete path (`documents[0].ssn`) and bound to `documents[].ssn` (`InstanceDataPath`). A direct client merge writing an
+  array the caller reads incompletely is 400 `Instance:100056` (`SchemaExposurePlan.ObscuresElementsOf`).
 - `x-masking.roles` / `x-encryption.roles` are allow-only exemption lists; `deny` is rejected at publish;
   a role-less caller never satisfies a role-bound grant (`IsUnprovableRoleBoundGrant`).
 - ONE read path: `IInstanceDataReadService` (GET, list, data function, sync response, Get* tasks). Do not
@@ -343,9 +346,9 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 ### `sub:state-changed` and `SubflowStateService`
 
 - `Instance.ChangeState` only ARMS the event; `Instance.PublishPendingSubStateChange()` publishes it
-  once per episode at the rest point. Excluded: open SubFlow correlation, `Faulted`. A terminal
-  `Completed` notification is published but never applied — relay skips it, the receiver drops it
-  (`SubStateTerminalStatus`); the terminal event owns it
+  once per episode at the rest point. Excluded: open SubFlow correlation, `Faulted`, and a terminal
+  `Completed` one (finish/cancel/exit) — not raised; the terminal event owns it. Keep the receiver
+  guards (`SubStateTerminalStatus`: relay skips, receiver drops) for older publishers mid-deploy
   (`docs/runtime/event-publish-modes.md#substate-changed-is-emitted-once-per-activation-episode`).
 - Never remove the explicit flush at creation in `InstanceCommandAppService` — it is the parent's only
   notification when the start transition targets the initial state.

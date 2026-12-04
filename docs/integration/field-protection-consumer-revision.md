@@ -100,7 +100,8 @@ Forge should flag these before publish. The runtime rejects every one of them (`
 
 | Rule | Runtime message (abridged) |
 |---|---|
-| The keyword sits under nested `properties` only (not under `items`, `$defs`, combinators or conditionals) | not reachable through nested `properties` |
+| The keyword sits under nested `properties` or an object `items`, at any depth (since vnext#1261) — not under `$defs`/`$ref`, combinators, conditionals, `additionalProperties`, `patternProperties`, `prefixItems` or a tuple `items` | "only supported on properties reachable through nested 'properties' and object 'items'" |
+| Inside array items, the keyword sits below an ancestor (the array itself included) that declares `x-filterOperators`, `x-sortable` or `x-indexed` | "cannot sit below '…', which declares x-filterOperators, x-sortable or x-indexed" |
 | The property declares `type: "string"` (optionally `["string","null"]`) | must be a string property |
 | `x-masking` together with an active `x-encryption` (type other than `none`) | "declare one transform per field" |
 | `x-masking` keys other than `operator`, `params`, `roles` | "Allowed: operator, params, roles" |
@@ -204,11 +205,12 @@ and DirectTrigger tasks:
 
 | Code | HTTP | When |
 |---|---|---|
-| `Instance:100041` | 400 | a request introduces a value starting with `ENCRYPTED:AES256:` (anywhere) or `HASHED:` (on a hash path) that is not the value already stored there. Checked before admission, so the instance is not faulted |
+| `Instance:100041` | 400 | a request introduces a value starting with `ENCRYPTED:AES256:` (anywhere) or `HASHED:` (on a hash path) that is not a value stored under the same field — inside an array, another element's value is allowed, at most as often as it is stored. Checked before admission, so the instance is not faulted |
 | `Instance:100043` | 503 | the schema cannot be resolved while the instance already carries protected values; the write is refused rather than stored in plaintext |
 | `Instance:100040` | 503 | a write would carry forward a value whose secret is gone (secret row deleted outside the runtime, or token tampered). Reads never fail on such a value; they serve the token |
-| `Validation:900010` | 400 | a list query filters, sorts, groups or aggregates on an `encrypt` path, or on an `x-roles` / `x-masking` path the caller cannot read |
-| `Authorization:110006` | 503 | the same query on an `x-roles` / `x-masking` path while the role provider could not answer; retryable |
+| `Validation:900010` | 400 | a list query filters, sorts, groups or aggregates on an `encrypt` path, on an `x-masking` / `x-encryption` path inside array items, or on an ancestor of one (the array itself included); or on an `x-roles` / `x-masking` path the caller cannot read |
+| `Authorization:110006` | 503 | a list query on an `x-roles` / `x-masking` path while the role provider could not answer; retryable |
+| `Instance:100056` | 400 | a Manual transition without a data mapping writes an array whose element fields the caller cannot see (`x-roles`) or sees masked (`x-masking`); an array is replaced whole, so the write would overwrite them. Checked before admission; the message names the array only (vnext#1261) |
 
 ---
 

@@ -168,6 +168,12 @@ public static class WorkflowErrorCodes
     /// </summary>
     public const string AgentRunIdInvalid = "Instance:100055";
 
+    /// <summary>
+    /// A client body writes an array whose elements carry fields the caller cannot see or sees masked (vnext#1261). An
+    /// array is replaced whole on write, so the caller would overwrite what it was not shown. Maps to HTTP 400.
+    /// </summary>
+    public const string ProtectedArrayWriteRefused = "Instance:100056";
+
     #endregion
 
     #region AI Agent Errors (issue #1105)

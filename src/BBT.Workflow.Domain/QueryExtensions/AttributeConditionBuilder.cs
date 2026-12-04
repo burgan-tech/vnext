@@ -54,7 +54,7 @@ public static class AttributeConditionBuilder
         InputValidator.ValidateOperatorValue(operatorType, value);
         if (policyExempt)
         {
-            if (schemaContext?.IsEncryptedOrAncestor(field) == true)
+            if (schemaContext?.IsProtectedOrAncestor(field) == true)
                 throw new BBT.Workflow.ExceptionHandling.SchemaFilterValidationException(
                     $"Field '{field}' is not filterable.");
         }

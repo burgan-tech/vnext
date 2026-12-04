@@ -709,6 +709,50 @@
       "title": "Ignore and Log no longer skip the remaining tasks of the hook",
       "description": "When a task's failure resolves to Ignore or Log, the tasks after it in the same onExecute, onEntry or onExit hook now run, and the hook completes. Before, the rest of the hook was silently skipped. A function or extension whose only failures were handled by Ignore or Log now succeeds instead of failing with TaskExecutionFailed.",
       "action": "None required. A hook that relied on Ignore stopping the tasks after it must use Abort or a condition on the later tasks instead."
+    },
+    {
+      "id": "x-roles-inside-array-items-applied",
+      "type": "behavior",
+      "since": "0.0.108",
+      "severity": "warning",
+      "component": "schema",
+      "path": "schema.properties[].items.properties[].x-roles | x-masking | x-encryption",
+      "title": "x-roles, x-masking and x-encryption on a property inside an array's items are applied to every element",
+      "description": "Up to this release an x-roles declared on a property inside an array's items was published and silently ignored: the field was served to every caller who could read the instance (instance GET, list, functions/data, sync response, Get* tasks, transition history). It is now removed from every element the caller may not see, at any depth (arrays in element objects, arrays of arrays). x-masking and x-encryption, refused inside items until now, are accepted: masking applies per element on read, hash and encrypt per element on write (each element its own token or digest), a scalar items schema (items: { type: string }) included. An item-level x-roles that is not an array, or has an entry that does not parse, hides the field from every caller. Values stored before a schema declared hash or encrypt inside items stay plaintext until the next write, and are fully masked on read meanwhile (the lazy rule of field-encryption-lazy-history). The data-function cache generation moves to v4, so bodies cached before the upgrade are not served again.",
+      "action": "Read a flow that declares x-roles under items as a role without access before relying on it, and expect those fields to disappear for such roles. A client that edits an array whose elements it reads incompletely must go through a transition with a mapping (see field-protection-placement-and-array-write-rules)."
+    },
+    {
+      "id": "field-protection-placement-and-array-write-rules",
+      "type": "behavior",
+      "since": "0.0.108",
+      "severity": "warning",
+      "component": "schema",
+      "path": "schema publish (x-roles placement warnings) | PATCH …/transitions/{key} (Instance:100056, Instance:100041) | instances?filter / groupBy (Validation:900010)",
+      "title": "Publish reports x-roles where it would be ignored; a client merge may not overwrite array element fields it cannot see",
+      "description": "Publish now logs a warning (the publish still succeeds) for x-roles under $defs/$ref, combinators, conditional schemas, additionalProperties, patternProperties, prefixItems or a tuple items, on an array's items schema itself, as a non-array, or twice on one runtime path — places the runtime never reads. Grants inside items are validated like any other (a malformed one is an error), and x-masking / x-encryption inside items below an ancestor that declares x-filterOperators, x-sortable or x-indexed is refused. A list filter, sort, groupBy or aggregation on a masked or encrypted path inside items, or on an ancestor of one (the array itself included), is refused with 400 Validation:900010 whatever EnforceMasterSchemaFiltering says — groupBy and aggregates are not gated by x-filterOperators and their keys come back unfiltered. Because a merge replaces an array whole, a Manual transition without a data mapping whose body writes an array whose elements carry fields the caller cannot see or sees masked is refused before admission with 400 Instance:100056. A request may send an array's tokens and digests back at other positions, but each stored value at most as often as it is stored (400 Instance:100041 otherwise).",
+      "action": "Move x-roles out of $defs/combinators/additionalProperties onto reachable properties so it takes effect. Correct an x-roles inside items whose entries do not parse before publishing the schema again (it was never applied, so nothing changes at runtime until then). Give clients that must edit such an array a transition with a mapping, which reads the stored data unfiltered: a direct body that wrote such an array before this release is now refused with 400 Instance:100056."
+    },
+    {
+      "id": "native-redis-system-cache-lock-default",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "DistributedCache:Provider, DistributedLock:Provider, Redis:*",
+      "since": "0.0.108",
+      "severity": "error",
+      "title": "The runtime's own cache and locks default to native Redis and need a Redis endpoint",
+      "description": "With DistributedCache:Provider and DistributedLock:Provider unset, the orchestration host and the db-migrator now connect to Redis directly instead of through the Dapr state and lock components, and fail startup with 'No Redis endpoint is configured' when the Redis section names no endpoint. The native keys do not share the Dapr keys (vnext||...), so the first start after the upgrade begins with a cold cache that refills from the database. Every host of a domain must use the same provider: invalidation written through one store is invisible to a reader on the other.",
+      "action": "Before upgrading, give the orchestration host and the db-migrator the Redis endpoint the Dapr components use: Redis__Mode plus Redis__Standalone__EndPoints__0 (or Cluster:EndPoints / Sentinel:Masters + Sentinel:Sentinels) and Redis__Password. To keep the previous behaviour for now, set DistributedCache__Provider=dapr and DistributedLock__Provider=dapr (deprecated). Keep the vnext-state Dapr component: domain State Store / CacheAside tasks and function cache blocks still use it."
+    },
+    {
+      "id": "state-fn-etag-includes-ack-token",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "GET …/functions/state ETag",
+      "since": "0.0.108",
+      "severity": "info",
+      "title": "State function ETags change once after the upgrade",
+      "description": "Whether a long-poll acknowledge token is armed is now part of the state function's fingerprint ETag, because a resume clears the token in a later commit than its status change and a poll rebuilt between the two could cache the stale interaction block under the final ETag. Every previously issued ETag stops matching once: a client polling with If-None-Match receives one 200 with the same body, then 304s resume.",
+      "action": "None required."
     }
   ]
 }

@@ -312,6 +312,30 @@ public sealed class RowSecurityPublishCheckTests
         RowSecurityProtectedPaths.Classify(field, exposure, source).ShouldBe(expected);
     }
 
+    /// <summary>
+    /// vnext#1261: rules inside array items carry no position. A leaf that addresses an element (dot index or bracket)
+    /// relates to the same protected path; the array itself is its ancestor.
+    /// </summary>
+    [Theory]
+    [InlineData("documents.0.ssn", RowSecurityPathProtection.Encrypted)]
+    [InlineData("documents[1].ssn", RowSecurityPathProtection.Encrypted)]
+    [InlineData("documents", RowSecurityPathProtection.Encrypted)]
+    [InlineData("cards.3.pan", RowSecurityPathProtection.Masked)]
+    [InlineData("documents.0.title", RowSecurityPathProtection.None)]
+    public void Classify_ReadsAnElementPositionAsItsRuleKey(string field, RowSecurityPathProtection expected)
+    {
+        var exposure = SchemaRolesParser.ParseExposure(JsonDocument.Parse("""
+            { "type": "object", "properties": {
+                "documents": { "type": "array", "items": { "type": "object", "properties": {
+                    "title": { "type": "string" },
+                    "ssn": { "type": "string", "x-encryption": { "type": "encrypt" } } } } },
+                "cards": { "type": "array", "items": { "type": "object", "properties": {
+                    "pan": { "type": "string", "x-masking": { "operator": "mask" } } } } } } }
+            """).RootElement);
+
+        RowSecurityProtectedPaths.Classify(field, exposure, RowParameterSource.QueryParameters).ShouldBe(expected);
+    }
+
     [Theory]
     [InlineData(RowSecurityPathProtection.Encrypted, true, "RS-E08")]
     [InlineData(RowSecurityPathProtection.Hashed, true, "RS-E14")]

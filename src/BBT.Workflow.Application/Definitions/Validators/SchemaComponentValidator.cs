@@ -128,13 +128,24 @@ public sealed class SchemaComponentValidator(
     private void ValidateMasking(SchemaDefinition schema, ComponentValidationResult result)
     {
         var structural = FieldMaskingDefinition.Validate(schema.Schema, schema.Type);
-        foreach (var error in structural)
-            result.AddError(error.Message, $"schema.{error.Keyword}");
+        var errors = 0;
+        foreach (var finding in structural)
+        {
+            if (finding.IsWarning)
+            {
+                result.Warnings.Add(new System.ComponentModel.DataAnnotations.ValidationResult(
+                    finding.Message, [$"schema.{finding.Keyword}"]));
+                continue;
+            }
+
+            result.AddError(finding.Message, $"schema.{finding.Keyword}");
+            errors++;
+        }
 
         // Engine-level checks only on a structurally valid declaration: the lenient parser turns an
         // invalid one into a fail-closed rule that the engine would accept, which says nothing useful.
         // The engine check is also where a hash rule on a host without a configured salt is refused.
-        if (structural.Count > 0)
+        if (errors > 0)
             return;
 
         foreach (var (path, rule) in SchemaRolesParser.ParseExposure(schema.Schema).PathMaskRules)

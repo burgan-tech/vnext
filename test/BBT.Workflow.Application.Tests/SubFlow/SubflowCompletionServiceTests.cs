@@ -26,6 +26,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
+using NSubstitute;
 using Shouldly;
 using Xunit;
 
@@ -898,6 +899,99 @@ public sealed class SubflowCompletionServiceTests
         _uow.Verify(x => x.CommitAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    // ── Terminal cleanup decision on the parent fault ──────────────────────────────────────────────
+
+    private void SetupPermanentOutputMappingFailure(Instance parent)
+    {
+        SetupCompletedCorrelationPath(parent);
+        _outputMappingService
+            .Setup(x => x.ApplyPreparedAsync(
+                It.IsAny<Instance>(), It.IsAny<Definitions.Workflow>(), It.IsAny<SubflowOutputMappingPlan>(),
+                It.IsAny<JsonElement?>(), It.IsAny<SubflowSettlement>(), It.IsAny<IReadOnlyDictionary<string, string?>?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result.Fail(WorkflowErrors.SubFlowOutputMappingFailed(
+                parent.Id, "mapping script is invalid", "at Mapping.OutputHandler()")));
+    }
+
+    private static ITerminalCleanupDecider CleanupDeciderAnswering(TerminalCleanupReason reason)
+    {
+        var decider = NSubstitute.Substitute.For<ITerminalCleanupDecider>();
+        decider.DecideAsync(
+                NSubstitute.Arg.Any<Instance>(), NSubstitute.Arg.Any<Definitions.Workflow>(),
+                NSubstitute.Arg.Any<State?>(), NSubstitute.Arg.Any<CancellationToken>())
+            .Returns(reason);
+        return decider;
+    }
+
+    private static List<object> RaisedEvents(Instance instance) =>
+        instance.GetDomainEvents().Select(e => (object)e.Event).ToList();
+
+    [Fact]
+    public async Task CompletionAsync_MappingFault_WithNothingToClean_RaisesNoCleanupEvent()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubFlow);
+        SetupPermanentOutputMappingFailure(parent);
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+
+        await CreateService(cleanupDecider: decider).CompletionAsync(CreateInput(parent.Id, subInstanceId));
+
+        parent.Status.ShouldBe(InstanceStatus.Faulted);
+        RaisedEvents(parent).OfType<InstanceFaultedCleanupEvent>().ShouldBeEmpty();
+        await decider.Received(1).DecideAsync(
+            parent, NSubstitute.Arg.Is<Definitions.Workflow>(w => w.Key == "parent-flow"),
+            null, NSubstitute.Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(TerminalCleanupReason.ActiveJobs)]
+    [InlineData(TerminalCleanupReason.ResourceLocks)]
+    [InlineData(TerminalCleanupReason.FlowTimeout)]
+    [InlineData(TerminalCleanupReason.ProbeFailed)]
+    public async Task CompletionAsync_MappingFault_WithAnythingToClean_RaisesTheCleanupEvent(TerminalCleanupReason reason)
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubFlow);
+        SetupPermanentOutputMappingFailure(parent);
+
+        await CreateService(cleanupDecider: CleanupDeciderAnswering(reason))
+            .CompletionAsync(CreateInput(parent.Id, subInstanceId));
+
+        RaisedEvents(parent).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_MappingFault_WithoutADecider_RaisesTheCleanupEventAsBefore()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubFlow);
+        SetupPermanentOutputMappingFailure(parent);
+
+        await CreateService().CompletionAsync(CreateInput(parent.Id, subInstanceId));
+
+        RaisedEvents(parent).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_WorkflowLoadFault_RaisesTheCleanupEventWithoutAskingTheDecider()
+    {
+        var parentInstance = CreateParentInstance(out var subInstanceId);
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parentInstance.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parentInstance);
+        _instanceRepository
+            .Setup(x => x.UpdateAsync(parentInstance, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parentInstance);
+        _componentCacheStore
+            .Setup(x => x.GetFlowAsync("bank", "parent-flow", "1.0.0", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Definitions.Workflow>.Fail(
+                Error.NotFound(WorkflowErrorCodes.NotFoundWorkflow, "not found", "parent-flow")));
+        var decider = CleanupDeciderAnswering(TerminalCleanupReason.NotNeeded);
+
+        await CreateService(cleanupDecider: decider).CompletionAsync(CreateInput(parentInstance.Id, subInstanceId));
+
+        parentInstance.Status.ShouldBe(InstanceStatus.Faulted);
+        RaisedEvents(parentInstance).OfType<InstanceFaultedCleanupEvent>().ShouldHaveSingleItem();
+        await decider.DidNotReceiveWithAnyArgs().DecideAsync(default!, default!, default, default);
+    }
+
 
     [Theory]
     [InlineData(true, new[] { "sub" })]
@@ -1039,7 +1133,8 @@ public sealed class SubflowCompletionServiceTests
         Options.Create(new SubFlowCarriedHeadersOptions { ApplyToResume = applyToResume }),
         NullLogger<CarriedHeaderPolicy>.Instance);
 
-    private SubflowCompletionService CreateService(ICarriedHeaderPolicy? policy = null)
+    private SubflowCompletionService CreateService(
+        ICarriedHeaderPolicy? policy = null, ITerminalCleanupDecider? cleanupDecider = null)
         => new(
             _uowManager.Object,
             _componentCacheStore.Object,
@@ -1053,7 +1148,8 @@ public sealed class SubflowCompletionServiceTests
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
             _logger.Object,
-            carriedHeaderPolicy: policy);
+            carriedHeaderPolicy: policy,
+            cleanupDecider: cleanupDecider);
 
     private void SetupCompletedCorrelationPath(Instance parent)
     {

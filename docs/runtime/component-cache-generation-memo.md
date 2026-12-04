@@ -116,7 +116,7 @@ chart's generic env passthrough suffices if an environment ever needs a differen
   (correct, slower). The memo is not written on failure.
 - Bump write fails → memo dropped first, then remove-fallback; the pod never keeps serving
   a memoized token after a bump attempt, landed or not.
-- The `GenerationTtlSeconds` (default 3600) backstop for a lost bump is unaffected.
+- The `GenerationTtlSeconds` (default 21600) backstop for a lost bump is unaffected.
 
 ## Verification
 

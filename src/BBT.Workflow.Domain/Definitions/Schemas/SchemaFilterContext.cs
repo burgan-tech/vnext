@@ -39,23 +39,55 @@ public sealed class SchemaFilterContext
     /// </summary>
     public IReadOnlySet<string> EncryptedPaths { get; init; } = new HashSet<string>();
 
-    /// <summary>True when <paramref name="fieldPath"/> is an encrypted path or an ancestor of one.</summary>
-    public bool IsEncryptedOrAncestor(string fieldPath)
+    /// <summary>
+    /// Paths inside array <c>items</c> declared <c>x-masking</c> or <c>x-encryption</c> (<see cref="SchemaExposureMetadata.ItemTransformPaths"/>).
+    /// A containment filter on the array (<c>includes</c>) or any ancestor matches a partial element, so it would
+    /// confirm a guessed raw value; refused like <see cref="EncryptedPaths"/> (vnext#1261).
+    /// </summary>
+    public IReadOnlySet<string> ItemTransformPaths { get; init; } = new HashSet<string>();
+
+    /// <summary>
+    /// True when <paramref name="fieldPath"/> is an encrypted path, a transformed path inside array items, or an
+    /// ancestor of one. An element position (<c>documents.0.ssn</c>, which Postgres <c>#&gt;&gt;</c> indexes into the
+    /// array with) is checked under its rule key too (<see cref="ExposurePath"/>).
+    /// </summary>
+    public bool IsProtectedOrAncestor(string fieldPath)
     {
-        if (EncryptedPaths.Count == 0 || string.IsNullOrEmpty(fieldPath))
+        if ((EncryptedPaths.Count == 0 && ItemTransformPaths.Count == 0) || string.IsNullOrEmpty(fieldPath))
             return false;
-        if (EncryptedPaths.Contains(fieldPath))
+
+        return ExposurePath.Forms(fieldPath)
+            .Any(form => IsPathOrAncestorOf(form, EncryptedPaths) || IsPathOrAncestorOf(form, ItemTransformPaths));
+    }
+
+    private static bool IsPathOrAncestorOf(string fieldPath, IReadOnlySet<string> paths)
+    {
+        if (paths.Count == 0)
+            return false;
+        if (paths.Contains(fieldPath))
             return true;
 
         var prefix = fieldPath + ".";
-        foreach (var path in EncryptedPaths)
-        {
-            if (path.StartsWith(prefix, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
+        return paths.Any(path => path.StartsWith(prefix, StringComparison.Ordinal));
     }
+
+    /// <summary>
+    /// This context's fields as a list-query context: the filtering mode, the ready attribute indexes, and the protected
+    /// paths of <paramref name="exposure"/> — encrypted paths and transformed paths inside array items — refused with
+    /// their ancestors by <see cref="IsProtectedOrAncestor"/>.
+    /// </summary>
+    /// <param name="exposure">The master schema's exposure metadata (<see cref="SchemaRolesParser.ExposureOf"/>).</param>
+    /// <param name="enforceFiltering">Whether only fields declaring <c>x-filterOperators</c> are filterable.</param>
+    /// <param name="readyIndexes">Attribute indexes that are built and usable.</param>
+    public SchemaFilterContext ForListQuery(
+        SchemaExposureMetadata exposure, bool enforceFiltering, IReadOnlySet<string> readyIndexes) => new(_fields)
+    {
+        EnforceFiltering = enforceFiltering,
+        ReadyIndexes = readyIndexes,
+        EncryptedPaths = exposure.EncryptPaths,
+        ItemTransformPaths = exposure.ItemTransformPaths
+    };
+
     /// <summary>
     /// Data paths the CALLER of this query may not read as stored: an <c>x-roles</c> path its roles do not open, or
     /// an <c>x-masking</c> path it is not exempt from. Empty for a context that is not bound to a caller (row
@@ -68,20 +100,19 @@ public sealed class SchemaFilterContext
     public IReadOnlySet<string> RestrictedPaths { get; init; } = new HashSet<string>();
 
     /// <summary>
-    /// True when <paramref name="fieldPath"/> is a restricted path, sits under one, or is an ancestor of one.
+    /// True when <paramref name="fieldPath"/> is a restricted path, sits under one, or is an ancestor of one. Like
+    /// <see cref="IsProtectedOrAncestor"/>, a path that addresses an array element (<c>documents.0.ssn</c>) is
+    /// checked under its rule key too (<see cref="ExposurePath"/>), so a guard declared inside array
+    /// <c>items</c> cannot be walked past by naming a position.
     /// </summary>
     /// <param name="fieldPath">Data path relative to the instance data root (dot-separated, no <c>attributes.</c> prefix).</param>
     public bool IsRestrictedOrRelated(string fieldPath)
     {
         if (RestrictedPaths.Count == 0 || string.IsNullOrEmpty(fieldPath))
             return false;
-        if (RestrictedPaths.Contains(fieldPath))
-            return true;
 
-        var prefix = fieldPath + ".";
-        return RestrictedPaths.Any(path =>
-            path.StartsWith(prefix, StringComparison.Ordinal) ||
-            fieldPath.StartsWith(path + ".", StringComparison.Ordinal));
+        return ExposurePath.Forms(fieldPath)
+            .Any(form => RestrictedPaths.Any(path => ExposurePath.IsRelated(form, path)));
     }
 
     /// <summary>
@@ -102,14 +133,15 @@ public sealed class SchemaFilterContext
     }
 
     /// <summary>
-    /// A copy of this context bound to a caller: same fields, policy switch, encrypted paths and ready indexes,
-    /// with <paramref name="restrictedPaths"/> as <see cref="RestrictedPaths"/>.
+    /// A copy of this context bound to a caller: same fields, policy switch, encrypted and item-transform paths and
+    /// ready indexes, with <paramref name="restrictedPaths"/> as <see cref="RestrictedPaths"/>.
     /// </summary>
     /// <param name="restrictedPaths">The paths the caller may not read as stored.</param>
     public SchemaFilterContext WithRestrictedPaths(IReadOnlySet<string> restrictedPaths) => new(_fields)
     {
         EnforceFiltering = EnforceFiltering,
         EncryptedPaths = EncryptedPaths,
+        ItemTransformPaths = ItemTransformPaths,
         ReadyIndexes = ReadyIndexes,
         RestrictedPaths = restrictedPaths ?? throw new ArgumentNullException(nameof(restrictedPaths))
     };
@@ -139,7 +171,7 @@ public sealed class SchemaFilterContext
     /// </summary>
     public bool IsFieldFilterable(string fieldPath)
     {
-        if (IsEncryptedOrAncestor(fieldPath) || IsRestrictedOrRelated(fieldPath)) return false;
+        if (IsProtectedOrAncestor(fieldPath) || IsRestrictedOrRelated(fieldPath)) return false;
         var metadata = GetFieldMetadata(fieldPath);
         return !EnforceFiltering || (metadata is not null && metadata.IsFilterable);
     }
@@ -150,7 +182,7 @@ public sealed class SchemaFilterContext
     /// </summary>
     public bool IsOperatorAllowed(string fieldPath, string internalOperator)
     {
-        if (IsEncryptedOrAncestor(fieldPath) || IsRestrictedOrRelated(fieldPath)) return false;
+        if (IsProtectedOrAncestor(fieldPath) || IsRestrictedOrRelated(fieldPath)) return false;
         if (!EnforceFiltering) return true;
         var metadata = GetFieldMetadata(fieldPath);
         if (metadata is null || !metadata.IsFilterable)
@@ -165,7 +197,7 @@ public sealed class SchemaFilterContext
     /// </summary>
     public bool IsFieldSortable(string fieldPath)
     {
-        if (IsEncryptedOrAncestor(fieldPath) || IsRestrictedOrRelated(fieldPath)) return false;
+        if (IsProtectedOrAncestor(fieldPath) || IsRestrictedOrRelated(fieldPath)) return false;
         var metadata = GetFieldMetadata(fieldPath);
         return !EnforceFiltering || (metadata is not null && metadata.Sortable);
     }
