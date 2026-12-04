@@ -387,7 +387,7 @@ public class TransitionPipeline
             // side under one parent with nothing to tell them apart. It also gives
             // TransitionExecutor.EnrichTelemetry a per-hop span to tag, instead of every hop
             // overwriting the transaction's tags.
-            using var hopActivity = hop == 1
+            using var hopActivity = hop == 1 // skipcq: CS-W1100 — held for its scope; disposing ends the span
                 ? null
                 : PipelineStepActivityHelper.StartOperationActivity($"Transition.{context.TransitionKey}");
 
@@ -1016,7 +1016,7 @@ public class TransitionPipeline
             "Instance.Fault", context.TransitionKey);
         activity.SetResultError(error.Code, error.Message);
 
-        await using var statusScope = await _statusLock.AcquireAsync(context.LockKey, cancellationToken);
+        await using var statusScope = await _statusLock.AcquireAsync(context.LockKey, cancellationToken); // skipcq: CS-W1100 — held for its scope; disposing releases the lock
 
         // Decided HERE, on the failed hop's own unit of work, not inside PersistFaultAsync's RequiresNew
         // scope: a job row this hop inserted is still uncommitted (the outer unit of work commits after
