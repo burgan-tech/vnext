@@ -1,6 +1,6 @@
 {
   "releaseNote": {
-    "summary": "Starting an instance, a transition request and a SubFlow completion each read and write the database fewer times: one instance read per request, no open-correlation read when none is open. A SubProcess child that finishes inside its own start has its correlation written closed by the parent's commit.",
+    "summary": "Fewer database round trips on start, transition and SubFlow completion; a SubProcess child that ends inside its start is closed by the parent's commit.",
     "breaking": false,
     "docs": []
   },

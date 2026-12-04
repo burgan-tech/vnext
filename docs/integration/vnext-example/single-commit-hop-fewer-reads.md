@@ -1,6 +1,6 @@
 ---
 product: vnext-example
-milestone: next
+milestone: v0.0.109
 status: pending
 ---
 
@@ -44,7 +44,7 @@ Source of truth: `vnext-meta/unreleased/single-commit-hop-fewer-reads.json`,
 | manual-hop | 8 | 5 |
 | auto-chain | 9 | 7 |
 | five-tasks | 8 | 5 |
-| subflow | 33 | 25 |
+| subflow | 33 | 26 |
 | subprocess-sync | 25 | 13 |
 | subprocess-later | 14 | 10 |
 | subprocess-later-callback | 13 | 9 |
