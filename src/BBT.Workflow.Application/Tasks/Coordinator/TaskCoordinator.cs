@@ -30,9 +30,6 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
     private static readonly TaskEngineExecutionOptions Coordinated =
         TaskEngineExecutionOptions.Default with { ReportUnhandledFailureAsOutcome = true };
 
-    private static readonly TaskEngineExecutionOptions CoordinatedFreshRecord =
-        TaskEngineExecutionOptions.FreshTransitionRecord with { ReportUnhandledFailureAsOutcome = true };
-
     private readonly ITaskExecutionEngine _executionEngine;
     private readonly IServiceScopeFactory _serviceScopeFactory;
     private readonly IConditionEvaluator _conditionEvaluator;
@@ -122,8 +119,8 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
             taskTrigger,
             origin,
             context,
-            completedTaskIds: [],
-            cancellationToken: cancellationToken);
+            optionsRefiner: null,
+            cancellationToken);
     }
 
     /// <inheritdoc />
@@ -133,14 +130,10 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
         TaskTrigger taskTrigger,
         TaskExecutionOrigin origin,
         ScriptContext context,
-        IEnumerable<string> completedTaskIds,
-        bool skipJournalProbe = false,
-        Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>? optionsRefiner = null,
+        Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>? optionsRefiner,
         CancellationToken cancellationToken = default)
     {
-        // One shared options instance per call: fresh-record executions skip the guaranteed-empty
-        // journal probe, everything else keeps the engine's default (probing) behavior.
-        var engineOptions = skipJournalProbe ? CoordinatedFreshRecord : Coordinated;
+        var engineOptions = Coordinated;
 
         // No span of its own: the coordinator is a pure fan-out wrapper. Its former
         // "TaskCoordinator.Execute" span added a level between transition/{key} and
@@ -149,7 +142,6 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
         // per-coordinator values (vnext.task.count) onto the transition span and have OnExecute,
         // OnExit and OnEntry overwrite each other.
         var tasks = onExecuteTasks.ToList();
-        var completedSet = completedTaskIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var executedTasks = new List<TaskExecutionSummary>();
         var totalStartTimestamp = Stopwatch.GetTimestamp();
 
@@ -158,20 +150,10 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
             return Result<TasksExecutionResult>.Ok(TasksExecutionResult.Success(executedTasks));
         }
 
-        // Filter out already completed tasks
-        var tasksToExecute = tasks
-            .Where(t => !completedSet.Contains(t.Task.Key))
-            .ToList();
-
-        var skippedCount = tasks.Count - tasksToExecute.Count;
-
-        _logger.LogDebug(
-            "Coordinating execution of {TaskCount} tasks for instance {InstanceId}. " +
-            "Bypassing {BypassCount} already completed tasks.",
-            tasksToExecute.Count, context.Instance?.Id, skippedCount);
-
+        // Every task of the hook runs, a retried hop's included: a failed hop is discarded, so nothing of an earlier
+        // attempt is there to skip (single-commit hop, decision D3).
         // Group tasks by Order for parallel/sequential execution
-        var taskGroups = tasksToExecute
+        var taskGroups = tasks
             .GroupBy(t => t.Order)
             .OrderBy(g => g.Key)
             .ToList();
@@ -219,14 +201,6 @@ public sealed class TaskCoordinator : ITaskCoordinatorExtended
                 executedTasks.AddRange(parallelResult.Value.ExecutedTasks);
             }
 
-        }
-
-
-        if (skippedCount > 0)
-        {
-            _logger.LogInformation(
-                "Task coordination completed. Executed: {ExecutedCount}, Skipped: {SkippedCount}",
-                executedTasks.Count, skippedCount);
         }
 
         return CompleteHook(executedTasks, totalStartTimestamp);

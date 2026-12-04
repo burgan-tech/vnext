@@ -934,8 +934,8 @@ public static partial class WorkflowLogs
 
     /// <summary>
     /// Logs that a hop failed inside <c>CreateTransitionRecordStep</c> — its mapping, its data write or the
-    /// master-schema check — before its transition record was saved, and that the record was saved
-    /// unfinished so retry can re-run the hop (vnext#1252).
+    /// master-schema check — before its transition record was staged, and that the record was staged so the
+    /// fault writes it unfinished and retry can re-run the hop (vnext#1252).
     /// </summary>
     [LoggerMessage(
         EventId = 10271,
@@ -947,20 +947,6 @@ public static partial class WorkflowLogs
         string transitionKey,
         Guid transitionRecordId);
 
-    /// <summary>
-    /// Logs that the open record of a hop that failed inside <c>CreateTransitionRecordStep</c> could not be
-    /// saved. The hop still faults the instance; retry then finds no open record (<c>Instance:100028</c>) and
-    /// the reserved cancel is the way out (vnext#1252).
-    /// </summary>
-    [LoggerMessage(
-        EventId = 10272,
-        Level = LogLevel.Warning,
-        Message = "The record of failed transition {TransitionKey} could not be saved; retry will not find it. InstanceId={InstanceId}")]
-    public static partial void FailedTransitionRecordNotSaved(
-        this ILogger logger,
-        Guid instanceId,
-        string transitionKey,
-        Exception exception);
 
     /// <summary>
     /// Logs when task input mapping/handler fails.
@@ -1125,19 +1111,6 @@ public static partial class WorkflowLogs
         Guid instanceId,
         string transitionKey);
 
-    /// <summary>
-    /// Logs when what a failed hop changed before its failure could not be written ahead of the fault.
-    /// Best effort: the fault is written in its own unit of work regardless.
-    /// </summary>
-    [LoggerMessage(
-        EventId = 10285,
-        Level = LogLevel.Warning,
-        Message = "The changes of failed transition {TransitionKey} could not be flushed before the fault. InstanceId={InstanceId}")]
-    public static partial void FailedHopFlushFailed(
-        this ILogger logger,
-        Exception exception,
-        Guid instanceId,
-        string transitionKey);
 
     /// <summary>
     /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent
@@ -4425,20 +4398,6 @@ public static partial class WorkflowLogs
         Guid instanceId,
         int count);
 
-    /// <summary>
-    /// Logs when an incident could not be persisted at the point it was recorded. The transition
-    /// still faults with its ORIGINAL error; the pipeline's fault path then records its own
-    /// fallback incident, so the failure is not lost — only its boundary attribution is.
-    /// </summary>
-    [LoggerMessage(
-        EventId = 20204,
-        Level = LogLevel.Error,
-        Message = "Failed to persist the incident recorded for instance {InstanceId} on transition {TransitionKey}")]
-    public static partial void IncidentPersistFailed(
-        this ILogger logger,
-        Exception exception,
-        Guid instanceId,
-        string transitionKey);
 
     /// <summary>
     /// Logs when an informational incident is recorded (Log/Ignore action - already resolved).

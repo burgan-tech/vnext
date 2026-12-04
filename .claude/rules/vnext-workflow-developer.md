@@ -50,8 +50,11 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 success path; task outputs merge into `Instance.DataBuffer` and journal rows stage on `Instance.TaskJournal`
 (shared by snapshots — a branch never touches the DbContext). `IHopCommitter` writes the hop in one
 transaction: ONE data version (head checked under the row lock, kept not overwritten), the journal, the
-instance and the record (rest point: the guarded Busy release runs first). A task step's failure save goes
-through it too. `updateData` data keeps the short funnel. Remaining mid-hop commits and the outbox gap:
+instance and the record (rest point: the guarded Busy release runs first). `updateData` data keeps the short
+funnel. **A failed hop is discarded** (`IHopCommitter.DiscardAsync`: change tracker cleared, buffer rolled back,
+directives' events/post-commit jobs dropped); the fault writes Faulted + ONE incident + the unfinished record +
+the hop's journal rows in its own transaction (`CommitFaultAsync`). A task step never saves; retry re-runs every
+task (no skip, no journal probe). Remaining mid-hop commits and the outbox gap:
 `docs/architecture/workflow-execution-pipeline.md` § Hop flush.
 
 **Epilogue order is Auto → Schedule.** When Auto picked a winner (`Directives.NextTransition` set),
@@ -111,17 +114,18 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - **Incidents are never included.** Guards read `Instance.HasActiveIncident`; readers call
   `IInstanceRepository.LoadActiveIncidentsAsync` first. Never attach read-back rows to the EF navigation
   (`Instance.AcceptLoadedIncidents` keeps them detached — attaching caused `23505 PK_InstanceIncidents`).
-- A task step records the incident BEFORE its own `UpdateAsync(instance, autoSave: true)`; nothing
-  records one after a save. Resolve is set-based (`Instance.ResolveOpenIncidents()`), never single-row.
+- A task step only records the incident on the aggregate; the hop's flush (continue/reroute) or the fault write
+  (abort/unhandled — it moves the failed hop's incident onto the reload) persists it. One failure, one incident.
+  Resolve is set-based (`Instance.ResolveOpenIncidents()`), never single-row.
 - A script's exception never goes into a new `Error` (`Detail` reaches HTTP bodies; SubFlow mapping errors are the
   old exception): task scripts report through `ScriptDiagnostics.TaskScriptError` (the engine takes the cause),
   pipeline failures set `TransitionExecutionContext.FailureCause`; the incident's `StackTrace` comes from there.
 - Retry loads no-tracking (`GetResultAsReadOnlyAsync`) and unfaults with the `TryUnfaultAsync` CAS,
   committed before `ExecuteRetryAsync`. Never mutate an ambient-tracked aggregate and leave the write
   to an inner `RequiresNew` scope (`Instance:100027`).
-- A status written in another unit of work is mirrored onto the run's copy and its baseline aligned
-  (`MirrorPersistedFault` / `AcceptPersistedStatusAsync`); a caller-requested hop failing in
-  `CreateTransitionRecordStep` saves its record unfinished first, so retry finds it.
+- A status written in another unit of work is aligned on the run's copy (`AcceptPersistedStatusAsync`); after a
+  fault the run's `context.Instance` IS the faulted reload. A caller-requested hop failing in
+  `CreateTransitionRecordStep` stages its record first, so the fault writes it unfinished and retry finds it.
 - Full guide: `docs/runtime/instance-incident-persistence.md`.
 
 ## Long-Polling / State Function
@@ -322,6 +326,13 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   DESC → definition order. Actions: `Abort`, `Retry`, `Rollback`, `Ignore`, `Notify`, `Log`.
 - `BoundaryOutcomeHandler`: `Log`/`Ignore` → `Continue()`; transition set →
   `RequestNextTransition(key, ErrorBoundary)` + `SkipToFinalize()`; abort without transition → Fail → fault.
+- A task-level `Retry` re-invokes the task inside the hop (engine retry policy); the instance-level
+  `POST …/retry` of a Faulted instance re-runs the WHOLE faulted hop, every task, from the last committed state.
+- Only `abort` and unhandled failures discard the hop; `ignore` / `log` / a successful task `retry` / a reroute
+  complete it. A faulted instance rests at the SOURCE state with the pre-hop data (an OnEntry failure no longer
+  leaves it in the target); reads are then authorized by the source state's `queryRoles`; a `history: none` start-hop
+  fault keeps no start body; a flow needing a failed task's output must handle the failure. Before/after for each:
+  `docs/architecture/workflow-execution-pipeline.md` § What a fault leaves.
 - Error-boundary transitions set `IsErrorBoundaryTransition = true`. Profile exclusions: see the table above.
 
 ## SubFlow Lifecycle

@@ -191,11 +191,6 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
                 await Task.Delay(delay, cancellationToken);
                 attempt++;
-
-                // Only attempt 1 can know no journal row exists yet. From here on the probe must
-                // run: it is what finds and reuses the previous attempt's row instead of inserting
-                // a second one under the same ExecutionKey (UX_InstanceTasks_ExecutionKey).
-                options = options with { SkipJournalProbe = false };
             }
 
 
@@ -445,22 +440,6 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     }
 
     /// <summary>
-    /// Persists task creation.
-    /// </summary>
-    private static async Task<InstanceTask> PersistCreationAsync(
-        ITaskPersistenceStrategy? strategy,
-        InstanceTask instanceTask,
-        TaskTrigger taskTrigger,
-        int order,
-        bool skipJournalProbe,
-        CancellationToken cancellationToken)
-    {
-        if (strategy == null)
-            return instanceTask;
-        return await strategy.HandleCreationAsync(instanceTask, taskTrigger, order, skipJournalProbe, cancellationToken);
-    }
-
-    /// <summary>
     /// Stages the task's journal row on the hop's journal (the hop's flush writes it).
     /// </summary>
     private static void PersistCompletion(
@@ -630,15 +609,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
         _logger.TaskExecutionAttemptStarting(task.Key, taskTypeStr, context.Instance?.Id);
 
-        // 5. Persist creation
-        using (TaskExecutionActivityHelper.StartActivity(
-                   TaskExecutionActivityHelper.OperationJournalCreate, task.Key, taskTypeStr))
-        {
-            instanceTask = await PersistCreationAsync(
-                persistenceStrategy, instanceTask, taskTrigger, onExecuteTask.Order, options.SkipJournalProbe, cancellationToken);
-        }
-
-        // 6. Get executor
+        // 5. Get executor
         var executorResult = _executorRegistry.GetExecutor(taskType);
         if (!executorResult.IsSuccess)
         {

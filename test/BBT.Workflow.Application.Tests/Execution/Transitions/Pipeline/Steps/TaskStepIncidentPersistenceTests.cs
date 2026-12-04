@@ -26,19 +26,12 @@ using Xunit;
 namespace BBT.Workflow.Application.Tests.Execution.Transitions.Pipeline.Steps;
 
 /// <summary>
-/// Pins the ordering contract of the three task steps (<see cref="RunOnExecuteTasksStep"/> and its
-/// OnEntry/OnExit twins): <b>an incident is recorded on the aggregate BEFORE the step saves it.</b>
+/// Pins the contract of the three task steps (<see cref="RunOnExecuteTasksStep"/> and its OnEntry/OnExit twins) under
+/// the single-commit hop: <b>a task step writes nothing</b> — not on success and not on failure. A failure's incident is
+/// only recorded on the aggregate: an outcome that keeps the hop going commits it with the hop's flush, one that fails
+/// the hop leaves it for the pipeline's fault write, which moves it onto the instance it faults (one failure, one
+/// incident). The fault path's side of that contract is pinned in <c>TransitionPipelineTests</c>.
 /// </summary>
-/// <remarks>
-/// Why the order is load-bearing: an abort returns <c>Fail</c>, and the pipeline's fault path then
-/// reloads the instance in its OWN unit of work and adds a fallback incident unless the committed
-/// <c>HasActiveIncident</c> column already says one exists. Recording after the save left the flag
-/// false at that instant, so one failure produced two rows — the boundary's verdict plus a bare
-/// pipeline row — and the faulted instance's <c>incident.active</c> carried no boundary verdict.
-/// The save is the hop's flush (<see cref="IHopCommitter.CommitAsync"/>), so the incident commits with the
-/// journal rows and data of the tasks that ran. The assertion is deliberately made from inside the committer
-/// mock: it is the only place that can observe the aggregate at save time rather than after the step returned.
-/// </remarks>
 public sealed class TaskStepIncidentPersistenceTests
 {
     private const string Domain = "test-domain";
@@ -47,34 +40,20 @@ public sealed class TaskStepIncidentPersistenceTests
 
     private readonly IInstanceRepository _instanceRepository = Substitute.For<IInstanceRepository>();
     private readonly ITaskCoordinatorExtended _taskCoordinator = Substitute.For<ITaskCoordinatorExtended>();
-    private readonly IHopCommitter _hopCommitter = Substitute.For<IHopCommitter>();
     private readonly RunOnExecuteTasksStep _step;
-
-    /// <summary>Incidents pending on the aggregate at the moment the step flushed the hop.</summary>
-    private readonly List<IReadOnlyCollection<InstanceIncident>> _pendingAtSave = [];
 
     public TaskStepIncidentPersistenceTests()
     {
-        _hopCommitter
-            .CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(call =>
-            {
-                _pendingAtSave.Add(call.ArgAt<Instance>(0).GetPendingIncidents().ToList());
-                return Task.CompletedTask;
-            });
-
         _step = new RunOnExecuteTasksStep(
             _taskCoordinator,
             Substitute.For<IScriptContextFactory>(),
             _instanceRepository,
-            Substitute.For<IInstanceTaskRepository>(),
-            _hopCommitter,
             Substitute.For<IRuntimeInfoProvider>(),
             Substitute.For<ILogger<RunOnExecuteTasksStep>>());
     }
 
     [Fact]
-    public async Task BoundaryAbort_RecordsTheIncidentBeforeTheStepSavesTheInstance()
+    public async Task BoundaryAbort_RecordsTheIncidentOnTheAggregate_AndWritesNothing()
     {
         var context = CreateContext(out var instance);
         var error = CreateExecutionError();
@@ -90,22 +69,19 @@ public sealed class TaskStepIncidentPersistenceTests
         // The step reports failure so the pipeline faults the instance.
         result.IsSuccess.ShouldBeFalse();
 
-        // Exactly one save, and the incident was already on the aggregate when it happened.
-        _pendingAtSave.Count.ShouldBe(1);
-        var pending = _pendingAtSave[0];
-        pending.Count.ShouldBe(1);
-        pending.First().BoundaryAction.ShouldBe(nameof(ErrorAction.Abort));
-        pending.First().BoundaryLevel.ShouldBe(nameof(ErrorBoundaryLevel.Task));
-        pending.First().Task.ShouldBe(TaskKey);
-
-        // The flag travels with that same save — it is what suppresses the fault path's fallback row.
+        // One incident, the boundary's verdict, waiting on the aggregate for the fault write; nothing saved.
+        var pending = instance.GetPendingIncidents().ShouldHaveSingleItem();
+        pending.BoundaryAction.ShouldBe(nameof(ErrorAction.Abort));
+        pending.BoundaryLevel.ShouldBe(nameof(ErrorBoundaryLevel.Task));
+        pending.Task.ShouldBe(TaskKey);
         instance.HasActiveIncident.ShouldBeTrue();
+        _instanceRepository.ReceivedCalls().ShouldBeEmpty();
     }
 
     [Fact]
-    public async Task BoundaryActionWithATransition_AlsoRecordsBeforeSavingAndRoutesToFinalize()
+    public async Task BoundaryActionWithATransition_RecordsTheIncidentForTheHopFlushAndRoutesToFinalize()
     {
-        var context = CreateContext(out _);
+        var context = CreateContext(out var instance);
         var error = CreateExecutionError();
         ArrangeTaskOutcome(TasksExecutionResult.WithBoundaryAction(
             context.Transition!.OnExecutionTasks.First(),
@@ -117,13 +93,13 @@ public sealed class TaskStepIncidentPersistenceTests
         result.Value!.SkipToOrder.ShouldBe(LifecycleOrder.Finalize);
         context.Directives.NextTransition!.TransitionKey.ShouldBe("rollback-transition");
 
-        _pendingAtSave.Count.ShouldBe(1);
-        _pendingAtSave[0].Count.ShouldBe(1);
-        _pendingAtSave[0].First().BoundaryAction.ShouldBe(nameof(ErrorAction.Rollback));
+        // The hop goes on to Finalize: its flush commits the incident with the rest of the hop.
+        instance.GetPendingIncidents().ShouldHaveSingleItem().BoundaryAction.ShouldBe(nameof(ErrorAction.Rollback));
+        _instanceRepository.ReceivedCalls().ShouldBeEmpty();
     }
 
     [Fact]
-    public async Task AnUnhandledTaskFailure_RecordsTheIncidentBeforeSavingAndKeepsTheTaskError()
+    public async Task AnUnhandledTaskFailure_RecordsTheIncidentAndKeepsTheTaskError()
     {
         var context = CreateContext(out var instance);
         var error = CreateExecutionError();
@@ -134,32 +110,12 @@ public sealed class TaskStepIncidentPersistenceTests
         result.IsSuccess.ShouldBeFalse();
         result.Error!.Code.ShouldBe(error.ToError().Code);
 
-        _pendingAtSave.Count.ShouldBe(1);
-        var pending = _pendingAtSave[0];
-        pending.Count.ShouldBe(1);
+        var pending = instance.GetPendingIncidents().ShouldHaveSingleItem();
         // No boundary resolved it, so the row carries the raw error rather than a verdict.
-        pending.First().BoundaryAction.ShouldBeNull();
-        pending.First().ErrorCode.ShouldBe(error.NormalizedError.Code);
+        pending.BoundaryAction.ShouldBeNull();
+        pending.ErrorCode.ShouldBe(error.NormalizedError.Code);
         instance.HasActiveIncident.ShouldBeTrue();
-    }
-
-    [Fact]
-    public async Task WhenTheIncidentSaveFails_TheStepStillFailsWithTheOriginalTaskError()
-    {
-        var context = CreateContext(out _);
-        var error = CreateExecutionError();
-        ArrangeTaskOutcome(TasksExecutionResult.Failure(context.Transition!.OnExecutionTasks.First(), error));
-
-        _hopCommitter
-            .CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns<Task>(_ => throw new InvalidOperationException("save exploded"));
-
-        var result = await _step.ExecuteAsync(context, CancellationToken.None);
-
-        // Best-effort save: the caller sees the task's own error, not a persistence error, and the
-        // fault path's fallback incident keeps the failure visible because the flag never committed.
-        result.IsSuccess.ShouldBeFalse();
-        result.Error!.Code.ShouldBe(error.ToError().Code);
+        _instanceRepository.ReceivedCalls().ShouldBeEmpty();
     }
 
     /// <summary>
@@ -194,8 +150,7 @@ public sealed class TaskStepIncidentPersistenceTests
         var result = await _step.ExecuteAsync(context, CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        _pendingAtSave.ShouldBeEmpty();
-        await _hopCommitter.DidNotReceive().CommitAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        _instanceRepository.ReceivedCalls().ShouldBeEmpty();
     }
 
     private void ArrangeTaskOutcome(TasksExecutionResult outcome)
@@ -207,8 +162,6 @@ public sealed class TaskStepIncidentPersistenceTests
                 Arg.Any<TaskTrigger>(),
                 Arg.Any<TaskExecutionOrigin>(),
                 Arg.Any<ScriptContext>(),
-                Arg.Any<IEnumerable<string>>(),
-                Arg.Any<bool>(),
                 Arg.Any<Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>?>(),
                 Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(Result<TasksExecutionResult>.Ok(outcome)));
@@ -256,9 +209,6 @@ public sealed class TaskStepIncidentPersistenceTests
             TraceId = Guid.NewGuid().ToString("N"),
             SpanId = Guid.NewGuid().ToString("N")[..16]
         };
-
-        // A freshly inserted transition record: keeps the step off the task-journal lookup.
-        context.Items[CreateTransitionRecordStep.TransitionRecordFreshKey] = true;
 
         // Pre-seed the cached ScriptContext so the step never reaches IScriptContextFactory.
         context.Cache["ScriptContext"] = new ScriptContext.Builder(NullLogger<ScriptContext>.Instance)

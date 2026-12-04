@@ -31,6 +31,12 @@ public sealed class InstanceDataBuffer
     private InstanceData? _pendingRow;
     private JsonData? _accumulatedDelta;
 
+    // The pending state as the last COMPLETED hop left it: what a failed hop rolls back to. Clean after every flush; a
+    // history: none stage, which keeps its buffer across its inline hops, checkpoints at the end of each of them.
+    private InstanceData? _checkpointRow;
+    private JsonData? _checkpointDelta;
+    private VersionStrategy[] _checkpointStrategies = [];
+
     internal InstanceDataBuffer(InstanceData? baseRow)
     {
         _baseRow = baseRow;
@@ -189,6 +195,42 @@ public sealed class InstanceDataBuffer
             _pendingRow = null;
             _accumulatedDelta = null;
             _strategies.Clear();
+            _checkpointRow = null;
+            _checkpointDelta = null;
+            _checkpointStrategies = [];
         }
+    }
+
+    /// <summary>
+    /// Records the pending state as the end of a completed hop that is not written yet (an inline hop of a
+    /// <c>history: none</c> stage): a later hop that fails rolls back to here, not past it.
+    /// </summary>
+    public void Checkpoint()
+    {
+        lock (_lock)
+        {
+            _checkpointRow = _pendingRow;
+            _checkpointDelta = _accumulatedDelta;
+            _checkpointStrategies = [.. _strategies];
+        }
+    }
+
+    /// <summary>
+    /// Throws away what the running hop appended: the buffer returns to the last <see cref="Checkpoint"/>, or to its
+    /// base when the stage has none (the hop failed and is discarded).
+    /// </summary>
+    public void Rollback()
+    {
+        lock (_lock)
+        {
+            _pendingRow = _checkpointRow;
+            _accumulatedDelta = _checkpointDelta;
+            _strategies.Clear();
+            _strategies.AddRange(_checkpointStrategies);
+        }
+
+        // The discarded hop wrote nothing, so no flush merged onto a moved head for it: a verdict left by an earlier
+        // hop must not reach a gate recheck (as every flush resets it, so does a discard).
+        FlushedOntoMovedHead = false;
     }
 }

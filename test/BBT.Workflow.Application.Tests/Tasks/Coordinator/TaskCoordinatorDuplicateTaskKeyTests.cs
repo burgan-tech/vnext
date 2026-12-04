@@ -101,7 +101,7 @@ public sealed class TaskCoordinatorDuplicateTaskKeyTests
     /// <summary>
     /// A hook with no repeated key must not pay any journal-key churn: every call receives the
     /// exact same shared preset instance the coordinator already builds once per call
-    /// (<c>TaskEngineExecutionOptions.Default</c>/<c>FreshTransitionRecord</c>), by reference.
+    /// (<c>TaskEngineExecutionOptions.Default</c>), by reference.
     /// </summary>
     [Fact]
     public async Task ExecuteWithDetailsAsync_NoDuplicateTaskKeys_ReusesSharedOptionsInstance()

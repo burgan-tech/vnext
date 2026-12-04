@@ -532,6 +532,24 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     }
 
     /// <summary>
+    /// Throws away what a failed hop left on this aggregate outside the EF model: its data appends (the buffer rolls
+    /// back to the last completed hop), its staged journal rows, the incidents it recorded and the events it raised.
+    /// The fault takes what it writes (journal rows, incidents) BEFORE this runs; the hop's tracked changes are
+    /// discarded by the hop committer.
+    /// </summary>
+    public void DiscardHop()
+    {
+        lock (_dataListLock)
+        {
+            _dataBuffer?.Rollback();
+            _taskJournal?.Discard();
+        }
+
+        _pendingIncidents.Clear();
+        ClearDomainEvents();
+    }
+
+    /// <summary>
     /// Latest data, exactly as stored — an <c>x-encryption.type: "encrypt"</c> field shows its token. A script opens its own
     /// instance's value with <see cref="DecryptAsync"/>.
     /// </summary>
@@ -944,25 +962,6 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         ResyncEffectiveStatus();
         ResolveOpenIncidents();
         return true;
-    }
-
-    /// <summary>
-    /// Copies a fault that another unit of work persisted onto this copy of the same instance, without
-    /// raising its events a second time. The pipeline faults a fresh reload in a unit of work of its own,
-    /// so the aggregate it ran on still says what it said before the failure — Busy, or Active for an
-    /// updateData or a cancel — and the sync response is built from that aggregate.
-    /// </summary>
-    /// <param name="persisted">The reloaded instance <see cref="Fault"/> was applied to and saved.</param>
-    public void MirrorPersistedFault(Instance persisted)
-    {
-        ArgumentNullException.ThrowIfNull(persisted);
-
-        Status = persisted.Status;
-        EffectiveStatus = persisted.EffectiveStatus;
-        CompletedAt = persisted.CompletedAt;
-        Duration = persisted.Duration;
-        ModifiedAt = persisted.ModifiedAt;
-        HasActiveIncident = persisted.HasActiveIncident;
     }
 
     /// <summary>

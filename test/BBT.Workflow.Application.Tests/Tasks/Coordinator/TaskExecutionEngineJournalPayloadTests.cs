@@ -68,8 +68,6 @@ public sealed class TaskExecutionEngineJournalPayloadTests
     public async Task WithPersistenceStrategy_JournalTextIsExactlyTheFullResponseSerialization()
     {
         var strategy = Substitute.For<ITaskPersistenceStrategy>();
-        strategy.HandleCreationAsync(Arg.Any<InstanceTask>(), Arg.Any<TaskTrigger>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(call => call.Arg<InstanceTask>());
         InstanceTask? completed = null;
         strategy.When(s => s.HandleCompletion(Arg.Any<InstanceTask>(), Arg.Any<InstanceTaskJournal?>()))
             .Do(call => completed = call.Arg<InstanceTask>());

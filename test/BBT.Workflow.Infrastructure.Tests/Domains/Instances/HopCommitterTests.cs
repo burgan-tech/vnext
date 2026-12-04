@@ -209,7 +209,7 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         for (var i = 1; i <= 3; i++)
         {
             await writer.AppendAsync(instance, new JsonData($$"""{"task{{i}}":{{i}}}"""), VersionStrategy.IncreasePatch, workflow: Flow);
-            instance.TaskJournal!.Stage(CompletedTask(record.Id, $"task-{i}", i), existsInDatabase: false);
+            instance.TaskJournal!.Stage(CompletedTask(record.Id, $"task-{i}", i));
         }
 
         // The tasks' merged output is visible in the hop, and nothing has been written yet.
@@ -343,8 +343,8 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
     }
 
     /// <summary>
-    /// A flush that fails writes nothing and leaves the hop's data and journal staged, so the next flush (the fault
-    /// path's) writes them — the journal rows a retry relies on are never lost between two flush attempts.
+    /// A flush that fails writes nothing and leaves the hop's data and journal staged: nothing is half-written, and
+    /// the journal rows are still there for the fault that follows to take.
     /// </summary>
     [Fact]
     public async Task A_failed_flush_rolls_back_and_keeps_the_hop_staged_for_the_next_flush()
@@ -356,7 +356,7 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         var record = NewRecord(instanceId);
         await CreateWriter(db).AppendAsync(instance, new JsonData("""{"task":"done"}"""), VersionStrategy.IncreasePatch, workflow: Flow);
         // The record is not on the change set yet: the journal row's foreign key fails the save.
-        instance.TaskJournal!.Stage(CompletedTask(record.Id, "task-1", 1), existsInDatabase: false);
+        instance.TaskJournal!.Stage(CompletedTask(record.Id, "task-1", 1));
 
         await Should.ThrowAsync<DbUpdateException>(() => committer.CommitAsync(instance, Flow));
 
@@ -409,34 +409,179 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
     private static async Task<string> ShowAsync(WorkflowDbContext db, string setting)
         => await db.Database.SqlQueryRaw<string>($"SELECT current_setting('{setting}') AS \"Value\"").SingleAsync();
 
-    /// <summary>A retried hop's reused journal row is updated in the flush, never inserted a second time.</summary>
+    /// <summary>
+    /// A retried hop re-runs every task on the faulted hop's record: its flush deletes the rows the faulted attempt left
+    /// (a failed task and one that had succeeded) and inserts its own under the same execution keys — no
+    /// <c>UX_InstanceTasks_ExecutionKey</c> collision, no row of the earlier attempt left behind.
+    /// </summary>
     [Fact]
-    public async Task A_reused_journal_row_is_updated_in_the_flush()
+    public async Task A_retried_hop_replaces_the_rows_its_faulted_attempt_left()
     {
         var instanceId = await SeedBusyInstanceAsync();
         var record = NewRecord(instanceId);
-        var first = new InstanceTask(Guid.NewGuid(), record.Id, "task-1", TaskTrigger.OnExecute, 1);
-        first.Faulted("boom");
+        var succeededEarlier = CompletedTask(record.Id, "task-1", 1);
+        var failedEarlier = new InstanceTask(Guid.NewGuid(), record.Id, "task-2", TaskTrigger.OnExecute, 2);
+        failedEarlier.Faulted("boom");
         await using (var seed = CreateContext())
         {
             seed.InstanceTransitions.Add(record);
-            seed.InstanceTasks.Add(first);
+            seed.InstanceTasks.AddRange(succeededEarlier, failedEarlier);
             await seed.SaveChangesAsync();
         }
 
         await using var db = CreateContext();
         var (committer, _, _) = CreateCommitter(db);
         var instance = await LoadHopInstanceAsync(db, instanceId);
-        var reused = await db.InstanceTasks.AsNoTracking().SingleAsync(t => t.Id == first.Id);
-        reused.Completed(new JsonData("""{"ok":true}"""), isBusinessSuccess: true);
-        instance.TaskJournal!.Stage(reused, existsInDatabase: true);
+        instance.TaskJournal!.ReplaceRowsOf(record.Id);
+        var rerun1 = CompletedTask(record.Id, "task-1", 1);
+        var rerun2 = CompletedTask(record.Id, "task-2", 2);
+        instance.TaskJournal.Stage(rerun1);
+        instance.TaskJournal.Stage(rerun2);
 
         await committer.CommitAsync(instance, Flow);
 
         await using var read = CreateContext();
-        var stored = await read.InstanceTasks.AsNoTracking().SingleAsync(t => t.TransitionId == record.Id);
-        stored.Id.ShouldBe(first.Id);
-        stored.Status.ShouldBe(BBT.Workflow.Definitions.TaskStatus.Completed);
+        var stored = await read.InstanceTasks.AsNoTracking().Where(t => t.TransitionId == record.Id).ToListAsync();
+        stored.Select(t => t.Id).ShouldBe([rerun1.Id, rerun2.Id], ignoreOrder: true);
+        stored.ShouldAllBe(t => t.Status == BBT.Workflow.Definitions.TaskStatus.Completed);
+        instance.TaskJournal.HasPending.ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Single-commit hop: a failed hop is discarded. Its state change, its Added record and the rest of what it tracked
+    /// leave the unit of work, which commits after the fault, so that commit writes nothing of the hop. The record still
+    /// waiting for its INSERT and the staged journal rows come back for the fault to write.
+    /// </summary>
+    [Fact]
+    public async Task A_discarded_hop_leaves_its_unit_of_work_nothing_to_write()
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        await using var db = CreateContext();
+        var (committer, _, transitions) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var record = NewRecord(instanceId);
+        await transitions.InsertAsync(record, false);
+        await CreateWriter(db).AppendAsync(instance, new JsonData("""{"task":"done"}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        var row = CompletedTask(record.Id, "task-1", 1);
+        instance.TaskJournal!.Stage(row);
+        instance.ChangeState(State("review"));
+
+        var discarded = await committer.DiscardAsync(instance, record);
+        await db.SaveChangesAsync();
+
+        discarded.Record.ShouldBeSameAs(record);
+        discarded.JournalRows.ShouldHaveSingleItem().ShouldBeSameAs(row);
+        instance.DataBuffer!.HasPendingChanges.ShouldBeFalse();
+        instance.TaskJournal.HasPending.ShouldBeFalse();
+        await using var read = CreateContext();
+        (await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).CurrentState.ShouldBe("draft");
+        (await read.InstanceTransitions.AsNoTracking().AnyAsync(t => t.Id == record.Id)).ShouldBeFalse();
+        (await CountAsync<InstanceData>(instanceId)).ShouldBe(1);
+    }
+
+    /// <summary>A record already in the database (a retry's reused one) is not the fault's to insert.</summary>
+    [Fact]
+    public async Task A_discarded_hop_does_not_hand_over_a_record_that_is_already_written()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        var record = NewRecord(instanceId);
+        await using (var seed = CreateContext())
+        {
+            seed.InstanceTransitions.Add(record);
+            await seed.SaveChangesAsync();
+        }
+
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var reused = await db.InstanceTransitions.SingleAsync(t => t.Id == record.Id);
+
+        var discarded = await committer.DiscardAsync(instance, reused);
+
+        discarded.Record.ShouldBeNull();
+    }
+
+    /// <summary>
+    /// The fault is one transaction: the failed hop's record (unfinished — retry re-runs it), its journal rows and the
+    /// faulted instance at its last committed state. Nothing of the failed hop's own data or state is written.
+    /// </summary>
+    [Fact]
+    public async Task The_fault_writes_the_failed_hops_record_and_journal_with_the_faulted_instance_in_one_transaction()
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        var recorder = new Recorder();
+        await using var db = CreateContext(recorder);
+        var (committer, _, transitions) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var record = NewRecord(instanceId);
+        await transitions.InsertAsync(record, false);
+        await CreateWriter(db).AppendAsync(instance, new JsonData("""{"task":"done"}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        var failed = new InstanceTask(Guid.NewGuid(), record.Id, "task-1", TaskTrigger.OnEntry, 1);
+        failed.Faulted("boom");
+        instance.TaskJournal!.Stage(failed);
+        instance.ChangeState(State("review"));
+        var discarded = await committer.DiscardAsync(instance, record);
+        recorder.Reset();
+
+        var faulted = await committer.CommitFaultAsync(instance, discarded, Flow, async ct =>
+        {
+            var reload = await db.Instances.SingleAsync(i => i.Id == instanceId, ct);
+            reload.AddIncident(InstanceIncidentFactory.Create("review", "submit", "task-1", "boom", "500", "Task"));
+            reload.Fault("test-domain");
+            return reload;
+        });
+
+        recorder.Commits.ShouldBe(1);
+        recorder.InTransaction.ShouldAllBe(inside => inside);
+        faulted.Status.ShouldBe(InstanceStatus.Faulted);
+        await using var read = CreateContext();
+        var stored = await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId);
+        stored.Status.ShouldBe(InstanceStatus.Faulted);
+        stored.CurrentState.ShouldBe("draft");
+        stored.HasActiveIncident.ShouldBeTrue();
+        (await read.InstanceTransitions.AsNoTracking().SingleAsync(t => t.Id == record.Id)).FinishedAt.ShouldBeNull();
+        (await read.InstanceTasks.AsNoTracking().SingleAsync(t => t.TransitionId == record.Id)).Status
+            .ShouldBe(BBT.Workflow.Definitions.TaskStatus.Faulted);
+        (await read.InstanceIncidents.AsNoTracking().CountAsync(i => i.InstanceId == instanceId)).ShouldBe(1);
+        (await CountAsync<InstanceData>(instanceId)).ShouldBe(1);
+    }
+
+    /// <summary>
+    /// A history: none stage's fault writes the data its COMPLETED hops buffered — the failed hop's own appends are
+    /// rolled back by the discard — and the reload the fault runs on sees that data.
+    /// </summary>
+    [Fact]
+    public async Task A_history_none_fault_writes_the_completed_hops_data_but_not_the_failed_hops()
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        var oneShot = Definitions.Workflow.Create();
+        oneShot.SetHistory(HistoryMode.None);
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var writer = CreateWriter(db);
+        await writer.AppendAsync(instance, new JsonData("""{"hop1":true}"""), VersionStrategy.IncreasePatch, workflow: oneShot);
+        await committer.CommitAsync(instance, oneShot, continuesInline: true);
+        await writer.AppendAsync(instance, new JsonData("""{"hop2":true}"""), VersionStrategy.IncreasePatch, workflow: oneShot);
+        var discarded = await committer.DiscardAsync(instance, record: null);
+
+        string? seenByTheFault = null;
+        await committer.CommitFaultAsync(instance, discarded, oneShot, async ct =>
+        {
+            var reload = await db.Instances.Include(i => i.DataList).SingleAsync(i => i.Id == instanceId, ct);
+            seenByTheFault = (await db.InstancesData.AsNoTracking()
+                .SingleAsync(d => d.InstanceId == instanceId && d.IsLatest, ct)).Data.Json;
+            reload.Fault("test-domain");
+            return reload;
+        });
+
+        await using var read = CreateContext();
+        var latest = JsonDocument.Parse((await read.InstancesData.AsNoTracking()
+            .SingleAsync(d => d.InstanceId == instanceId && d.IsLatest)).Data.Json).RootElement;
+        latest.GetProperty("hop1").GetBoolean().ShouldBeTrue();
+        latest.TryGetProperty("hop2", out _).ShouldBeFalse();
+        seenByTheFault.ShouldContain("hop1");
+        (await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).Status.ShouldBe(InstanceStatus.Faulted);
     }
 
     /// <summary>A history: none stage keeps its buffer across an inline hop's flush and writes it once, at the end.</summary>
@@ -536,7 +681,7 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
             new FixedProvider(db), new ServiceCollection().BuildServiceProvider(), Substitute.For<IDataSinkManager>());
         var tasks = new EfCoreInstanceTaskRepository(
             new FixedProvider(db), new ServiceCollection().BuildServiceProvider(), Substitute.For<IDataSinkManager>());
-        return (new HopCommitter(new FixedProvider(db), instances, tasks, CreateWriter(db)), instances, transitions);
+        return (new HopCommitter(new FixedProvider(db), instances, tasks, transitions, CreateWriter(db)), instances, transitions);
     }
 
     private static EfCoreInstanceRepository CreateRepository(WorkflowDbContext db) => new(

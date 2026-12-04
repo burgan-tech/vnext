@@ -105,13 +105,14 @@ call.
 **Only the authored `$self` keyword qualifies** for the target check itself. A literal target that
 happens to equal the current
 state does not, because that comparison is a coincidence produced by three unrelated mechanisms and
-means "no state change" in only one of them:
+means "no state change" in only one of them (two, historically):
 
 - **Start** — `InstanceCommandAppService` pre-positions a new instance into the initial state at
   creation, before dispatching the start transition. The state still needs entering.
-- **Retry after a partial commit** — a failing hop is flushed before the fault is written (an OnEntry
-  task failure saves together with its incident), so a transition faulting in OnEntry leaves the
-  instance committed in the target state; the retry exists to redo exactly that step.
+- **Retry after a partial commit** (before the single-commit hop) — a failing hop used to be flushed before the
+  fault, so a transition faulting in OnEntry left the instance committed in the target state and the retry had
+  to redo exactly that step. A failed hop is now discarded (see [Hop flush](#hop-flush)): the retry starts from
+  the source state. Instances faulted by an older runtime can still rest in the target state.
 - **A genuine self-loop** (`from: A, target: A`) — the one case where it does mean unchanged. Authors
   wanting the no-state-change semantics use `$self`; naming a state reads as "enter that state".
 
@@ -222,7 +223,7 @@ second writer out of the hop.
 | an automatic continuation | `CommitAsync(continuesInline: true)`, before the next hop's context is built on the same instance |
 | a post-commit handoff (SubFlow start, forward) | `CommitAsync`, before the runner hands the work off |
 | a rest point | `CommitAtRestAsync`: the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) runs first inside the flush transaction; the state notification job is armed after it commits |
-| a failure that faults | `CommitAsync` best effort, before the fault reloads the instance in its own unit of work |
+| a failure that faults | none — the hop is **discarded** (`DiscardAsync`); the fault writes in its own transaction (`CommitFaultAsync`, see below) |
 | a rejection (`onConflict: reject`) | none — the change set is discarded |
 
 What one flush sends, in this order inside one transaction:
@@ -243,8 +244,8 @@ What one flush sends, in this order inside one transaction:
 A column another unit of work wrote set-based during the hop (a sub-state or effective-status projection) is
 not overwritten unless this hop changed it too. A lost release CAS writes no status: the run's pending status
 change is dropped, so the winner's status stands. What the flush wrote is taken into the aggregate (latest
-data row, rebased buffer, cleared journal) only after the commit; a flush that fails leaves the hop's data and
-journal staged, and the fault path's flush writes them.
+data row, rebased buffer, cleared journal) only after the commit; a flush that fails writes nothing and is a hop
+failure like any other.
 
 Visibility: a task's data output and journal row are visible to other requests (pollers, `GetInstance`,
 `functions/tasks`, related-instance reads) only when the hop commits. The intermediate data states of a hop
@@ -255,23 +256,84 @@ Inside the hop, a reader that reaches the instance by id instead of through the 
 instance read the database and therefore see the data as it was before the hop; read it from the script
 context instead.
 
-A `history: none` stage (vnext#1006) keeps its buffer across its inline hops (`continuesInline: true`) and
-writes its data once — at Finish, SubFlow handoff, rest or fault; it keeps no record and no journal.
+A `history: none` stage (vnext#1006) keeps its buffer across its inline hops (`continuesInline: true`, each
+completed hop checkpoints it) and writes its data once — at Finish, SubFlow handoff, rest or fault (the fault
+writes the data of the stage's completed hops, never the failed hop's appends); it keeps no record and no journal.
 
 **Not hops — the short funnel.** `updateData` (its body and its own tasks' output), SubFlow output mapping,
 publish and instance creation write their data at once through `IInstanceDataWriteService.AppendAsync`. Their
 task journal rows still ride the hop's flush.
 
-**A task step's failure save** (the incident a boundary or an unhandled failure records) is a flush too: the
-incident commits with the journal rows and the data of the tasks that ran, so a retry that skips the hop's
-already-succeeded tasks finds their data.
+### Failure: discard, then fault
+
+A hop that fails — a step or task failure, an abort, a flush that throws — is **discarded**: nothing of its own
+work is written. `IHopCommitter.DiscardAsync` clears the flow unit of work's change tracker (that unit of work
+commits after the fault and serves this chain alone; every hop before the failed one is already flushed), rolls
+the data buffer back to the last completed hop, empties the journal, the aggregate's pending incidents and
+domain events; the pipeline drops the hop's deferred events, post-commit jobs and next transition. The instance
+stays at its last committed state and data.
+
+The fault then writes, in ONE transaction of its own (`IHopCommitter.CommitFaultAsync`, `PersistFaultAsync`):
+
+1. a `history: none` stage's data of its completed hops (under the row lock, before the reload);
+2. the reload — last committed state and data — with **one** incident: the incident the failed hop recorded (a
+   boundary's verdict, an unhandled task failure) moved onto it, else one pipeline incident when none is active;
+   then `Instance.Fault`;
+3. the failed hop's transition record, unfinished (`FinishedAt` null — the record `retry` re-runs), when it was
+   not in the database yet; a caller-requested hop failing inside `CreateTransitionRecordStep` stages its record
+   for exactly this;
+4. the journal rows of the tasks the hop ran, the failing one included — diagnostic evidence of which calls were
+   made;
+5. the faulted instance and its incident.
+
+The run's `TransitionExecutionContext.Instance` becomes that faulted reload, so the sync response shows what the
+database holds. A task step therefore never saves: it records an incident on the aggregate, and either the hop's
+flush (a continue-style or rerouting boundary outcome) or the fault write persists it.
+
+**Retry re-runs the whole hop** (decision D3). `POST …/retry` reuses the faulted hop's record and runs every task
+of the hop again from the last committed state — nothing is skipped and nothing is probed per task. A record's
+journal is the rows of its latest attempt: the retried hop's write (its flush, or its own fault) deletes the rows
+the earlier attempt left on the record (`InstanceTaskJournal.ReplaceRowsOf`, `DeleteByTransitionIdAsync`, in the
+same transaction) before inserting its own. Task idempotency belongs to the services the tasks call. A task-level
+error-boundary `Retry` is unrelated: it re-invokes one task inside the running hop.
+
+#### What a fault leaves — observable consequences
+
+Accepted as the model's behaviour (decision 2026-12-03). Each item: what changed, before → after.
+
+1. **The instance rests at the SOURCE state, with the pre-hop data.** Before: a failure in OnEntry left the instance
+   Faulted in the hop's TARGET state, and the data of the hop's tasks that had succeeded stayed on it. After: the
+   instance is Faulted in the state the failed hop started from, with the data it had before the hop. The
+   incident's `state` still names the state where the failure happened (the target, for an OnEntry failure), and
+   each task's own output stays on its task row (`functions/tasks`, `InstanceTasks.Response`).
+2. **Only abort and unhandled failures discard the hop.** A failure an error boundary handles — `ignore`, `log`, a
+   task-level `retry` that succeeds, a boundary `transition` (reroute) — does not: the hop completes and its flush
+   writes its data, its state and any incident it recorded. Before → after: unchanged for handled failures;
+   an `abort` (including the one a boundary falls back to when retries run out) and an unhandled failure used to
+   commit the succeeded tasks' data and, in OnEntry, the target state; now they commit neither.
+3. **A `history: none` flow that faults in its start hop keeps no start-body data.** Before: the failed hop's flush
+   wrote the stage's buffered data, the start body included. After: the start body is that hop's own append and is
+   discarded; a `none` instance writes no initial row at creation, so the Faulted instance has no data. A fault in a
+   later inline hop keeps the data of the stage's completed hops.
+4. **Reads of a faulted instance are authorized under the source state's rules.** `queryRoles`
+   (`authorize?queryRoles=true`) and every other state-scoped rule read the instance's current state. Before: an
+   instance that faulted entering a `queryRoles`-protected state was read under that state's grants. After: it
+   rests in the source state and is read under the source state's grants — which may be open.
+5. **A flow that needs a failed task's result on the instance must handle the failure.** Before: a task output a
+   failing task wrote (for example a 404 answer recorded by its output mapping) reached the instance data together
+   with the fault. After: it does not; declare the outcome as handled — an error boundary rule (`ignore`, `log`,
+   a reroute `transition`) or the task's accepted status codes — so the hop completes and writes it, or read the
+   output from `functions/tasks`.
 
 Still committed **mid-hop**, deliberately, until later phases of the single-commit-hop plan move them
-into the flush:
+into the flush — a failed hop's discard cannot undo them:
 
-- the task step failure save above (one extra flush on a failure path);
-- job rows (`InstanceJobs`);
-- the SubProcess correlation written by `SubProcessTaskExecutor`.
+- job rows (`InstanceJobs`): `ScheduleTransitionsStep` inserts its row with `autoSave`, which saves the whole hop
+  change set at that point (a hop failing after it — Finish, Finalize — is partly written), and
+  `CancelScheduledJobsStep` marks the source state's timers processed set-based (a hop failing after it rests in
+  its source state with those timers gone);
+- the SubProcess correlation written by `SubProcessTaskExecutor` (`autoSave` on the hop's DbContext: like the job row,
+  it saves the hop change set at that point);
 
 The outbox rows are **not** part of the flush: they live in `MessagingDbContext` (`sys_queues`), a
 different DbContext, and are still staged by `TransitionRunner` after the chain, in a commit of their own.
@@ -314,10 +376,14 @@ A failed rule or context load logs `ParkedGateRecheckFailed` (10287) and leaves 
 - Chain depth is capped to prevent infinite automatic transition loops.
 - A process crash during an inline auto-chain keeps every hop that already flushed: the hop's unit of
   work is not transactional, each hop is its own commit. The hop in progress has written nothing of
-  its own, except the mid-hop commits listed under [Hop flush](#hop-flush). The initial Dapr job is
+  its own, except the mid-hop commits listed under [Hop flush](#hop-flush). A failure is the same as a crash
+  for the failed hop (discard), plus the fault write. The initial Dapr job is
   retried for async entry; there is no per-automatic-hop Scheduler checkpoint.
 - A hop whose flush fails is a hop failure: the instance is faulted against its last committed state,
   never left Busy with nothing written.
+- Stranded Busy (`JobTimeoutRecoveryService`, a transition job that timed out or was cancelled): the recovery
+  faults the reloaded row — the last committed state; the stranded hop committed nothing, so there is no open
+  record of it and `retry` answers `Instance:100028`; the reserved `cancel` closes it.
 
 ## Observability
 

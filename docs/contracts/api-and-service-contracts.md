@@ -463,10 +463,17 @@ instance — and nothing is capped inline any more, because no surface embeds th
   workaround.
 - Retry re-runs the instance's latest **unfinished transition record**. A hop that fails before its
   record is saved — its `mapping` throws, the merged data fails the master schema, the instance key is
-  taken — now saves that record unfinished first (best effort), so retry re-runs it (vnext#1252). Earlier builds
+  taken — still leaves that record unfinished (the fault writes it), so retry re-runs it (vnext#1252). Earlier builds
   saved nothing and retry answered `400` with `Instance:100028`. This covers the hops a caller asks
   for: manual transitions, `updateData` and the reserved `cancel`. An automatic, scheduled or event hop
   is still not re-run by retry (vnext#1338).
+- Retry re-runs **every task** of the faulted hop, from the instance's last committed state: a failed hop
+  writes nothing of its own work (no data, no state change), so nothing of it is skipped. Earlier builds
+  skipped the tasks that had succeeded before the failure and kept their data. The tasks' services see the
+  call again and own their idempotency. `functions/tasks` lists the faulted attempt's rows (the failing
+  task's included) until the retry's own rows replace them. The faulted instance rests at the source state of
+  the failed hop with its pre-hop data; before, an OnEntry failure left it in the target state. Consequences, each
+  with before/after: [What a fault leaves](../architecture/workflow-execution-pipeline.md#what-a-fault-leaves--observable-consequences).
 - The re-run hop gets the **retry's** body, never the failed request's: a mapping runs on what the
   retry sends. The failed request's body stays on its record (`GET …/transitions`) for a client that
   wants to send it again.

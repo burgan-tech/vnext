@@ -144,13 +144,15 @@ rows that reference it.
 
 - A task is not listed by `functions/tasks` while its hop runs: the rows become visible when the hop
   commits. A hop interrupted by a crash leaves no row and its tasks run again.
-- A retried hop reuses its transition record: the probe (`FindByTransitionAndTaskAsync`, in a unit of
-  work of its own) finds the previous attempt's row by `ExecutionKey`, and the flush updates it
-  set-based (`MarkCompletedAsync`) instead of inserting a second one. The engine's in-hop retry of a task
-  restages the same occurrence: one row, the last attempt's.
-- A task step's failure save (the incident) is a hop flush: the journal rows of the tasks that ran commit
-  with it, together with their data, so the retry's skip of already-succeeded tasks
-  (`GetSuccessfulTaskIdsAsync`) finds both.
+- A hop that fails is discarded, and the fault writes the journal rows of the tasks it ran — the failing
+  task's row (`Faulted`, with its error `Response`) and the rows of the tasks that ran before it — together
+  with the Faulted instance and its unfinished record: evidence of which calls were made. None of their
+  data is written.
+- A retried hop reuses its transition record and runs every task again (nothing is skipped or probed);
+  its write — its flush, or its own fault — deletes the rows the earlier attempt left on the record and
+  inserts its own (`DeleteByTransitionIdAsync`, same transaction). A record's journal is the rows of its
+  latest attempt. The engine's in-hop retry of a task restages the same occurrence: one row, the last
+  attempt's.
 - Extension/Function tasks and `history: none` keep no journal.
 
 Since one data version is written per hop, the journal's `Response` is where a single task's own output

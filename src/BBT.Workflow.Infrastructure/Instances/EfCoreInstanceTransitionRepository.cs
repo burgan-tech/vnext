@@ -86,13 +86,6 @@ public class EfCoreInstanceTransitionRepository(
     }
 
     /// <inheritdoc />
-    public async Task ForgetAsync(InstanceTransition transition)
-    {
-        var context = await GetDbContextAsync();
-        context.Entry(transition).State = EntityState.Detached;
-    }
-
-    /// <inheritdoc />
     public async Task UpdateCompletedAsync(InstanceTransition transition, CancellationToken cancellationToken)
     {
         // Writes EVERY column InstanceTransition.Completed() mutates, so the statement is

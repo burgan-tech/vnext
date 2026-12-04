@@ -14,62 +14,96 @@ namespace BBT.Workflow.Instances;
 /// </para>
 /// <para>
 /// One row per task occurrence: a second staging under the same <see cref="InstanceTask.ExecutionKey"/> (the engine's
-/// in-hop retry of a task) replaces the first, and keeps the first one's <see cref="StagedTask.ExistsInDatabase"/> —
-/// a row a retried hop reused stays an UPDATE, whichever attempt completes it.
+/// in-hop retry of a task) replaces the first.
+/// </para>
+/// <para>
+/// A transition record's journal is the rows of its LATEST attempt. A retry re-runs every task of the faulted hop on the
+/// record that hop left (<see cref="ReplaceRowsOf"/>): the write of the retry — its flush, or its own fault — deletes the
+/// rows the earlier attempt left before it inserts its own. Nothing is skipped and nothing is looked up per task.
 /// </para>
 /// </remarks>
 public sealed class InstanceTaskJournal
 {
     private readonly Lock _lock = new();
-    private readonly List<StagedTask> _staged = [];
+    private readonly List<InstanceTask> _staged = [];
+    private Guid? _replacesRowsOf;
 
-    /// <summary>True when a row is staged and not written yet.</summary>
+    /// <summary>True when a row is staged, or earlier rows are to be replaced, and not written yet.</summary>
     public bool HasPending
     {
-        get { lock (_lock) return _staged.Count > 0; }
+        get { lock (_lock) return _staged.Count > 0 || _replacesRowsOf is not null; }
     }
 
     /// <summary>The staged rows, in staging order (a copy).</summary>
-    public IReadOnlyList<StagedTask> Pending
+    public IReadOnlyList<InstanceTask> Pending
     {
         get { lock (_lock) return [.. _staged]; }
     }
 
     /// <summary>
-    /// Stages <paramref name="task"/>'s final row. <paramref name="existsInDatabase"/> is true for a row an earlier
-    /// attempt of the hop wrote and a retry reused: the flush updates it instead of inserting it.
+    /// The transition record whose rows from an earlier attempt the next write deletes before inserting
+    /// <see cref="Pending"/>; null when the running hop's record is new.
     /// </summary>
-    public void Stage(InstanceTask task, bool existsInDatabase)
+    public Guid? ReplacesRowsOf
+    {
+        get { lock (_lock) return _replacesRowsOf; }
+    }
+
+    /// <summary>Stages <paramref name="task"/>'s final row.</summary>
+    public void Stage(InstanceTask task)
     {
         ArgumentNullException.ThrowIfNull(task);
 
         lock (_lock)
         {
-            var index = _staged.FindIndex(staged => IsSameOccurrence(staged.Task, task));
+            var index = _staged.FindIndex(staged => IsSameOccurrence(staged, task));
             if (index < 0)
-            {
-                _staged.Add(new StagedTask(task, existsInDatabase));
-                return;
-            }
-
-            var previous = _staged[index];
-            _staged[index] = new StagedTask(task, previous.ExistsInDatabase || existsInDatabase);
+                _staged.Add(task);
+            else
+                _staged[index] = task;
         }
     }
 
     /// <summary>
-    /// Removes the rows a flush has committed. A row staged again after the flush read the journal (a newer object for
-    /// the same occurrence) stays pending.
+    /// Marks the running hop as a new attempt on <paramref name="transitionId"/>, a record an earlier attempt already
+    /// wrote rows for (a retry of the faulted hop): the next write replaces those rows.
     /// </summary>
-    public void MarkWritten(IReadOnlyCollection<StagedTask> written)
+    public void ReplaceRowsOf(Guid transitionId)
+    {
+        lock (_lock)
+        {
+            _replacesRowsOf = transitionId;
+        }
+    }
+
+    /// <summary>
+    /// Removes what a write has committed: the rows it inserted and the replacement it carried. A row staged again after
+    /// the write read the journal (a newer object for the same occurrence) stays pending.
+    /// </summary>
+    public void MarkWritten(IReadOnlyCollection<InstanceTask> written, Guid? replacedRowsOf)
     {
         ArgumentNullException.ThrowIfNull(written);
-        if (written.Count == 0)
-            return;
 
         lock (_lock)
         {
-            _staged.RemoveAll(staged => written.Any(w => ReferenceEquals(w.Task, staged.Task)));
+            if (replacedRowsOf is not null && _replacesRowsOf == replacedRowsOf)
+                _replacesRowsOf = null;
+
+            if (written.Count > 0)
+                _staged.RemoveAll(staged => written.Any(w => ReferenceEquals(w, staged)));
+        }
+    }
+
+    /// <summary>
+    /// Empties the journal: the hop failed and is discarded. The caller takes <see cref="Pending"/> and
+    /// <see cref="ReplacesRowsOf"/> first when the fault writes them.
+    /// </summary>
+    public void Discard()
+    {
+        lock (_lock)
+        {
+            _staged.Clear();
+            _replacesRowsOf = null;
         }
     }
 
@@ -78,8 +112,3 @@ public sealed class InstanceTaskJournal
             ? string.Equals(left.ExecutionKey, right.ExecutionKey, StringComparison.Ordinal)
             : left.Id == right.Id;
 }
-
-/// <summary>A task journal row staged by a hop.</summary>
-/// <param name="Task">The row, with its final status, payloads and timings.</param>
-/// <param name="ExistsInDatabase">True when the row is already in the database (reused by a retried hop).</param>
-public readonly record struct StagedTask(InstanceTask Task, bool ExistsInDatabase);
