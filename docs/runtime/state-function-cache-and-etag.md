@@ -446,7 +446,7 @@ callerScope = h(roles | actor identity | culture | requested extensions)   # ver
   `GetInstanceOutput` field to the fingerprint members it is built from; a field added without an entry, a
   fingerprint member no field reads, or a member whose change does not move the ETag fails the build
   (`InstanceGet_EveryBodyField_IsCoveredByAnEtagTerm_OrANamedExemption`, `ComputeInstanceEtag_ChangesWithEveryFingerprintMember`).
-- **A GET that runs an extension takes the full path (no extension staleness).** Before the fast path is tried,
+- **A GET that runs an extension is never a 304.** Before the fast path is tried,
   `TryAnswerInstanceNotModifiedAsync` asks whether any extension would run for this request at
   `ExtensionScope.GetInstance`, with the selection the build itself uses (`InstanceExtensionService`
   `HasApplicableCoreExtensionsAsync` / `HasApplicableWorkflowExtensionsAsync`, sharing `IsExecutable` with
@@ -455,9 +455,12 @@ callerScope = h(roles | actor identity | culture | requested extensions)   # ver
   fingerprint's `Flow`/`FlowVersion`) — `DefinedFlows` unless the request names other extensions only,
   `GlobalAndRequested` / `DefinedFlowAndRequested` only when the request's `extensions` names them (case-insensitive).
   A named extension that is not defined, does not resolve or is out of scope selects nothing, as in the build. When
-  one applies, the read is answered as before this release: the body is built, the extensions run and the ETag is the
-  hash of that body (`IRepresentationEtagService.Generate`), so a 304 needs the whole body, extension output
-  included, unchanged, and a changed extension answer with no instance write is a 200 with the fresh value. The
+  one applies, `If-None-Match` is not evaluated: the body is built, the extensions run and the answer is a 200 with the
+  data and the extension output, even when the body is unchanged. The response still carries the body-hash ETag
+  (`IRepresentationEtagService.Generate`), the validator of what was sent. The same holds for a pinned `?version=`
+  read and for a caller whose roles did not resolve (`ExtensionsApplyAsync` on the full path). Before this release
+  such a read answered 304 when the built body's hash matched. A core `Global` extension scoped `GetInstance` or
+  `Everywhere` is domain-wide, so it turns the 304 off for every instance GET of the domain. The
   decision reads the component cache only (no database command when warm). Flows and requests with no applicable
   extension keep the one-projection fast path. A schema component republished under the same flow version is the
   data function's known nuance.

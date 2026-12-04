@@ -27,8 +27,10 @@ status: pending
 - **Instance GET 304 without loading data.** `GET …/instances/{instance}` with `If-None-Match` (latest read) answers
   `304` from the instance row, after the row-security check (a caller who may not see the instance still gets `404`).
   This applies only when no extension runs for the read. When at least one does (a core `Global` extension, one the
-  flow defines, or a requested one), the GET behaves as before: the body is built, the extensions run and the ETag
-  is the body's hash, so a changed extension result is a `200` — extension output is never stale. The latest-read
+  flow defines, or a requested one), the GET is always a `200` with the data and the extension output, even when
+  nothing changed: `If-None-Match` is not evaluated (before this release such a read was a `304` on a matching
+  body hash). The response still carries an ETag (the body's hash). A domain-wide core `Global` extension therefore
+  turns the `304` off for every instance GET of the domain. The latest-read
   ETag of a read without extensions changes once.
 - **The entity ETag does not change.** `X-Entity-ETag`, `entityEtag` in bodies and the history items' `eTag` keep the
   data row's own ETag, same value and format; no write takes it as a precondition.
@@ -49,7 +51,7 @@ Source of truth: `vnext-meta/unreleased/instance-data-head-on-instance-row.json`
   replaced `versionNo`.
 - `docs/components/workflow.md` (line ~1047, and the English twin): the data row identity sentence
   ("`MAX(VersionNo)+1`") becomes "the next per-instance `sequence` (`MAX(Sequence)+1` under the instance row lock)".
-- Instance GET page: a conditional-read paragraph (`If-None-Match` → `304`, a read that runs extensions keeps the body-hash ETag, pinned
+- Instance GET page: a conditional-read paragraph (`If-None-Match` → `304`, a read that runs extensions is always a `200`, pinned
   `?version=` keeps the body-hash ETag).
 - State function / long-poll page: since `v16` the ETag moves on a data-only write; one-time ETag change on upgrade.
 - Release notes / breaking-changes blog: the four migration entries above, with the operator steps of
