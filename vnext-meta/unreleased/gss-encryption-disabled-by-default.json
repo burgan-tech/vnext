@@ -1,0 +1,20 @@
+{
+  "releaseNote": {
+    "summary": "Fixes hosts exiting with code 139 (SIGSEGV, nothing logged) when PostgreSQL connections open at the same time: GSS encryption is off unless the connection string asks for it.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "gss-encryption-disabled-unless-stated",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "ConnectionStrings:Default, ConnectionStrings:Inbox / Outbox / Migrator, ConnectionStrings:Domains:<domain>; /etc/krb5.conf in the Orchestration, Inbox, Outbox and DbMigrator images",
+      "since": "next",
+      "severity": "warning",
+      "title": "PostgreSQL connections no longer probe GSSAPI unless the connection string states a GSS mode",
+      "description": "Orchestration, the Inbox and Outbox workers and the DbMigrator now add 'GSS Encryption Mode=Disable' to their PostgreSQL connection strings when the string does not state a mode. Npgsql's default (Prefer) calls GSSAPI for every new physical connection; on the Alpine images MIT krb5 then resolves the server name through musl's gethostbyname2, which is not thread-safe, and two connections opening at the same time could crash the process with SIGSEGV: exit code 139, OOMKilled false, no exception in the log (vnext#1294). It needed a cold connection pool and parallel work, so it showed after a restart, an upgrade or a publish. It became possible in the release that added krb5-libs to the images. As a second guard the four Alpine images now set dns_canonicalize_hostname = false in /etc/krb5.conf, which also covers a connection that states a GSS mode and a script plugin that opens its own connection.",
+      "action": "None for a deployment that does not use Kerberos. A deployment that authenticates or encrypts PostgreSQL connections through Kerberos must state 'GSS Encryption Mode=Prefer' (or Require) in the connection string, and one that mounts its own /etc/krb5.conf must keep 'dns_canonicalize_hostname = false' in [libdefaults]. On a release without this change, add 'GSS Encryption Mode=Disable' to every runtime connection string by hand (docs/runtime/database-connection-roles.md)."
+    }
+  ]
+}

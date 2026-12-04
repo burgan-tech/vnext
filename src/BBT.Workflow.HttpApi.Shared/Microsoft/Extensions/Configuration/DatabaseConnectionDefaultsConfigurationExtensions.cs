@@ -5,10 +5,19 @@ namespace Microsoft.Extensions.Configuration;
 /// <summary>
 /// Normalises the PostgreSQL connection strings of a host before any service reads them.
 /// <para>
-/// It only adds <c>Application Name</c>, taken from <c>OTEL_SERVICE_NAME</c>, <c>DAPR_APP_ID</c> or the
+/// It adds <c>Application Name</c>, taken from <c>OTEL_SERVICE_NAME</c>, <c>DAPR_APP_ID</c> or the
 /// given fallback, so <c>pg_stat_activity</c> (and PgBouncer's <c>SHOW CLIENTS</c>) shows which host
 /// owns a connection; with an empty <c>application_name</c> nobody could tell. A name already present in
-/// the connection string wins, and nothing else in the string is changed.
+/// the connection string wins.
+/// </para>
+/// <para>
+/// It also adds <c>GSS Encryption Mode=Disable</c>. Npgsql's default is <c>Prefer</c>, which calls
+/// GSSAPI for every new physical connection. On the Alpine images MIT krb5 resolves the server name
+/// through musl's <c>gethostbyname2</c>, which is not thread-safe, so two connections opening at the
+/// same time can crash the process with SIGSEGV (exit 139, nothing logged; vnext#1294). The runtime
+/// does not use Kerberos, so the probe is switched off. A mode written in the connection string wins:
+/// a deployment that needs GSS encryption states <c>GSS Encryption Mode=Prefer</c> or <c>Require</c>.
+/// Nothing else in the string is changed.
 /// </para>
 /// <para>
 /// A host may also name a <b>connection role</b> (<see cref="InboxRole"/>, <see cref="OutboxRole"/>,
@@ -38,10 +47,13 @@ public static class DatabaseConnectionDefaultsConfigurationExtensions
 
     private const string DefaultKey = "ConnectionStrings:Default";
 
+    /// <summary>Connection-string keyword of <see cref="NpgsqlConnectionStringBuilder.GssEncryptionMode"/>.</summary>
+    private const string GssEncryptionModeKeyword = "GSS Encryption Mode";
+
     /// <summary>
-    /// Resolves the host's connection role (when given), then applies the application name to
-    /// <c>ConnectionStrings:Default</c> and every <c>ConnectionStrings:Domains:*</c> entry and layers the
-    /// result over the existing sources. Call after every source that may supply a connection string
+    /// Resolves the host's connection role (when given), then applies the application name and the GSS
+    /// encryption default to <c>ConnectionStrings:Default</c> and every
+    /// <c>ConnectionStrings:Domains:*</c> entry and layers the result over the existing sources. Call after every source that may supply a connection string
     /// (secret store included).
     /// </summary>
     /// <param name="configuration">The host's configuration manager.</param>
@@ -86,7 +98,7 @@ public static class DatabaseConnectionDefaultsConfigurationExtensions
                 return;
             }
 
-            // The role's string wins for the whole process; an explicit Application Name in it is kept.
+            // The role's string wins for the whole process; an explicit Application Name or GSS mode in it is kept.
             overrides[DefaultKey] = Apply(roleValue, applicationName);
         }
 
@@ -107,8 +119,12 @@ public static class DatabaseConnectionDefaultsConfigurationExtensions
     }
 
     /// <summary>
-    /// Adds the application name to one connection string unless it already states one.
+    /// Adds the application name and <c>GSS Encryption Mode=Disable</c> to one connection string, each
+    /// only when the string does not already state it.
     /// </summary>
+    /// <param name="connectionString">The connection string as configured.</param>
+    /// <param name="applicationName">The name to add; null or blank adds none.</param>
+    /// <returns>The normalised string, or the input itself when nothing had to be added.</returns>
     public static string Apply(string connectionString, string? applicationName)
     {
         NpgsqlConnectionStringBuilder builder;
@@ -122,14 +138,31 @@ public static class DatabaseConnectionDefaultsConfigurationExtensions
             return connectionString;
         }
 
-        if (!string.IsNullOrWhiteSpace(builder.ApplicationName) || string.IsNullOrWhiteSpace(applicationName))
+        var changed = false;
+
+        if (string.IsNullOrWhiteSpace(builder.ApplicationName) && !string.IsNullOrWhiteSpace(applicationName))
         {
-            return connectionString;
+            builder.ApplicationName = applicationName;
+            changed = true;
         }
 
-        builder.ApplicationName = applicationName;
-        return builder.ConnectionString;
+        // Only an absent keyword is filled in: an explicit Prefer or Require is a deployment's decision.
+        if (!States(builder, GssEncryptionModeKeyword))
+        {
+            builder.GssEncryptionMode = GssEncryptionMode.Disable;
+            changed = true;
+        }
+
+        return changed ? builder.ConnectionString : connectionString;
     }
+
+    /// <summary>
+    /// Whether the connection string itself wrote the keyword. <c>Keys</c> lists only the keywords that
+    /// were stated, under their canonical spelling; <c>ContainsKey</c> answers true for every keyword
+    /// Npgsql knows, stated or not, so it cannot tell an explicit default from an absent one.
+    /// </summary>
+    private static bool States(NpgsqlConnectionStringBuilder builder, string canonicalKeyword) =>
+        builder.Keys.Cast<string>().Contains(canonicalKeyword, StringComparer.OrdinalIgnoreCase);
 
     private static string FirstNonEmpty(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? string.Empty;
