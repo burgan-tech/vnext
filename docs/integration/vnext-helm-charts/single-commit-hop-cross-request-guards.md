@@ -1,6 +1,6 @@
 ---
 product: vnext-helm-charts
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: https://github.com/burgan-tech/vnext/pull/1397 (stacked on https://github.com/burgan-tech/vnext/pull/1396)
-- Milestone: v0.0.109
+- Milestone: v1.0.0
 
 ## What changed in the runtime
 

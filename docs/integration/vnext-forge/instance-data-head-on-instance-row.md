@@ -1,6 +1,6 @@
 ---
 product: vnext-forge
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: not opened yet (branch `claude/single-commit-hop-phase5a-d5cb28`, single-commit hop Phase 5A).
-- Milestone: v0.0.109 (whether it ships under v0.0.109 or 1.0.0 is not decided yet).
+- Milestone: v1.0.0 (whether it ships under v1.0.0 or 1.0.0 is not decided yet).
 
 ## What changed in the runtime
 

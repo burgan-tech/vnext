@@ -1,6 +1,6 @@
 ---
 product: vnext-docs
-milestone: v0.0.109
+milestone: v1.0.0
 status: pending
 ---
 
@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: https://github.com/burgan-tech/vnext/pull/1396 (stacked on https://github.com/burgan-tech/vnext/pull/1395)
-- Milestone: v0.0.109
+- Milestone: v1.0.0
 - Follows [single-commit-hop-task-data](single-commit-hop-task-data.md) (one data version per hop).
 
 ## What changed in the runtime
@@ -64,7 +64,7 @@ fault and § What a fault leaves, `docs/runtime/instance-incident-persistence.md
     its source state without those timers;
   - a SubProcess task saves its correlation the same way as the job row, and the child it started keeps running;
   - anything a called service did — side effects outside the runtime are never undone.
-- **Release notes v0.0.109:** name the change, the five consequences and the retry change.
+- **Release notes v1.0.0:** name the change, the five consequences and the retry change.
 
 ## Contract and examples
 
