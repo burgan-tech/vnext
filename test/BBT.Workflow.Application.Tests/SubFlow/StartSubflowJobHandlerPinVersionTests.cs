@@ -164,6 +164,16 @@ public class StartSubflowJobHandlerPinVersionTests
     }
 
     [Fact]
+    public async Task Start_ShouldNotWrite_WhenChildRunsTheAuthoredVersion()
+    {
+        // A full version reference resolves to itself: the pin would rewrite the same value.
+        var (correlation, repository, _, _, _) = await RunAsync("1.0");
+
+        correlation.SubFlowVersion.ShouldBe("1.0");
+        await repository.DidNotReceiveWithAnyArgs().TryPinSubFlowVersionAsync(default, default!, default);
+    }
+
+    [Fact]
     public async Task Start_ShouldSucceed_WhenPinThrows()
     {
         var (_, _, logger, _, _) = await RunAsync("1.0.3", r => r

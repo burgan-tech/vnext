@@ -145,7 +145,9 @@ own resume inside the start still sees the authored value), and a failed pin onl
 The pin is one single-column `UPDATE` (`TryPinSubFlowVersionAsync`), because a sync child has already
 closed this correlation in its own scope by then. The handler pins its tracked copy too, so a later
 whole-graph save cannot put the authored value back; the repository then accepts that copy's two
-pinned columns as persisted, so the unit of work's final save does not write them a second time.
+pinned columns as persisted, so the unit of work's final save does not write them a second time. A child
+that runs exactly the authored version (a full version reference such as `1.0.0`) has nothing to pin, and
+no `UPDATE` is sent.
 
 The council session `2026-09-22-sync-subprocess-continuation-admission` closed `VOID` on this rule:
 the sync/async divergence was a **symptom of the invalid definition**, not a runtime defect to patch
