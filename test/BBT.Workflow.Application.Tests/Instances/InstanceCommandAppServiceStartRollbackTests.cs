@@ -141,7 +141,7 @@ public sealed class InstanceCommandAppServiceStartRollbackTests : IDisposable
         _inserted.ShouldNotBeNull().IsBusy.ShouldBe(flowType == "S");
         await _uow.Received(1).RollbackAsync(Arg.Any<CancellationToken>());
         await _uow.DidNotReceive().CommitAsync(Arg.Any<CancellationToken>());
-        await _dataWrite.DidNotReceiveWithAnyArgs().AppendAsync(default!, default!, default);
+        await _dataWrite.DidNotReceiveWithAnyArgs().AppendCreatedAsync(default!, default!, default, default);
         await _execution.DidNotReceiveWithAnyArgs().ExecuteTransitionAsync(default!, default);
     }
 
@@ -156,7 +156,7 @@ public sealed class InstanceCommandAppServiceStartRollbackTests : IDisposable
 
         result.IsSuccess.ShouldBeTrue();
         await _uow.DidNotReceive().RollbackAsync(Arg.Any<CancellationToken>());
-        await _dataWrite.ReceivedWithAnyArgs(1).AppendAsync(default!, default!, default);
+        await _dataWrite.ReceivedWithAnyArgs(1).AppendCreatedAsync(default!, default!, default, default);
         // The start transition runs against the committed instance, never an uncommitted one.
         Received.InOrder(() =>
         {
@@ -231,7 +231,7 @@ public sealed class InstanceCommandAppServiceStartRollbackTests : IDisposable
         var result = await _service.StartAsync(CreateInput(), CancellationToken.None);
 
         result.IsSuccess.ShouldBe(mappingSucceeds);
-        await _dataWrite.DidNotReceiveWithAnyArgs().AppendAsync(default!, default!, default);
+        await _dataWrite.DidNotReceiveWithAnyArgs().AppendCreatedAsync(default!, default!, default, default);
         await _uow.Received(mappingSucceeds ? 1 : 0).CommitAsync(Arg.Any<CancellationToken>());
         await _uow.Received(mappingSucceeds ? 0 : 1).RollbackAsync(Arg.Any<CancellationToken>());
     }
@@ -243,7 +243,7 @@ public sealed class InstanceCommandAppServiceStartRollbackTests : IDisposable
     [Fact]
     public async Task InitialDataAppendThrows_PropagatesAndCommitsNothing()
     {
-        _dataWrite.AppendAsync(default!, default!, default)
+        _dataWrite.AppendCreatedAsync(default!, default!, default, default)
             .ReturnsForAnyArgs<Task<InstanceData?>>(_ => throw new InvalidOperationException("lock timeout"));
 
         await Should.ThrowAsync<InvalidOperationException>(

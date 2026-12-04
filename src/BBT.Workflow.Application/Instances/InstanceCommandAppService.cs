@@ -446,7 +446,7 @@ public sealed class InstanceCommandAppService(
 
     /// <summary>
     /// Maps the start payload and appends the initial data version IMMEDIATELY through the
-    /// InstanceData write service (identity computed under the per-instance row lock).
+    /// InstanceData write service, inside the creation transaction that inserted the row.
     /// </summary>
     private async Task<Result<(Definitions.Workflow Workflow, Instance Instance)>> MapAndAppendInstanceDataAsync(
         (Definitions.Workflow Workflow, Instance Instance) data,
@@ -474,12 +474,13 @@ public sealed class InstanceCommandAppService(
                 // payload again in the pipeline, where the data is buffered until the single write.
                 if (mappedData != null && !data.Workflow.SuppressesHistory)
                 {
-                    await instanceDataWriteService.AppendAsync(
+                    // The instance row is this transaction's own, not committed: no row lock to take.
+                    await instanceDataWriteService.AppendCreatedAsync(
                         data.Instance,
                         new JsonData(mappedData),
                         data.Workflow.StartTransition.VersionStrategy,
-                        cancellationToken,
-                        data.Workflow);
+                        data.Workflow,
+                        cancellationToken);
                 }
             })
             .MapAsync(_ => data);

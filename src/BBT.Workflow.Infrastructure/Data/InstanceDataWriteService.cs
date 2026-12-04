@@ -112,6 +112,48 @@ public sealed class InstanceDataWriteService(
     }
 
     /// <inheritdoc />
+    public async Task<InstanceData?> AppendCreatedAsync(
+        Instance instance,
+        JsonData delta,
+        VersionStrategy? versionStrategy,
+        Definitions.Workflow? workflow,
+        CancellationToken cancellationToken = default)
+    {
+        var schema = await LoadSchemaAsync(workflow, cancellationToken);
+        delta = await OffloadFilesAsync(instance, workflow, schema, delta, cancellationToken);
+
+        using (await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken))
+        {
+            var context = await dbContextProvider.GetDbContextAsync();
+            if (context.Database.CurrentTransaction is null || KnownHeadOf(instance) is not null)
+            {
+                // Not a creation inside its own transaction: the row may be visible to other writers.
+                return await AppendCoreAsync(instance, delta, versionStrategy, schema, cancellationToken);
+            }
+
+            var gate = ContextGates.GetValue(context, static _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                instance.NoteStateAtDataWrite(instance.CurrentState);
+                return await AppendLockedAsync(
+                    context, instance, head: null, delta, versionStrategy, schema,
+                    versionResolver: null, touchInstance: false, acceptIntoAggregate: true,
+                    restoreSessionTimeouts: false, cancellationToken, setSessionTimeouts: true);
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.QueryCanceled)
+            {
+                logger.InstanceDataWriteStatementTimeout(instance.Id, executionOptions.Value.InstanceDataWrite.StatementTimeoutMs);
+                throw new InstanceDataWriteTimeoutException(instance.Id);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+    }
+
+    /// <inheritdoc />
     public async Task<InstanceData?> WriteBufferAsync(
         Instance instance,
         Definitions.Workflow? workflow,
@@ -330,7 +372,8 @@ public sealed class InstanceDataWriteService(
         bool touchInstance,
         bool acceptIntoAggregate,
         bool restoreSessionTimeouts,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool setSessionTimeouts = false)
     {
         var schema = ResolveSchema(schemaLoad, head);
         delta = StripComputedFields(schema, delta);
@@ -377,7 +420,7 @@ public sealed class InstanceDataWriteService(
         var row = new InstanceData(Guid.NewGuid(), instance.Id, plan.Version, stored, dataHash, isLatest: true);
 
         await PersistAsync(context, instance, row, demoteStaleLatest: head is not null, touchInstance, cancellationToken,
-            restoreSessionTimeouts);
+            restoreSessionTimeouts, setSessionTimeouts);
         if (acceptIntoAggregate)
             AcceptIntoAggregate(context, instance, row, demotedStaleLatest: head is not null);
         return row;
@@ -795,7 +838,8 @@ public sealed class InstanceDataWriteService(
         bool demoteStaleLatest,
         bool touchInstance,
         CancellationToken cancellationToken,
-        bool restoreSessionTimeouts = false)
+        bool restoreSessionTimeouts = false,
+        bool setSessionTimeouts = false)
     {
         var schema = SanitizeIdentifier(context.CurrentSchemaName ?? "public");
 
@@ -806,6 +850,15 @@ public sealed class InstanceDataWriteService(
         var transaction = (NpgsqlTransaction?)context.Database.CurrentTransaction?.GetDbTransaction();
 
         await using var batch = new NpgsqlBatch(connection, transaction);
+
+        // A creation append has no lock prologue to carry the transaction's timeouts: they ride this batch instead,
+        // with the same values and scope the prologue gives them.
+        if (setSessionTimeouts)
+        {
+            var options = executionOptions.Value.InstanceDataWrite;
+            batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL lock_timeout = '{options.LockTimeoutMs}ms'"));
+            batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL statement_timeout = '{options.StatementTimeoutMs}ms'"));
+        }
 
         NpgsqlBatchCommand? demote = null;
         if (demoteStaleLatest)

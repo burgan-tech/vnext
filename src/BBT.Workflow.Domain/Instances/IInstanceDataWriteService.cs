@@ -70,6 +70,30 @@ public interface IInstanceDataWriteService
         bool touchInstance = false);
 
     /// <summary>
+    /// Writes the initial data version of an instance the CURRENT transaction has just inserted (instance creation).
+    /// The same row as <see cref="AppendAsync"/> would write — same merge, dedup, validation, x-encryption and
+    /// x-storage handling, same head columns — without the row-lock prologue: the instance row is not committed, so
+    /// no other writer can see it, and it has no head. The transaction-scoped timeouts and the INSERT go in ONE round
+    /// trip.
+    /// <para>
+    /// When no transaction is open or the aggregate already holds a data row, the append is not a creation and takes
+    /// the locked path of <see cref="AppendAsync"/> instead.
+    /// </para>
+    /// </summary>
+    /// <param name="instance">The just-inserted aggregate; refreshed in memory with the persisted row.</param>
+    /// <param name="delta">The mapped start payload.</param>
+    /// <param name="versionStrategy">The start transition's version strategy; null behaves as None.</param>
+    /// <param name="workflow">The instance's workflow definition (master-schema validation).</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    /// <returns>The persisted row, or <c>null</c> when the payload produced no content.</returns>
+    Task<InstanceData?> AppendCreatedAsync(
+        Instance instance,
+        JsonData delta,
+        VersionStrategy? versionStrategy,
+        Definitions.Workflow? workflow,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Appends a row with an EXPLICIT, caller-authored version (the definition publish path):
     /// no merge — the payload is stored as authored. Under the same row lock, an existing row
     /// with the same version short-circuits (returns it, no write); otherwise the head

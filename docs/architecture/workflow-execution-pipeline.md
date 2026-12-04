@@ -288,7 +288,10 @@ writes the data of the stage's completed hops, never the failed hop's appends); 
 
 **Not hops — the short funnel.** `updateData` (its body and its own tasks' output), SubFlow output mapping,
 publish and instance creation write their data at once through `IInstanceDataWriteService.AppendAsync`. Their
-task journal rows still ride the hop's flush.
+task journal rows still ride the hop's flush. Instance creation uses `AppendCreatedAsync`: the row was inserted by
+the creation transaction and is not committed, so no other writer can see it and it has no head — the append skips
+the row-lock prologue (`Db.LockAndReadHead`) and sends the transaction's timeouts with the INSERT, one round trip
+instead of two. Outside its own creation transaction (or with a head already held) it takes the locked path.
 
 ### Failure: discard, then fault
 
