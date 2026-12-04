@@ -48,17 +48,20 @@ Source of truth: `vnext-meta/unreleased/instance-data-head-on-instance-row.json`
     `If-None-Match: E` → `200` (was `304` before `v16`), body `entityEtag` changed.
   - Instance GET: GET → ETag G; GET with `If-None-Match: G` → `304`; `updateData` → GET with `G` → `200`.
     With row security: a request whose row rule excludes the instance, sending a matching `G`, gets `404`, never
-    `304`. With a `Global` extension whose output changes between calls (a MockLab counter): GET with `G` → `304` (accepted
-    staleness, pinned so a later change is a decision, not an accident).
+    `304`. With a `Global` extension whose output changes between calls (a MockLab counter) and no instance write: GET
+    with `G` → `200` with the fresh extension value and a new ETag (a read that runs an extension takes the full path,
+    body-hash ETag; `InstanceGetEtagLab` test E flips from `304` to this). Repeating with the new ETag while the
+    counter does not move → `304`.
   - Pinned read: after 1.0.0 → 1.0.1 → 1.1.0, `GET …?version=1.0.1` and `functions/data?version=1.0` return the
     1.0.1 data; `?version=9.9.9` → not found as before.
-- **DbCostLab:** four new rows (Db.* spans per request; flow without extensions, no row security):
+- **DbCostLab:** five new rows (Db.* spans per request; no row security; flow without extensions except `get-instance-304-extended`):
 
   | Row | Before (master) | After (this runtime) | Note |
   |---|---|---|---|
   | `get-instance-304` (latest, matching `If-None-Match`) | 2 (instance + latest row, open correlations) plus the full body build | 1 (instance-row projection) | +1 row-security probe when the flow declares `rowSecurity`, both columns |
   | `data-function-304` | 1 fingerprint (joined the `IsLatest` row) | 1 fingerprint (instance row only, no `InstancesData`) | count unchanged; the SQL no longer touches `InstancesData` |
   | `state-function-304` | baseline (measure) | same as before | count unchanged; ETag changes once on upgrade |
+  | `get-instance-304-extended` (latest, matching body-hash `If-None-Match`, flow with an applicable extension, unchanged output) | 2 plus the full body build and the extension run | flow-defined extension: 3 (instance-row projection, then the same full path); core `Global` extension: 2 (decided before the projection) | the extension decision reads the component cache only; this read never gets the 1-command path |
   | `get-instance-version` (`?version=` older than latest, instance with N data rows) | 3 (instance, **all N data rows with bodies**, correlations) | 4 (instance + latest row, correlations, candidate version strings, the one row) | +1 command, bodies read N → 2; set the ceiling from the measured value |
 
   Existing rows: unchanged Db.* counts expected — the data write keeps its two round trips
