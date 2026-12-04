@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Http;
 
 namespace BBT.Workflow.Headers;
@@ -10,6 +11,14 @@ namespace BBT.Workflow.Headers;
 /// This implementation uses <see cref="IHttpContextAccessor"/> to access the current HTTP context
 /// and stores headers in the <see cref="Microsoft.AspNetCore.Http.HttpContext.Items"/> collection.
 /// Headers are maintained for the duration of the HTTP request.
+/// <para>
+/// Thread-safe: same-order trigger-family tasks (Start, DirectTrigger, SubProcess) run in parallel and each
+/// in-process start / transition writes its workflow header into the store of the request that started them.
+/// The store is created under a per-request lock (<see cref="HttpContext.Items"/> and its lazy feature are not
+/// thread-safe) and is a <see cref="ConcurrentDictionary{TKey,TValue}"/>, so a concurrent write can no longer
+/// leave a torn entry whose null name Kestrel rejects ("Header name cannot be a null or empty string").
+/// Same name: the last write wins, as before.
+/// </para>
 /// </remarks>
 /// <param name="httpContextAccessor">The HTTP context accessor for accessing the current request context.</param>
 internal sealed class HttpContextHeaderService(IHttpContextAccessor httpContextAccessor) : IHeaderService
@@ -31,14 +40,8 @@ internal sealed class HttpContextHeaderService(IHttpContextAccessor httpContextA
 
         var httpContext = httpContextAccessor.HttpContext;
         if (httpContext == null) return;
-        
-        if (!httpContext.Items.ContainsKey(HeaderKey))
-        {
-            httpContext.Items[HeaderKey] = new Dictionary<string, string>();
-        }
 
-        var headers = (Dictionary<string, string>)httpContext.Items[HeaderKey]!;
-        headers[key] = value;
+        GetOrCreateStore(httpContext)[key] = value;
     }
 
     /// <inheritdoc />
@@ -52,11 +55,31 @@ internal sealed class HttpContextHeaderService(IHttpContextAccessor httpContextA
         if (httpContext == null)
             return new Dictionary<string, string>();
 
-        if (!httpContext.Items.TryGetValue(HeaderKey, out var obj))
+        lock (httpContext)
         {
-            return new Dictionary<string, string>();
+            return httpContext.Items.TryGetValue(HeaderKey, out var obj)
+                ? obj as IReadOnlyDictionary<string, string>
+                : new Dictionary<string, string>();
         }
+    }
 
-        return obj as IReadOnlyDictionary<string, string>;
+    /// <summary>
+    /// Returns the request's header store, creating it on first use. Items is read and written under a lock on
+    /// the request's <see cref="HttpContext"/>; the store itself is safe for concurrent writers.
+    /// </summary>
+    private static ConcurrentDictionary<string, string> GetOrCreateStore(HttpContext httpContext)
+    {
+        lock (httpContext)
+        {
+            if (httpContext.Items.TryGetValue(HeaderKey, out var existing)
+                && existing is ConcurrentDictionary<string, string> store)
+            {
+                return store;
+            }
+
+            store = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+            httpContext.Items[HeaderKey] = store;
+            return store;
+        }
     }
 }
