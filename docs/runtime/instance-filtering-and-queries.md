@@ -75,11 +75,13 @@ Two kinds of fields, distinguished by the name you pass:
 > post-commit work which is then settled with a Busy release (version-registry invalidation) is
 > stamped at the handoff and again by that release — admin-rate traffic.
 >
-> **Cost** (one-off measurements, 2026-11-05/06, harness not committed). An instance-row UPDATE that
-> changes only `ModifiedAt` is one non-HOT row version — the indexed `LastTouchedAt` changes, so the
-> `Instances` indexes get a new entry (up to ten today; five are partial, seven apply to an Active instance
-> without a long-poll token or incident) — and about 650 bytes of WAL (Testcontainers Postgres 16,
-> 500 operations, `pg_stat_user_tables` and `pg_current_wal_lsn()` deltas). It is paid inside the
+> **Cost** (one-off measurements, 2026-11-05/06, harness not committed). At the time of measurement, an
+> instance-row UPDATE that changes only `ModifiedAt` was one non-HOT row version — the indexed `LastTouchedAt`
+> changed, so the `Instances` indexes got a new entry (up to ten then; five were partial, seven applied to an
+> Active instance without a long-poll token or incident) — and about 650 bytes of WAL (Testcontainers Postgres 16,
+> 500 operations, `pg_stat_user_tables` and `pg_current_wal_lsn()` deltas). *(Note: `DropUnusedInstanceIndexes`
+> subsequently dropped `IX_Instances_Active_LastTouched_Id` along with four other `Instances` indexes, bringing
+> the table from 10 to 5 indexes; `ModifiedAt`-only updates no longer touch any indexed column and are HOT-eligible.)* It is paid inside the
 > instance's row lock, so it shows on a busy instance. `pgbench` on a local Docker Postgres 18 replaying
 > the `updateData` append (row lock, two data rows per hop, `Instances` DDL and indexes copied from a lab
 > schema, 20-second runs alternated), stamping per row as the runtime does — average throughput, with the
