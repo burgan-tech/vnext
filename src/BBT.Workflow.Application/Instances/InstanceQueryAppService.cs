@@ -158,8 +158,8 @@ public sealed class InstanceQueryAppService(
         // A latest-data read's ETag is computed from the instance row alone (InstanceGetFingerprint, the data term
         // being its DataSequence), so an If-None-Match match is answered 304 from one projection: no data row, no
         // aggregate, no build. A pinned-version read keeps the body-hash ETag: an older-line write changes its body
-        // without moving the instance row. A read any extension applies to keeps it too: an extension's answer can
-        // change with no instance write, so that body is built, the extensions run and the ETag is its hash.
+        // without moving the instance row. A read any extension applies to is never a 304: an extension's answer can
+        // change with no instance write, so that body is always built, the extensions run and the answer is a 200.
         var transaction = Activity.Current;
         var isLatestRequest = InstanceDataVersionComparer.IsRequestingLatest(input.Version);
         if (isLatestRequest && !string.IsNullOrEmpty(input.IfNoneMatch)
@@ -212,13 +212,18 @@ public sealed class InstanceQueryAppService(
                     response.Metadata.Incident = BuildIncidentInfo(instance, input.Domain, input.Workflow);
                     var entityEtag = instance.LatestData?.ETag ?? string.Empty;
                     response.EntityEtag = entityEtag;
-                    var representationEtag = (isLatestRequest
-                                              && !await ExtensionsApplyAsync(input, instance.FlowVersion, cancellationToken)
+                    // A read an extension applies to is always a 200 with the data and the extension output: its
+                    // If-None-Match is not evaluated (pinned ?version= and unresolved roles alike). Its ETag is still the
+                    // body hash, the validator of exactly what was sent.
+                    var extensionsApply = await ExtensionsApplyAsync(input, instance.FlowVersion, cancellationToken);
+                    var representationEtag = (isLatestRequest && !extensionsApply
                             ? await ComputeInstanceEtagAsync(input, InstanceGetFingerprint.FromInstance(instance), cancellationToken)
                             : null)
                         ?? representationEtagService.Generate(response);
 
-                    if (!string.IsNullOrEmpty(input.IfNoneMatch) && representationEtag.MatchesIfNoneMatch(input.IfNoneMatch))
+                    if (!extensionsApply
+                        && !string.IsNullOrEmpty(input.IfNoneMatch)
+                        && representationEtag.MatchesIfNoneMatch(input.IfNoneMatch))
                     {
                         return ConditionalResult<GetInstanceOutput>.NotModified();
                     }

@@ -205,62 +205,79 @@ public sealed class InstanceQueryAppServiceGetEtagTests : IDisposable
     }
 
     /// <summary>
-    /// Committee decision on vnext#1400: a GET an extension applies to is answered as before the fast path existed —
-    /// body built, extensions run, ETag = hash of that body. An extension answer that changed with no instance write is
-    /// then a 200 with the fresh value, never a 304.
+    /// Decision on vnext#1400: a GET an extension applies to (requested, or defined by the flow or the domain) is always
+    /// a 200 with the data and the extension output, even when the built body matches If-None-Match.
     /// </summary>
     [Fact]
-    public async Task A_flow_extension_skips_the_fast_path_and_its_changed_answer_is_a_200()
+    public async Task A_flow_extension_with_a_matching_etag_is_a_200_and_the_extensions_ran()
     {
-        _extensions.HasApplicableWorkflowExtensionsAsync(Arg.Any<string[]?>(), Arg.Any<WorkflowDefinition>(),
-                ExtensionScope.GetInstance, Arg.Any<CancellationToken>())
-            .Returns(true);
-        _etags.Generate(Arg.Any<object>()).Returns("\"body-v1\"", "\"body-v2\"");
-        var service = CreateService();
-        var etag = (await service.GetInstanceAsync(Input())).Result.Value!.ETag;
-        etag.ShouldBe("\"body-v1\"");
-        _extensions.ClearReceivedCalls();
-
+        ExtensionApplies(flow: true);
         var input = Input();
-        input.IfNoneMatch = etag;
-        var r = await service.GetInstanceAsync(input);
+        input.IfNoneMatch = "\"body-hash\"";
+
+        var r = await CreateService().GetInstanceAsync(input);
 
         r.IsNotModified.ShouldBeFalse();
-        r.Result.Value!.ETag.ShouldBe("\"body-v2\"");
+        r.Result.Value!.ETag.ShouldBe("\"body-hash\"");
+        await _repo.Received(1).FindByIdentifierAsReadOnlyAsync(_instance.Id.ToString(), Arg.Any<CancellationToken>());
         await _extensions.Received(1).ProcessExtensionsAsync(Arg.Any<string[]?>(), Arg.Any<ScriptContext>(),
             Arg.Any<WorkflowDefinition>(), ExtensionScope.GetInstance, Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task A_flow_extension_with_an_unchanged_body_is_still_a_304_from_the_full_path()
+    public async Task A_core_extension_with_a_matching_etag_is_a_200_and_skips_the_projection()
     {
-        _extensions.HasApplicableWorkflowExtensionsAsync(Arg.Any<string[]?>(), Arg.Any<WorkflowDefinition>(),
-                ExtensionScope.GetInstance, Arg.Any<CancellationToken>())
-            .Returns(true);
+        ExtensionApplies(core: true);
         var input = Input();
         input.IfNoneMatch = "\"body-hash\"";
 
         var r = await CreateService().GetInstanceAsync(input);
 
-        r.IsNotModified.ShouldBeTrue();
-        await _repo.Received(1).FindByIdentifierAsReadOnlyAsync(_instance.Id.ToString(), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task A_core_extension_skips_the_fast_path_before_the_projection()
-    {
-        _extensions.HasApplicableCoreExtensionsAsync(Arg.Any<string[]?>(), ExtensionScope.GetInstance,
-                Arg.Any<CancellationToken>())
-            .Returns(true);
-        var input = Input();
-        input.IfNoneMatch = "\"body-hash\"";
-
-        var r = await CreateService().GetInstanceAsync(input);
-
-        r.IsNotModified.ShouldBeTrue();
+        r.IsNotModified.ShouldBeFalse();
         await _repo.DidNotReceiveWithAnyArgs().GetInstanceFingerprintAsync(default!, default);
         await _extensions.Received(1).ProcessExtensionsAsync(Arg.Any<string[]?>(), Arg.Any<ScriptContext>(),
             Arg.Any<WorkflowDefinition>(), ExtensionScope.GetInstance, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task A_pinned_version_with_an_extension_is_a_200_on_a_matching_etag()
+    {
+        ExtensionApplies(flow: true);
+        var input = Input();
+        input.Version = "1.0.0";
+        input.IfNoneMatch = "\"body-hash\"";
+        _repo.FindDataByVersionAsync(_instance.Id, "1.0.0", Arg.Any<CancellationToken>())
+            .Returns(_instance.DataList.Single(d => d.Version == "1.0.0"));
+
+        var r = await CreateService().GetInstanceAsync(input);
+
+        r.IsNotModified.ShouldBeFalse();
+        r.Result.Value!.ETag.ShouldBe("\"body-hash\"");
+    }
+
+    [Fact]
+    public async Task Unresolved_roles_with_an_extension_are_a_200_on_a_matching_body_hash()
+    {
+        ExtensionApplies(flow: true);
+        _resolver.ResolveRolesAsync(Arg.Any<IReadOnlyDictionary<string, string?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Result<string[]?>.Fail(Error.Transient("idm", "down")));
+        var input = Input();
+        input.IfNoneMatch = "\"body-hash\"";
+
+        var r = await CreateService().GetInstanceAsync(input);
+
+        r.IsNotModified.ShouldBeFalse();
+        r.Result.Value!.ETag.ShouldBe("\"body-hash\"");
+    }
+
+    private void ExtensionApplies(bool core = false, bool flow = false)
+    {
+        _extensions.HasApplicableCoreExtensionsAsync(Arg.Any<string[]?>(), ExtensionScope.GetInstance,
+                Arg.Any<CancellationToken>())
+            .Returns(core);
+        _extensions.HasApplicableWorkflowExtensionsAsync(Arg.Any<string[]?>(), Arg.Any<WorkflowDefinition>(),
+                ExtensionScope.GetInstance, Arg.Any<CancellationToken>())
+            .Returns(flow);
     }
 
     [Fact]
