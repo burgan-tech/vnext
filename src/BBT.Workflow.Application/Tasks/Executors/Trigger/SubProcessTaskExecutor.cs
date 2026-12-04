@@ -90,14 +90,33 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
 
         if (isSameDomain)
         {
-            var scoped = await RunLocalScopedAsync(
-                task,
-                targetFlow: task.TriggerFlow,
-                targetInstance: subFlowInstanceId.ToString(),
-                async ct => Result<TaskInvocationResult>.Ok(
-                    await ExecuteLocalAsync(task, context, subFlowInstanceId, correlationId, ct)),
-                cancellationToken);
-            result = scoped.Value!;
+            // A child started in this process can finish inside its own start, before this hop has created its
+            // correlation: the running hop records it as expected, so the terminal receiver stores the terminal here
+            // instead of finding no row (PostProcessAsync applies it to the correlation it creates).
+            var parentId = context.ScriptContext.Instance.Id;
+            var expected = await ExpectChildAsync(parentId, subFlowInstanceId, cancellationToken);
+            TaskInvocationResult? local = null;
+            try
+            {
+                var scoped = await RunLocalScopedAsync(
+                    task,
+                    targetFlow: task.TriggerFlow,
+                    targetInstance: subFlowInstanceId.ToString(),
+                    async ct => Result<TaskInvocationResult>.Ok(
+                        await ExecuteLocalAsync(task, context, subFlowInstanceId, correlationId, ct)),
+                    cancellationToken);
+                local = scoped.Value!;
+            }
+            finally
+            {
+                // A failed start creates no correlation: the record goes, with any terminal stored on it.
+                if (expected && local is not { IsSuccess: true })
+                {
+                    await DropExpectedChildAsync(parentId, subFlowInstanceId);
+                }
+            }
+
+            result = local;
         }
         else
         {
@@ -172,6 +191,22 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             Logger.PendingSubItemCorrelationWriteFailed(ex, subFlowInstanceId, parent.Id);
+        }
+    }
+
+    private static async Task<bool> ExpectChildAsync(
+        Guid parentId, Guid subFlowInstanceId, CancellationToken cancellationToken)
+    {
+        using var gate = await InstanceWriteGate.AcquireAsync(parentId, cancellationToken);
+        return HopDataView.ExpectChild(parentId, subFlowInstanceId);
+    }
+
+    private async Task DropExpectedChildAsync(Guid parentId, Guid subFlowInstanceId)
+    {
+        using var gate = await InstanceWriteGate.AcquireAsync(parentId, CancellationToken.None);
+        if (HopDataView.TakeExpectedChild(parentId, subFlowInstanceId) is { } dropped)
+        {
+            Logger.SubProcessTerminalDroppedWithFailedStart(subFlowInstanceId, parentId, dropped.Outcome.ToString());
         }
     }
 
@@ -479,6 +514,19 @@ public sealed class SubProcessTaskExecutor : TriggerTaskExecutorBase<SubProcessT
                 if (HopDataView.RunningHopOf(instanceId) is { } hopInstance)
                 {
                     hopInstance.AddCorrelation(correlation);
+
+                    // The child finished inside its start: its terminal was stored on the hop's record of it, so the
+                    // correlation is closed here exactly as the terminal receiver closes a persisted one, and the
+                    // hop's flush writes it closed. Only a child this hop started has a record.
+                    if (HopDataView.TakeExpectedChild(instanceId, subFlowInstanceId) is { } terminal)
+                    {
+                        correlation.UpdateSubFlowState(terminal.State, terminal.At);
+                        hopInstance.CompleteCorrelation(subFlowInstanceId, terminal.Outcome, terminal.At);
+                        correlation.MarkSettled(terminal.At);
+                        Logger.SubProcessCorrelationClosedInHop(
+                            subFlowInstanceId, instanceId, terminal.Outcome.ToString());
+                    }
+
                     return;
                 }
 

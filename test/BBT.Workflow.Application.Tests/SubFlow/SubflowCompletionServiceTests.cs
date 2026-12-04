@@ -1174,6 +1174,93 @@ public sealed class SubflowCompletionServiceTests
         Options.Create(new SubFlowCarriedHeadersOptions { ApplyToResume = applyToResume }),
         NullLogger<CarriedHeaderPolicy>.Instance);
 
+    [Fact]
+    public async Task CompletionAsync_ChildTheRunningHopIsStarting_IsStoredOnTheHop_AndTouchesNoDatabase()
+    {
+        // Phase 5B item 7: the child finished inside its own start, before the parent's hop created its correlation.
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        var subInstanceId = Guid.NewGuid();
+        var completedAt = DateTime.UtcNow.AddSeconds(-1);
+
+        using (HopDataView.Enter(parent))
+        {
+            HopDataView.ExpectChild(parent.Id, subInstanceId).ShouldBeTrue();
+
+            await CreateService().CompletionAsync(
+                CreateInput(parent.Id, subInstanceId) with { CompletedAt = completedAt });
+
+            HopDataView.TakeExpectedChild(parent.Id, subInstanceId)
+                .ShouldBe(new HopChildTerminal(SubItemTerminalOutcome.Completed, "child-done", completedAt));
+        }
+
+        _terminalGuard.VerifyNoOtherCalls();
+        _lockScopeFactory.VerifyNoOtherCalls();
+        _instanceRepository.VerifyNoOtherCalls();
+        _pendingCorrelations.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_ParentMidAnotherHop_WithTheCorrelationLoadedFromTheDatabase_TakesTheDatabasePath()
+    {
+        // The added limit: a correlation that exists in the database — a child started by an earlier hop — is never
+        // closed in memory, even while the parent runs another hop whose aggregate loaded it.
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        var dbParent = CreateParentInstanceWithSameCorrelation(parent, subInstanceId);
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(dbParent);
+        _instanceRepository
+            .Setup(x => x.UpdateAsync(dbParent, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(dbParent);
+
+        using (HopDataView.Enter(parent))
+        {
+            HopDataView.RunningHopOf(parent.Id)!.FindCorrelationBySubInstanceId(subInstanceId).ShouldNotBeNull();
+
+            await CreateService().CompletionAsync(CreateInput(parent.Id, subInstanceId));
+        }
+
+        _terminalGuard.Verify(x => x.ProbeWithSnapshotAsync(
+            parent.Id, subInstanceId, SubItemTerminalOutcome.Completed, It.IsAny<CancellationToken>()), Times.Once);
+        _instanceRepository.Verify(x => x.UpdateAsync(dbParent, true, It.IsAny<CancellationToken>()), Times.Once);
+        dbParent.FindCorrelationBySubInstanceId(subInstanceId)!.IsCompleted.ShouldBeTrue();
+        // The running hop's copy is not touched: the database row is the one closed.
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task CompletionAsync_InsideTheParentsHop_ForAChildItDidNotExpect_TakesTheDatabasePath()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        _instanceRepository
+            .Setup(x => x.UpdateAsync(parent, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+
+        using (HopDataView.Enter(parent))
+        {
+            HopDataView.ExpectChild(parent.Id, Guid.NewGuid()).ShouldBeTrue(); // another child
+
+            await CreateService().CompletionAsync(CreateInput(parent.Id, subInstanceId));
+        }
+
+        _instanceRepository.Verify(x => x.UpdateAsync(parent, true, It.IsAny<CancellationToken>()), Times.Once);
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.IsCompleted.ShouldBeTrue();
+    }
+
+    private static Instance CreateParentInstanceWithSameCorrelation(Instance hopParent, Guid subInstanceId)
+    {
+        var loaded = hopParent.FindCorrelationBySubInstanceId(subInstanceId)!;
+        var copy = Instance.Create(hopParent.Id, "parent-flow", "1.0.0", "parent-key");
+        copy.ChangeState(StateFactory.CreateDefault("waiting-child", StateType.SubFlow));
+        copy.AddCorrelation(InstanceCorrelation.Create(
+            loaded.Id, copy.Id, "waiting-child", subInstanceId, SubFlowType.SubProcess.Code,
+            "bank", "child-flow", "1.0.0"));
+        return copy;
+    }
+
     private SubflowCompletionService CreateService(
         ICarriedHeaderPolicy? policy = null, ITerminalCleanupDecider? cleanupDecider = null)
         => new(

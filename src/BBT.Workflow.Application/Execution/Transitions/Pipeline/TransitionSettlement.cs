@@ -45,13 +45,19 @@ internal static class TransitionSettlement
     /// the database only through the release's set-based CAS, so the pipeline runs it inside the hop's
     /// flush transaction (<see cref="Persistence.IHopCommitter.CommitAtRestAsync"/>).
     /// </summary>
+    /// <param name="release">
+    /// The release <see cref="PlanBusyRelease"/> decided on for this rest point, when the hop's flush already sent
+    /// its CAS (<see cref="Persistence.IHopCommitter.CommitAtRestAsync"/>): its outcome is read instead of sending
+    /// the CAS again. Null, or not yet sent: the CAS is sent here.
+    /// </param>
     public static async Task SettleStatusAsync(
         TransitionExecutionContext context,
         InstanceStatus? resolvedStatus,
         IInstanceRepository instanceRepository,
         ILogger logger,
         bool chainSettled,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        BusyRelease? release = null)
     {
         // The resting-status flip closes a transition: a status write, its lock, and the state
         // notification. It ran unnamed at the very end of the pipeline, so a trace showed the last
@@ -61,12 +67,7 @@ internal static class TransitionSettlement
         activity?.SetTag(TelemetryConstants.TagNames.SettledStatus, resolvedStatus?.Code ?? "none");
 
         var hasOpenSubFlow = HasOpenSubFlow(context);
-        var guardPassed =
-            context.OwnsStatus &&
-            context.Instance.IsBusy &&
-            resolvedStatus is not null &&
-            context.Target?.SubType != StateSubType.Busy &&
-            !hasOpenSubFlow;
+        var guardPassed = release?.Released is not null || ReleaseGuardPasses(context, resolvedStatus, hasOpenSubFlow);
         var flipped = false;
 
         if (guardPassed)
@@ -76,8 +77,9 @@ internal static class TransitionSettlement
             // Active() unconditionally, so Busy → Active CAS is behavior-identical; a lost CAS
             // means the row is no longer Busy and the flip is moot. Pending tracked changes still
             // commit with the caller's write — in the pipeline, the hop's flush, whose transaction
-            // this CAS runs in.
-            flipped = await instanceRepository.TryReleaseBusyAsync(context.Instance, cancellationToken);
+            // this CAS runs in (or whose data write already carried it: release.Released).
+            flipped = release?.Released
+                      ?? await instanceRepository.TryReleaseBusyAsync(context.Instance, cancellationToken);
             if (flipped)
             {
                 logger.LogDebug(
@@ -144,6 +146,24 @@ internal static class TransitionSettlement
             context.ExtractAndDeferInstanceEvents();
         }
     }
+
+    /// <summary>
+    /// The Busy release a rest point will send, decided before the hop's flush so the flush can carry its CAS in the
+    /// data write's round trip; null when the settlement will not release (not the status owner, not Busy, nothing
+    /// resolved, a Busy-subtype target, an open SubFlow). The same guard <see cref="SettleStatusAsync"/> applies.
+    /// </summary>
+    public static BusyRelease? PlanBusyRelease(TransitionExecutionContext context, InstanceStatus? resolvedStatus) =>
+        ReleaseGuardPasses(context, resolvedStatus, HasOpenSubFlow(context))
+            ? BusyRelease.For(context.Instance)
+            : null;
+
+    private static bool ReleaseGuardPasses(
+        TransitionExecutionContext context, InstanceStatus? resolvedStatus, bool hasOpenSubFlow) =>
+        context.OwnsStatus &&
+        context.Instance.IsBusy &&
+        resolvedStatus is not null &&
+        context.Target?.SubType != StateSubType.Busy &&
+        !hasOpenSubFlow;
 
     /// <summary>
     /// The notification half of <see cref="ApplyAsync"/>: arms the rest state's notification job, when

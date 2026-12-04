@@ -64,3 +64,14 @@ public sealed record InstanceExecutionSnapshot(
 /// <param name="Flow">The child's workflow key.</param>
 /// <param name="Version">The child's workflow version, when recorded.</param>
 public sealed record ActiveSubFlowRef(Guid InstanceId, string Domain, string Flow, string? Version);
+
+/// <summary>
+/// What a transition request's intake reads in one query: the admission <see cref="Snapshot"/> it decides on (Busy
+/// fast-fail, terminal refusal, SubFlow proxy) and, when the repository loads latest-only, the aggregate itself,
+/// read no-tracking, which the execution entry attaches Unchanged instead of loading the row again
+/// (<c>WorkflowExecutionContext.IntakeInstance</c>).
+/// </summary>
+/// <param name="Snapshot">The admission projection, built from the same row as <paramref name="Instance"/>.</param>
+/// <param name="Instance">The detached aggregate (latest data row, open child correlations), or null when the
+/// repository does not load latest-only; the execution entry then loads it as before.</param>
+public sealed record InstanceIntakeLoad(InstanceExecutionSnapshot Snapshot, Instance? Instance);

@@ -174,7 +174,7 @@ instance anyway).
 
 | Input | Output | Invariants |
 | --- | --- | --- |
-| `WorkflowExecutionContext` | `TransitionExecutionContext` | Initial/fresh entry loads workflow and active instance; an uninterrupted inline hop reuses the previous workflow/instance. |
+| `WorkflowExecutionContext` | `TransitionExecutionContext` | Initial/fresh entry loads workflow and active instance, unless it is handed one: the instance its start just created (`CreatedInstance`) or the one a transition request's intake read (`IntakeInstance`, `LoadForIntakeAsync`), attached Unchanged ([inline-chain-context-reuse](inline-chain-context-reuse.md)); an uninterrupted inline hop reuses the previous workflow/instance. |
 | Ordered `ITransitionStep` list | Mutated instance and directives | Steps execute by `LifecycleOrder`. |
 | `PipelineDirectives` | Post-commit jobs, deferred events, next transition | Directives are consumed explicitly to avoid repeated work. |
 | `WorkflowExecutionContext.InitialDataPersisted` (start only) | Step 20 appends no data | The instance's creation already stored the start payload as its initial version and the start transition maps nothing, so the hop's own append could only dedup to no row. A mapped start, a `history: none` flow, a payload-less start and an async start's job re-entry keep the append. Transport-only, never copied onto a continuation hop. |
@@ -222,7 +222,7 @@ second writer out of the hop.
 | --- | --- |
 | an automatic continuation | `CommitAsync(continuesInline: true)`, before the next hop's context is built on the same instance |
 | a post-commit handoff (SubFlow start, forward) | `CommitAsync`, before the runner hands the work off |
-| a rest point | `CommitAtRestAsync`: the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) runs first inside the flush transaction; the state notification job is armed after it commits |
+| a rest point | `CommitAtRestAsync`: the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) runs inside the flush transaction. The pipeline decides it before the flush (`TransitionSettlement.PlanBusyRelease`, the settlement's own guard); when the hop writes data, the CAS is the first statement of the data write's lock batch (`Db.LockAndReadHead`) and the settlement reads its outcome (`BusyRelease.Released`) instead of sending it, otherwise it runs first, on its own. The state notification job is armed after the commit |
 | a failure that faults | none — the hop is **discarded** (`DiscardAsync`); the fault writes in its own transaction (`CommitFaultAsync`, see below) |
 | a rejection (`onConflict: reject`) | none — the change set is discarded |
 
@@ -288,7 +288,10 @@ writes the data of the stage's completed hops, never the failed hop's appends); 
 
 **Not hops — the short funnel.** `updateData` (its body and its own tasks' output), SubFlow output mapping,
 publish and instance creation write their data at once through `IInstanceDataWriteService.AppendAsync`. Their
-task journal rows still ride the hop's flush.
+task journal rows still ride the hop's flush. Instance creation uses `AppendCreatedAsync`: the row was inserted by
+the creation transaction and is not committed, so no other writer can see it and it has no head — the append skips
+the row-lock prologue (`Db.LockAndReadHead`) and sends the transaction's timeouts with the INSERT, one round trip
+instead of two. Outside its own creation transaction (or with a head already held) it takes the locked path.
 
 ### Failure: discard, then fault
 

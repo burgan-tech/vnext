@@ -97,6 +97,17 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The transition intake's one read: the instance matching the identifier (id first, then the most recent row
+    /// by key, as <see cref="GetExecutionSnapshotAsync"/>), with its latest data row, its open child correlations
+    /// and the admission snapshot built from that same row. One command when the instance has no open correlation
+    /// other than its active SubFlow (projected in the same statement), two otherwise. The aggregate is read
+    /// no-tracking, to be attached by the execution entry (<see cref="TryAttachHandedOverAsync"/>); it is null when
+    /// latest-only loading is off, and the snapshot then comes from <see cref="GetExecutionSnapshotAsync"/>.
+    /// Returns null when no instance matches.
+    /// </summary>
+    Task<InstanceIntakeLoad?> LoadForIntakeAsync(string identifier, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Projects the data-function validation fingerprint (the instance row's DataSequence + flow version)
     /// for the instance matching the identifier (GUID or key) in a single projection query on
     /// <c>Instances</c>; no data row is read. Identifier resolution mirrors
@@ -433,8 +444,9 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     Task AcceptPersistedBusyAsync(Instance instance, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Hands this unit of work an instance that a PREVIOUS, already committed unit of work created, so
-    /// the start hop does not read back the row it has just written. The aggregate and every entity
+    /// Hands this unit of work an instance that a PREVIOUS unit of work of the same request created and committed
+    /// (the start hop), or read no-tracking at the transition intake (<see cref="LoadForIntakeAsync"/>), so the
+    /// execution does not read the row again. The aggregate and every entity
     /// reachable from it (its data rows, its correlations) are attached <b>Unchanged</b>: the tracker's
     /// baseline is the committed values, so the hop's later saves write only what it changes — the
     /// same as for a loaded aggregate. A detached root must never reach <c>UpdateAsync</c> instead: its
@@ -445,7 +457,7 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     /// would publish them a second time). The caller then loads the row as usual.
     /// </para>
     /// </summary>
-    Task<bool> TryAttachCreatedAsync(Instance instance, CancellationToken cancellationToken = default);
+    Task<bool> TryAttachHandedOverAsync(Instance instance, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Aggregate-aware counterpart of <see cref="TryReleaseBusyAsync(Guid,CancellationToken)"/>:
@@ -453,6 +465,14 @@ public interface IInstanceRepository : IRepository<Instance, Guid>
     /// alignment as <see cref="TryMarkBusyAsync(Instance,CancellationToken)"/>.
     /// </summary>
     Task<bool> TryReleaseBusyAsync(Instance instance, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The in-memory half of <see cref="TryReleaseBusyAsync(Instance,CancellationToken)"/> for a release another
+    /// writer already sent (<see cref="BusyRelease"/>, the hop flush's data-write batch): <c>Active()</c> and the
+    /// effective status on a match, and in either case the change-tracker baseline aligned so the next save does not
+    /// write the status again.
+    /// </summary>
+    Task AcceptBusyReleaseAsync(Instance instance, BusyRelease release, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Compare-and-set Faulted → Active for a retry: one set-based UPDATE that also clears

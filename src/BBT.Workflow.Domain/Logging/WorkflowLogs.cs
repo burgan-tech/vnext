@@ -2094,6 +2094,49 @@ public static partial class WorkflowLogs
         Guid parentInstanceId);
 
     /// <summary>
+    /// Logs when a SubProcess child started by the running hop finished inside its own start: its terminal, stored on
+    /// the hop's record of the child, closed the correlation the hop created, and the hop's flush writes it closed.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40144,
+        Level = LogLevel.Information,
+        Message = "SubProcess correlation for sub item {SubInstanceId} of parent {ParentInstanceId} closed in the running hop with outcome {Outcome}")]
+    public static partial void SubProcessCorrelationClosedInHop(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string outcome);
+
+    /// <summary>
+    /// Logs when a SubProcess start returned a failure after its child had already reached a terminal: no correlation
+    /// is created, and the terminal stored on the hop's record of the child is dropped with it.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40145,
+        Level = LogLevel.Warning,
+        Message = "SubProcess start for sub item {SubInstanceId} of parent {ParentInstanceId} failed after the child reached {Outcome}; no correlation is created")]
+    public static partial void SubProcessTerminalDroppedWithFailedStart(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string outcome);
+
+    /// <summary>
+    /// Logs when a sub item's terminal delivery reached the parent while the parent's running hop is still starting
+    /// that sub item: the terminal is stored for the hop instead of being written to the database.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40146,
+        Level = LogLevel.Debug,
+        Message = "{Outcome} terminal of sub item {SubInstanceId} stored on the running hop of parent {ParentInstanceId}: {Recording}")]
+    public static partial void SubItemTerminalStoredInRunningHop(
+        this ILogger logger,
+        string outcome,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string recording);
+
+    /// <summary>
     /// Logs when a SubFlow state change is rejected because the correlation already carries a
     /// newer state stamp. Both delivery paths (post-commit relay and Inbox backup) land here for
     /// the loser of a duplicate delivery; it is the ordering guard doing its job, not a fault.

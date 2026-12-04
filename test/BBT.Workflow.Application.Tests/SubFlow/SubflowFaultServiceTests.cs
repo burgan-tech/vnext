@@ -944,6 +944,46 @@ public sealed class SubflowFaultServiceTests
         await decider.DidNotReceiveWithAnyArgs().DecideAsync(default!, default!, default, default);
     }
 
+    [Fact]
+    public async Task FaultAsync_ChildTheRunningHopIsStarting_IsStoredOnTheHop_AndTouchesNoDatabase()
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        var subInstanceId = Guid.NewGuid();
+        var input = CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}"));
+
+        using (HopDataView.Enter(parent))
+        {
+            HopDataView.ExpectChild(parent.Id, subInstanceId).ShouldBeTrue();
+
+            await CreateService().FaultAsync(input);
+
+            HopDataView.TakeExpectedChild(parent.Id, subInstanceId)
+                .ShouldBe(new HopChildTerminal(SubItemTerminalOutcome.Faulted, "child-task", input.FaultedAt));
+        }
+
+        _terminalGuard.VerifyNoOtherCalls();
+        _lockScopeFactory.VerifyNoOtherCalls();
+        _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task FaultAsync_ParentMidAnotherHop_WithTheCorrelationLoadedFromTheDatabase_TakesTheDatabasePath()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        _terminalGuard
+            .Setup(x => x.ProbeAsync(parent.Id, subInstanceId, SubItemTerminalOutcome.Faulted, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.AlreadySettled);
+
+        using (HopDataView.Enter(parent))
+        {
+            await CreateService().FaultAsync(CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}")));
+        }
+
+        _terminalGuard.Verify(x => x.ProbeAsync(
+            parent.Id, subInstanceId, SubItemTerminalOutcome.Faulted, It.IsAny<CancellationToken>()), Times.Once);
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.IsCompleted.ShouldBeFalse();
+    }
+
     private SubflowFaultService CreateService(
         ICarriedHeaderPolicy? policy = null, ITerminalCleanupDecider? cleanupDecider = null)
     {

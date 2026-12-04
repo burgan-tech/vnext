@@ -446,7 +446,7 @@ public sealed class InstanceCommandAppService(
 
     /// <summary>
     /// Maps the start payload and appends the initial data version IMMEDIATELY through the
-    /// InstanceData write service (identity computed under the per-instance row lock).
+    /// InstanceData write service, inside the creation transaction that inserted the row.
     /// </summary>
     private async Task<Result<(Definitions.Workflow Workflow, Instance Instance)>> MapAndAppendInstanceDataAsync(
         (Definitions.Workflow Workflow, Instance Instance) data,
@@ -474,12 +474,13 @@ public sealed class InstanceCommandAppService(
                 // payload again in the pipeline, where the data is buffered until the single write.
                 if (mappedData != null && !data.Workflow.SuppressesHistory)
                 {
-                    await instanceDataWriteService.AppendAsync(
+                    // The instance row is this transaction's own, not committed: no row lock to take.
+                    await instanceDataWriteService.AppendCreatedAsync(
                         data.Instance,
                         new JsonData(mappedData),
                         data.Workflow.StartTransition.VersionStrategy,
-                        cancellationToken,
-                        data.Workflow);
+                        data.Workflow,
+                        cancellationToken);
                 }
             })
             .MapAsync(_ => data);
@@ -498,13 +499,13 @@ public sealed class InstanceCommandAppService(
         callerMode == ExecMode.Sync ? pipelineInstance : null;
 
     /// <summary>
-    /// Whether the start hop may take the created instance instead of loading it
-    /// (<see cref="WorkflowExecutionContext.CreatedInstance"/>). Sync only: an async start's accept and its
-    /// job keep their own loads. Not for <c>history: none</c>: its creation buffers the payload in memory,
-    /// which a loaded instance would not carry, so the hop would see different data.
+    /// Whether the start may take the created instance instead of loading it
+    /// (<see cref="WorkflowExecutionContext.CreatedInstance"/>): the sync start hop, or the async start's accept
+    /// (its job, a later request, still loads). Not for <c>history: none</c>: its creation buffers the payload in
+    /// memory, which a loaded instance would not carry, so the hop would see different data.
     /// </summary>
-    internal static bool HandsCreatedInstanceToStartHop(Definitions.Workflow workflow, ExecMode mode) =>
-        mode == ExecMode.Sync && !workflow.SuppressesHistory;
+    internal static bool HandsCreatedInstanceToStartHop(Definitions.Workflow workflow) =>
+        !workflow.SuppressesHistory;
 
     /// <summary>
     /// Whether <see cref="MapAndAppendInstanceDataAsync"/> stored the start payload exactly as the start hop will
@@ -566,9 +567,9 @@ public sealed class InstanceCommandAppService(
         // local/cross-domain subflow starts, since every start funnels through here.
         context.IsPreReserved = data.Instance.IsBusy;
 
-        // The sync start hop takes the instance this request has just committed instead of reading the
-        // row back (two SELECTs per start: the instance with its data row, and its correlations).
-        context.CreatedInstance = HandsCreatedInstanceToStartHop(data.Workflow, context.Mode) ? data.Instance : null;
+        // The sync start hop, or the async start's accept, takes the instance this request has just committed
+        // instead of reading the row back.
+        context.CreatedInstance = HandsCreatedInstanceToStartHop(data.Workflow) ? data.Instance : null;
 
         // Exactly the requests that run the enrichment below, which re-reads the row: only they may take a
         // skipped settlement's status from that read (TransitionRunner.IsSettleFreeClientHandoff).
@@ -801,8 +802,9 @@ public sealed class InstanceCommandAppService(
         // delivery, a relayed subflow forward — keeps its trigger, only the key is refreshed.
         using var episode = WorkflowTraceLane.UseEpisode(TelemetryConstants.ActivationTriggers.Manual, transitionKey); // skipcq: CS-W1100 — the episode scope ends on dispose
 
-        // 1) Light Busy check FIRST — a single-row projection (no DataList, no includes) so a
-        //    Busy rejection never pays the full aggregate load. The snapshot also carries the
+        // 1) Busy check FIRST, from the intake's one read: the instance row with its latest data row and
+        //    open correlations, and the admission snapshot built from it (LoadForIntakeAsync). A Busy
+        //    rejection pays the data row's bytes, never another command. The snapshot also carries the
         //    bound Flow/FlowVersion, so the workflow definition is resolved ONCE here (from the
         //    component cache) and reused for the rest of the request. Classification decides the
         //    fast-fail: cancel/exit/updateData are exempt, and a Busy parent with an active
@@ -810,13 +812,16 @@ public sealed class InstanceCommandAppService(
         //    (step 3), anything else runs on the parent. This is a fast-fail only — the
         //    authoritative decision is the reserve under the status lock.
         InstanceExecutionSnapshot? snapshot;
+        Instance? intakeInstance;
         Definitions.Workflow? workflowDefinition = null;
         // Named because it is the head of every transition request and used to sit unattributed
         // under the server span: the projection and the definition resolve, with the Busy verdict.
         using (var intake = PipelineStepActivityHelper.StartTransitionActivity(
                    "Transition.Intake", transitionKey))
         {
-            snapshot = await instanceRepository.GetExecutionSnapshotAsync(instance, cancellationToken);
+            var intakeLoad = await instanceRepository.LoadForIntakeAsync(instance, cancellationToken);
+            snapshot = intakeLoad?.Snapshot;
+            intakeInstance = intakeLoad?.Instance;
 
             if (snapshot is not null)
             {
@@ -843,11 +848,10 @@ public sealed class InstanceCommandAppService(
             }
         }
 
-        // 2) Admitted. The intake does NOT materialize the aggregate: everything left to do here —
-        //    build the dispatch context, stamp the response headers — reads Id/Flow/FlowVersion/Key,
-        //    all of which the projection above already carries. The execution entry loads the
-        //    aggregate for real, in its own scope and DbContext; loading it here as well was a
-        //    second ~20 ms round trip for a copy that could not be handed across that boundary.
+        // 2) Admitted. Everything left to do here — build the dispatch context, stamp the response
+        //    headers — reads Id/Flow/FlowVersion/Key from the snapshot. The aggregate read with it is
+        //    handed to the execution entry (WorkflowExecutionContext.IntakeInstance), which attaches it
+        //    Unchanged in its own unit of work instead of reading the row again.
         // Reproduced verbatim from the aggregate load this replaces (EfCoreInstanceRepository's
         // GetResultAsync): same code, same message. WorkflowErrors.InstanceNotFound is a DIFFERENT
         // code (NotFoundInstanceData) despite the name, and using it here would silently change the
@@ -900,6 +904,7 @@ public sealed class InstanceCommandAppService(
         }
 
         var context = BuildTransitionContext(snapshot, transitionKey, input, workflowDefinition!);
+        context.IntakeInstance = intakeInstance;
 
         // No validation here. Validation belongs to the execution entry, and both entries run it
         // before any side effect: the async strategy validates before it flips Busy and enqueues,

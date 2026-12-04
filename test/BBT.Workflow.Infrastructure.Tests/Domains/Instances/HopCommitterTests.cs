@@ -96,7 +96,7 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         recorder.Reset();
 
         var flipped = false;
-        await committer.CommitAtRestAsync(instance, Flow, async ct => flipped = await instances.TryReleaseBusyAsync(instance, ct));
+        await committer.CommitAtRestAsync(instance, Flow, release: null, async ct => flipped = await instances.TryReleaseBusyAsync(instance, ct));
 
         flipped.ShouldBeTrue();
         recorder.Commits.ShouldBe(1);
@@ -136,13 +136,110 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         }
 
         var flipped = true;
-        await committer.CommitAtRestAsync(instance, Flow, async ct => flipped = await instances.TryReleaseBusyAsync(instance, ct));
+        await committer.CommitAtRestAsync(instance, Flow, release: null, async ct => flipped = await instances.TryReleaseBusyAsync(instance, ct));
 
         flipped.ShouldBeFalse();
         await using var read = CreateContext();
         var stored = await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId);
         stored.Status.ShouldBe(InstanceStatus.Faulted);
         stored.CurrentState.ShouldBe("review");
+    }
+
+    /// <summary>
+    /// A resting hop that writes data sends its Busy release in the data write's lock round trip: no CAS statement of
+    /// its own, the outcome is on the release before the rest-point writes run, and the row ends Active with its
+    /// client-visible status, its new state and its new data version in the one commit.
+    /// </summary>
+    [Fact]
+    public async Task A_release_planned_for_a_hop_that_writes_data_rides_the_data_writes_lock_round_trip()
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        var recorder = new Recorder();
+        await using var db = CreateContext(recorder);
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        await CreateWriter(db).AppendAsync(instance, new JsonData("""{"amount":2}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        instance.ChangeState(State("review"));
+        var release = BusyRelease.For(instance);
+        recorder.Reset();
+
+        bool? seenByRestWrites = null;
+        await committer.CommitAtRestAsync(instance, Flow, release, ct =>
+        {
+            seenByRestWrites = release.Released;
+            return Task.CompletedTask;
+        });
+
+        seenByRestWrites.ShouldBe(true);
+        release.Released.ShouldBe(true);
+        instance.Status.ShouldBe(InstanceStatus.Active);
+        recorder.Commits.ShouldBe(1);
+        // The batch is not seen by the interceptor; what EF sends carries no status write of its own.
+        recorder.Statements.ShouldNotContain(s => Writes(s, "UPDATE", "Instances") && s.Contains("\"Status\" ="));
+
+        await using var read = CreateContext();
+        var stored = await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId);
+        stored.Status.ShouldBe(InstanceStatus.Active);
+        stored.EffectiveStatus.ShouldBe(InstanceStatus.Active);
+        stored.CurrentState.ShouldBe("review");
+        (await read.InstancesData.AsNoTracking().SingleAsync(d => d.InstanceId == instanceId && d.IsLatest))
+            .Version.ShouldBe("1.0.1");
+    }
+
+    /// <summary>
+    /// The release that rides the data write keeps its <c>WHERE Status = Busy</c> guard: when someone else settled the
+    /// row during the hop, the release is recorded as lost, the winner's status stays, and the hop's state and data
+    /// still commit.
+    /// </summary>
+    [Fact]
+    public async Task A_release_riding_the_data_write_that_loses_its_guard_keeps_the_winners_status()
+    {
+        var instanceId = await SeedBusyInstanceAsync(initialData: """{"amount":1}""");
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        await CreateWriter(db).AppendAsync(instance, new JsonData("""{"amount":2}"""), VersionStrategy.IncreasePatch, workflow: Flow);
+        instance.ChangeState(State("review"));
+        var release = BusyRelease.For(instance);
+
+        await using (var other = CreateContext())
+        {
+            await other.Instances.Where(i => i.Id == instanceId)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.Status, InstanceStatus.Faulted));
+        }
+
+        await committer.CommitAtRestAsync(instance, Flow, release, _ => Task.CompletedTask);
+
+        release.Released.ShouldBe(false);
+        await using var read = CreateContext();
+        var stored = await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId);
+        stored.Status.ShouldBe(InstanceStatus.Faulted);
+        stored.CurrentState.ShouldBe("review");
+        (await read.InstancesData.AsNoTracking().SingleAsync(d => d.InstanceId == instanceId && d.IsLatest))
+            .Version.ShouldBe("1.0.1");
+    }
+
+    /// <summary>A resting hop without data has no lock round trip to ride: the planned release is not sent by the flush.</summary>
+    [Fact]
+    public async Task A_release_planned_for_a_hop_without_data_is_left_to_the_rest_writes()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        await using var db = CreateContext();
+        var (committer, instances, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        instance.ChangeState(State("review"));
+        var release = BusyRelease.For(instance);
+
+        var flipped = false;
+        await committer.CommitAtRestAsync(instance, Flow, release, async ct =>
+        {
+            release.Released.ShouldBeNull();
+            flipped = await instances.TryReleaseBusyAsync(instance, ct);
+        });
+
+        flipped.ShouldBeTrue();
+        await using var read = CreateContext();
+        (await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).Status.ShouldBe(InstanceStatus.Active);
     }
 
     [Fact]
@@ -325,7 +422,7 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         await CreateWriter(db).AppendAsync(instance, new JsonData("""{"task":"done"}"""), VersionStrategy.IncreasePatch, workflow: Flow);
 
         Task? concurrentWrite = null;
-        await committer.CommitAtRestAsync(instance, Flow, async ct =>
+        await committer.CommitAtRestAsync(instance, Flow, release: null, async ct =>
         {
             await instances.TryReleaseBusyAsync(instance, ct);
             concurrentWrite = Task.Run(async () =>
@@ -548,6 +645,61 @@ public sealed class HopCommitterTests(AttributeIndexPostgresFixture fixture) : I
         (await read.InstanceJobs.AsNoTracking().AnyAsync(j => j.InstanceId == instanceId)).ShouldBeFalse();
         (await read.InstanceCorrelations.AsNoTracking().AnyAsync(c => c.ParentInstanceId == instanceId)).ShouldBeFalse();
         (await read.Instances.AsNoTracking().SingleAsync(i => i.Id == instanceId)).LongPollAckToken.ShouldBeNull();
+    }
+
+    /// <summary>
+    /// Phase 5B item 7: a SubProcess child that finished inside its start has its correlation created and closed in
+    /// the hop (the terminal stored on the hop's record of it); the hop's flush writes it closed, settled, in one
+    /// transaction — the row is never seen open.
+    /// </summary>
+    [Fact]
+    public async Task A_subprocess_correlation_closed_inside_the_hop_is_written_closed_by_the_hops_flush()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        var recorder = new Recorder();
+        await using var db = CreateContext(recorder);
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var correlation = NewSubProcessCorrelation(instanceId);
+        var completedAt = new DateTime(2026, 12, 4, 10, 0, 0, DateTimeKind.Utc);
+        instance.ChangeState(State("review"));
+        instance.AddCorrelation(correlation);
+        correlation.UpdateSubFlowState("child-done", completedAt);
+        instance.CompleteCorrelation(correlation.SubFlowInstanceId, SubItemTerminalOutcome.Completed, completedAt);
+        correlation.MarkSettled(completedAt);
+
+        recorder.Reset();
+        await committer.CommitAsync(instance, Flow);
+
+        recorder.Commits.ShouldBe(1);
+        recorder.InTransaction.ShouldAllBe(inside => inside);
+        await using var read = CreateContext();
+        var stored = await read.InstanceCorrelations.AsNoTracking().SingleAsync(c => c.Id == correlation.Id);
+        stored.IsCompleted.ShouldBeTrue();
+        stored.TerminalOutcome.ShouldBe(SubItemTerminalOutcome.Completed);
+        stored.CompletedAt.ShouldBe(completedAt);
+        stored.SettledAt.ShouldBe(completedAt);
+        stored.SubFlowCurrentState.ShouldBe("child-done");
+    }
+
+    /// <summary>Phase 5B item 7: a discarded hop drops the correlation it closed in memory with the rest.</summary>
+    [Fact]
+    public async Task A_discarded_hop_leaves_no_subprocess_correlation_it_closed_in_memory()
+    {
+        var instanceId = await SeedBusyInstanceAsync();
+        await using var db = CreateContext();
+        var (committer, _, _) = CreateCommitter(db);
+        var instance = await LoadHopInstanceAsync(db, instanceId);
+        var correlation = NewSubProcessCorrelation(instanceId);
+        instance.AddCorrelation(correlation);
+        instance.CompleteCorrelation(correlation.SubFlowInstanceId, SubItemTerminalOutcome.Completed, DateTime.UtcNow);
+        correlation.MarkSettled(DateTime.UtcNow);
+
+        await committer.DiscardAsync(instance, null);
+        await db.SaveChangesAsync();
+
+        await using var read = CreateContext();
+        (await read.InstanceCorrelations.AsNoTracking().AnyAsync(c => c.ParentInstanceId == instanceId)).ShouldBeFalse();
     }
 
     /// <summary>

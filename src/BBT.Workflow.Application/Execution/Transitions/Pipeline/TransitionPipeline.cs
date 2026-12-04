@@ -629,14 +629,19 @@ public class TransitionPipeline
             return Result<TransitionExecutionContext>.Ok(context);
 
         var resolvedStatus = context.Directives.ConsumeResolvedStatus();
+
+        // Decided before the flush (the same guard the settlement applies), so a hop that writes data sends the
+        // release's CAS in the data write's lock round trip instead of a round trip of its own.
+        var release = TransitionSettlement.PlanBusyRelease(context, resolvedStatus);
         var restCommit = await CommitHopAsync(
             context,
             ct => _hopCommitter.CommitAtRestAsync(
                 context.Instance,
                 context.Workflow,
+                release,
                 rest => TransitionSettlement.SettleStatusAsync(
                     context, resolvedStatus, _instanceRepository, _logger,
-                    chainSettled: !hadNextTransition, rest),
+                    chainSettled: !hadNextTransition, rest, release),
                 ct),
             cancellationToken);
         if (!restCommit.IsSuccess)
