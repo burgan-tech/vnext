@@ -257,7 +257,8 @@ public sealed class TaskExecutionEngineFailureCauseTests
         public Task<InstanceTask> HandleCreationAsync(InstanceTask instanceTask, TaskTrigger taskTrigger, int order,
             bool skipLookup = false, CancellationToken cancellationToken = default) => Task.FromResult(instanceTask);
 
-        public Task HandleCompletionAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+        public void HandleCompletion(InstanceTask instanceTask, InstanceTaskJournal? journal)
+        {
+        }
     }
 }

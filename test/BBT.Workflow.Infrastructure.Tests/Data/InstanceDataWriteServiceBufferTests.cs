@@ -18,8 +18,8 @@ using Xunit;
 namespace BBT.Workflow.Infrastructure.Tests.Data;
 
 /// <summary>
-/// Buffered appends of a <c>history: none</c> instance (vnext#1006): merged in memory with the same
-/// rules as a direct append, never touching the database until the flush.
+/// Buffered appends of a transition hop: merged in memory with the same rules as a direct append,
+/// never touching the database until the hop's flush.
 /// </summary>
 public class InstanceDataWriteServiceBufferTests
 {
@@ -80,20 +80,20 @@ public class InstanceDataWriteServiceBufferTests
             service.AppendAsync(right, new JsonData("""{"right":2}"""), VersionStrategy.IncreasePatch));
 
         Json(instance.LatestData!.Data).ShouldBe(Json("""{"left":1,"right":2}"""));
+        // The branches merged in memory: neither resolved the (shared) DbContext.
+        await _dbContextProvider.DidNotReceive().GetDbContextAsync();
     }
 
     [Fact]
-    public async Task FlushWithoutPendingChanges_RunsOnlyTheCallback()
+    public async Task WriteBufferWithoutPendingChanges_WritesNothing()
     {
         var service = CreateService();
         var instance = InstanceFactory.CreateDefault();
         instance.EnableDataBuffering();
-        var called = false;
 
-        var row = await service.FlushAsync(instance, null, _ => { called = true; return Task.CompletedTask; });
+        var row = await service.WriteBufferAsync(instance, null);
 
         row.ShouldBeNull();
-        called.ShouldBeTrue();
         await _dbContextProvider.DidNotReceive().GetDbContextAsync();
     }
 

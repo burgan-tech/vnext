@@ -3,25 +3,29 @@ using BBT.Workflow.Definitions;
 namespace BBT.Workflow.Instances;
 
 /// <summary>
-/// In-memory data line of a <c>history: none</c> instance (vnext#1006). Appends merge into a pending,
-/// never-persisted row instead of being written; the write service flushes the accumulated delta in a
-/// single INSERT at Finish, at a SubFlow handoff or on an in-pipeline fault.
+/// In-memory data line of a transition hop. Appends — the hop's request body, every task output, the agent's
+/// summary — merge into a pending, not yet persisted row instead of being written; the hop's flush
+/// (<c>IHopCommitter</c>) writes the accumulated delta as ONE <see cref="InstanceData"/> version (one version bump), merged under the
+/// instance row lock onto the head it reads inside the flush transaction. A <c>history: none</c> stage (vnext#1006)
+/// keeps the buffer across its inline hops and writes once, at Finish, SubFlow handoff, rest or fault.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Lives on the aggregate outside the EF <c>DataList</c> navigation, so neither a tracked
 /// <c>UpdateAsync</c> nor a detached <c>Attach</c> ever sees the pending row. Snapshots of the
 /// aggregate (script context, parallel branches, refreshes) share the SAME buffer, so every branch
-/// appends against one in-memory head; the per-instance write gate serializes those appends.
+/// appends against one in-memory head and never touches the DbContext; <see cref="EnterAsync"/> serializes
+/// those read-merge-validate-accept appends.
 /// </para>
 /// <para>
-/// A reloaded aggregate has no buffer: paths that run after the stage (post-commit, SubFlow output
-/// mapping) append to the database as before.
+/// A reloaded aggregate has no buffer: the short funnel (<c>updateData</c>, SubFlow output mapping, publish,
+/// instance creation) appends to the database directly.
 /// </para>
 /// </remarks>
 public sealed class InstanceDataBuffer
 {
     private readonly Lock _lock = new();
+    private readonly SemaphoreSlim _appendGate = new(1, 1);
     private readonly List<VersionStrategy> _strategies = [];
     private InstanceData? _baseRow;
     private InstanceData? _pendingRow;
@@ -30,6 +34,27 @@ public sealed class InstanceDataBuffer
     internal InstanceDataBuffer(InstanceData? baseRow)
     {
         _baseRow = baseRow;
+    }
+
+    /// <summary>
+    /// Serializes one append's read-merge-validate-accept against the other branches of the hop. Hold it only
+    /// around that append — never across a task call. Dispose the returned handle to release it.
+    /// </summary>
+    public async Task<IDisposable> EnterAsync(CancellationToken cancellationToken = default)
+    {
+        await _appendGate.WaitAsync(cancellationToken);
+        return new Releaser(_appendGate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+                gate.Release();
+        }
     }
 
     /// <summary>The persisted latest row the buffer started from (null for a new instance).</summary>
@@ -95,32 +120,61 @@ public sealed class InstanceDataBuffer
     }
 
     /// <summary>
-    /// The version the flushed row carries, folded from the persisted head with every accepted
-    /// strategy. A missing head starts at <see cref="WorkflowConstants.DefaultVersion"/> and skips the
-    /// first strategy — the same rule as a direct append onto an empty data line.
+    /// The version the written row carries: ONE bump per write (decision D2 of the single-commit hop, no version
+    /// gaps), by the strongest strategy any accepted append carried (Major over Minor over Patch over None),
+    /// applied to <paramref name="persistedHeadVersion"/>. A missing head starts at
+    /// <see cref="WorkflowConstants.DefaultVersion"/> without a bump — the same rule as a direct append onto an
+    /// empty data line.
     /// </summary>
     public string ResolveVersion(string? persistedHeadVersion)
     {
         lock (_lock)
         {
-            IEnumerable<VersionStrategy> strategies = _strategies;
-            string version;
-            if (persistedHeadVersion is null)
-            {
-                version = WorkflowConstants.DefaultVersion;
-                strategies = strategies.Skip(1);
-            }
-            else
-            {
-                version = persistedHeadVersion;
-            }
-
-            foreach (var strategy in strategies)
-                version = InstanceData.IncrementVersion(version, strategy);
-
-            return version;
+            return Resolve(persistedHeadVersion, _strategies);
         }
     }
+
+    /// <summary>
+    /// The version the pending row shows while the hop runs: <see cref="ResolveVersion"/> on the base row, counting
+    /// <paramref name="next"/> as accepted. Scripts of the hop see the version the flush will write.
+    /// </summary>
+    public string PreviewVersion(VersionStrategy? next)
+    {
+        lock (_lock)
+        {
+            return Resolve(_baseRow?.Version, [.. _strategies, next ?? VersionStrategy.None]);
+        }
+    }
+
+    private static string Resolve(string? headVersion, IReadOnlyCollection<VersionStrategy> strategies)
+    {
+        if (headVersion is null)
+            return WorkflowConstants.DefaultVersion;
+
+        var strongest = strategies.MaxBy(Rank) ?? VersionStrategy.None;
+        return InstanceData.IncrementVersion(headVersion, strongest);
+    }
+
+    private static int Rank(VersionStrategy strategy) => strategy.Code switch
+    {
+        "Major" => 3,
+        "Minor" => 2,
+        "Patch" => 1,
+        _ => 0
+    };
+
+    /// <summary>
+    /// True once a flush found the persisted head moved since the hop loaded its base (a concurrent
+    /// <c>updateData</c> or sub-item write) and merged the hop's delta on top of it: the content the hop's rules were
+    /// evaluated on is then older than what was written. Read at a parking rest to recheck the gate.
+    /// </summary>
+    public bool FlushedOntoMovedHead { get; private set; }
+
+    /// <summary>
+    /// Records whether this flush merged onto a head that moved during the hop (see <see cref="FlushedOntoMovedHead"/>).
+    /// Every hop flush sets it, so it always describes the latest flush, never an earlier hop of the chain.
+    /// </summary>
+    public void RecordFlushHead(bool moved) => FlushedOntoMovedHead = moved;
 
     /// <summary>
     /// Rebases the buffer after a flush: <paramref name="persisted"/> (null when the flush wrote no row

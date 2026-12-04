@@ -164,6 +164,20 @@ public sealed class TransitionExecutionContext
     public bool OwnsStatus { get; set; }
 
     /// <summary>
+    /// True when this execution already holds the instance's continuation claim — it was started by
+    /// <c>IParkedGateRecheck</c>, which claimed the parked gate before handing the winner over. The chain releases
+    /// the claim when it ends, exactly as for a claim the updateData continuation takes itself.
+    /// </summary>
+    public bool HoldsContinuationClaim { get; set; }
+
+    /// <summary>
+    /// Set at a rest point when the gate this run parked on, or the gate of the state an <c>updateData</c> found the
+    /// instance in, has to be looked at again once this run's unit of work has committed. Read by
+    /// <c>TransitionRunner</c>; see <see cref="ParkedGateRecheck"/>.
+    /// </summary>
+    public ParkedGateRecheck? GateRecheck { get; set; }
+
+    /// <summary>
     /// True when this execution — the reserved cancel — took a Faulted instance over (vnext#1252): the
     /// takeover already resolved its incidents and closed the failed hop's record, so the instance is no
     /// longer Faulted and retryable on its own. A refusal that would normally hand the status back
@@ -313,11 +327,10 @@ public sealed class TransitionExecutionContext
             return;
         }
 
-        // Task outputs are persisted IMMEDIATELY by the InstanceData write service (identity
-        // computed under the per-instance row lock) — there is no data replay here anymore.
-        // What remains is keeping the LIVE aggregate's in-memory latest in sync with the
-        // snapshot's freshest persisted row (parallel-branch scopes write through their own
-        // DbContext, so EF fixup cannot attach those rows to this aggregate) and applying the
+        // Task outputs are already in the instance's data line — inside a hop in the buffer the
+        // snapshot shares with this aggregate (the pending row is not taken into DataList), on the
+        // short funnel (updateData) in the database. What remains is keeping the LIVE aggregate's
+        // in-memory latest in sync with the snapshot's freshest persisted row and applying the
         // non-data mutations.
         var snapshotLatest = scriptInstance.LatestData;
         if (snapshotLatest is not null

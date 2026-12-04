@@ -1026,10 +1026,10 @@ public class ScriptContext(ILogger<ScriptContext> logger) : IDisposable, IAsyncD
                 Mutations.SetStage(branch.Mutations.Stage);
             }
 
-            // The branch's task outputs were persisted IMMEDIATELY by the InstanceData write
-            // service (row identity computed under the row lock); nothing is re-appended here.
-            // Only sync this context's snapshot with the branch's freshest persisted row so
-            // later tasks and rules read the merged content.
+            // The branch's task outputs are already merged: inside a hop into the buffer every
+            // snapshot shares (Instance.DataBuffer), on the short funnel (updateData) into the database.
+            // Nothing is re-appended here; only an unbuffered snapshot is synced with the branch's
+            // freshest persisted row so later tasks and rules read the merged content.
             var branchData = branch.Instance?.LatestData;
             if (Instance != null && branchData != null && branchData.Id != Instance.LatestData?.Id
                 && InstanceDataVersionComparer.CompareVersionStrings(

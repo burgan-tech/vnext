@@ -124,6 +124,8 @@ public static class InstancesModelCreatingExtensions
             b.Ignore(p => p.IsDataPartiallyLoaded);
             b.Ignore(p => p.DataBuffer);
             b.Ignore(p => p.IsDataBuffered);
+            b.Ignore(p => p.TaskJournal);
+            b.Ignore(p => p.StateAtLastDataWrite);
 
             b.HasMany(m => m.DataList)
                 .WithOne()

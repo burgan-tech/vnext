@@ -461,55 +461,36 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     }
 
     /// <summary>
-    /// Persists task completion.
+    /// Stages the task's journal row on the hop's journal (the hop's flush writes it).
     /// </summary>
-    private static async Task PersistCompletionAsync(
+    private static void PersistCompletion(
         ITaskPersistenceStrategy? strategy,
         InstanceTask instanceTask,
-        CancellationToken cancellationToken)
+        ScriptContext context)
     {
-        if (strategy == null)
-            return;
-        await strategy.HandleCompletionAsync(instanceTask, cancellationToken);
+        strategy?.HandleCompletion(instanceTask, context.Instance?.TaskJournal);
     }
 
     /// <summary>
-    /// Records task failure metrics and persists the failure.
+    /// Records the task failure on its journal row and stages the row for the hop's flush.
     /// </summary>
-    /// <remarks>
-    /// The completion persist is awaited (not fire-and-forget) so its SaveChanges cannot race the
-    /// pipeline's next write on the shared request-scoped DbContext, which previously tripped EF Core's
-    /// ConcurrencyDetector and faulted the instance even when an Ignore boundary should have handled the
-    /// failure (issue #807). Persistence errors are allowed to propagate so a task failure is never
-    /// reported as durably recorded when its journal update did not commit.
-    /// </remarks>
-    private async Task RecordFailureAsync(
+    private void RecordFailure(
         InstanceTask instanceTask,
         ITaskPersistenceStrategy? strategy,
-        string taskType,
-        string workflowKey,
-        long startTimestamp,
-        string? errorMessage,
-        CancellationToken cancellationToken)
+        ScriptContext context,
+        string? errorMessage)
     {
         instanceTask.Faulted(errorMessage ?? "Unknown error");
-
-        if (strategy != null)
-            await strategy.HandleCompletionAsync(instanceTask, cancellationToken);
-
+        PersistCompletion(strategy, instanceTask, context);
 
         _logger.LogError("Task {TaskKey} failed: {Error}", instanceTask.TaskId, errorMessage);
     }
 
     /// <summary>
-    /// Applies the output response to the script context.
-    /// </summary>
-    /// <summary>
-    /// Persists a task's data output IMMEDIATELY through the InstanceData write service (row
-    /// identity computed under the per-instance row lock) and refreshes the ScriptContext's
-    /// instance snapshot with the persisted row, so subsequent tasks and rules read the fresh
-    /// merged content. Extension/Function paths never persist instance data (unchanged
-    /// behavior); a dedup no-op (identical merged content) leaves the snapshot as-is.
+    /// The task's data output as a delta for the instance's data line. Inside a hop the append merges it into the
+    /// hop's in-memory data (<see cref="InstanceDataBuffer"/>), where later tasks and rules of the hop read it, and the
+    /// hop's flush writes it with the rest of the hop; an <c>updateData</c> hop appends it through the short funnel.
+    /// Extension/Function paths never write instance data.
     /// </summary>
     /// <returns>The materialized Data delta to append, or null when the task's output is not persisted.</returns>
     private static JsonData? MaterializeOutputDelta(
@@ -533,37 +514,23 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
     }
 
     /// <summary>
-    /// Appends the materialized output delta to the instance's data line. With
-    /// <paramref name="inSameTransaction"/> the caller's write (the task journal row) runs inside the
-    /// append's row-lock transaction and commits with it.
+    /// Appends the materialized output delta to the instance's data line.
     /// </summary>
     private async Task AppendOutputAsync(
         JsonData delta,
         ScriptContext context,
-        CancellationToken cancellationToken,
-        Func<CancellationToken, Task>? inSameTransaction = null)
+        CancellationToken cancellationToken)
     {
         // A task of an updateData transition writes data that IS the instance's modification —
         // updateData has no outcome write of its own — so its row stamps Instances.ModifiedAt, like
-        // updateData's request body does. Any other transition's task output rides on that
-        // transition's own outcome stamp.
+        // updateData's request body does. Any other transition's task output is buffered for the hop's flush,
+        // whose own write stamps the instance.
         var touchInstance = context.Workflow?.IsUpdateDataKey(context.Transition?.Key) == true;
 
-        // The service refreshes the aggregate it is given (the snapshot). Nothing else to do:
-        // the live aggregate in the pipeline scope is fixed up by EF when it shares the
-        // DbContext, and synced from the snapshot at the step boundary otherwise — its data, not its
-        // ModifiedAt. That is deliberate: the stamp is already in the database, and copying it onto the
-        // tracked live aggregate would mark the column dirty and send a second UPDATE for it.
-        if (inSameTransaction is null)
-        {
-            await _instanceDataWriteService.AppendAsync(
-                context.Instance!, delta, VersionStrategy.IncreasePatch, cancellationToken, context.Workflow, touchInstance);
-            return;
-        }
-
-        await _instanceDataWriteService.AppendWithAsync(
-            context.Instance!, delta, VersionStrategy.IncreasePatch, inSameTransaction, cancellationToken,
-            context.Workflow, touchInstance);
+        // The service merges into the aggregate it is given (the snapshot). A buffered hop shares its buffer with
+        // the live aggregate, so the live one reads the same pending head.
+        await _instanceDataWriteService.AppendAsync(
+            context.Instance!, delta, VersionStrategy.IncreasePatch, cancellationToken, context.Workflow, touchInstance);
     }
 
     /// <summary>
@@ -635,7 +602,6 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
 
         var taskType = task.GetTaskType();
         var taskTypeStr = taskType.ToString();
-        var workflowKey = context.Workflow?.Key ?? "N/A";
 
         Activity.Current?.SetTag(TelemetryConstants.TagNames.TaskType, taskTypeStr);
 
@@ -676,8 +642,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         var executorResult = _executorRegistry.GetExecutor(taskType);
         if (!executorResult.IsSuccess)
         {
-            await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
-                executorResult.Error.Message, cancellationToken);
+            RecordFailure(instanceTask, persistenceStrategy, context, executorResult.Error.Message);
 
             var infraError = _errorFactory.CreateFromError(
                 executorResult.Error, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
@@ -715,8 +680,7 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // 9. Handle infrastructure error - return without boundary resolution (not retriable)
         if (!executeResult.IsSuccess)
         {
-            await RecordFailureAsync(instanceTask, persistenceStrategy, taskTypeStr, workflowKey, startTimestamp,
-                executeResult.Error.Message ?? "Unknown infrastructure error", cancellationToken);
+            RecordFailure(instanceTask, persistenceStrategy, context, executeResult.Error.Message ?? "Unknown infrastructure error");
 
             var infraError = _errorFactory.CreateFromError(
                 executeResult.Error, task.Key, taskTypeStr, (long)Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds)
@@ -731,10 +695,8 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
         // 10. Process response
         var response = executeResult.Value!;
 
-        // Apply output to context (Flow origin: persisted immediately under the row lock).
+        // Apply output to the instance data (Flow origin: merged into the hop's in-memory data).
         // Collect-only callers (FanOut items) suppress this: the batch has a single write point.
-        // The task has already returned: the row-lock transaction opens only now, so the task's
-        // own duration never holds a connection, a transaction or the instance row lock.
         var delta = options.SuppressDataApply ? null : MaterializeOutputDelta(response, taskTrigger, origin, context);
 
         // Journal response: built only when it is persisted, and reusing the already-materialized
@@ -743,34 +705,15 @@ public sealed class TaskExecutionEngine : ITaskExecutionEngine
             ? SerializeJournalResponse(response, delta)
             : JsonData.Empty;
 
-        if (delta is not null && persistenceStrategy is { CompletesInCallerTransaction: true })
-        {
-            // One commit for the data row and the journal row: the journal is written inside the
-            // append's row-lock transaction, right after the data row.
-            await AppendOutputAsync(delta, context, cancellationToken, async ct =>
-            {
-                instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
-                using (TaskExecutionActivityHelper.StartActivity(
-                           TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
-                {
-                    await persistenceStrategy.HandleCompletionInCallerTransactionAsync(instanceTask, ct);
-                }
-            });
-        }
-        else
-        {
-            if (delta is not null)
-                await AppendOutputAsync(delta, context, cancellationToken);
+        if (delta is not null)
+            await AppendOutputAsync(delta, context, cancellationToken);
 
-            // Mark task completed with business status
-            instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
-
-            // Persist completion
-            using (TaskExecutionActivityHelper.StartActivity(
-                       TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
-            {
-                await PersistCompletionAsync(persistenceStrategy, instanceTask, cancellationToken);
-            }
+        // Mark task completed with business status and stage the journal row for the hop's flush.
+        instanceTask.Completed(responseJson, isBusinessSuccess: response.IsSuccess);
+        using (TaskExecutionActivityHelper.StartActivity(
+                   TaskExecutionActivityHelper.OperationJournalComplete, task.Key, taskTypeStr))
+        {
+            PersistCompletion(persistenceStrategy, instanceTask, context);
         }
 
         // 11. Handle business failure

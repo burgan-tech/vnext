@@ -199,9 +199,13 @@ public sealed class TransitionContextFactory(
     {
         var (traceId, spanId) = InitializeTelemetry();
 
-        // history: none (vnext#1006): data appends of this stage merge in memory and are written
-        // once at Finish, SubFlow handoff or fault. Idempotent, so an inline hop keeps the buffer.
-        if (data.Workflow.SuppressesHistory)
+        // A hop writes once, at its flush (IHopCommitter): its task journal rows are staged on the instance, and
+        // its data appends (body, task outputs) merge in memory into one version. updateData keeps the short
+        // funnel — it is not a hop of its own and its data is written at once — except in a history: none stage,
+        // whose data is written once per stage. Both idempotent, so an inline follow-up hop keeps them.
+        data.Instance.EnableTaskJournal();
+        var transitionKey = data.Transition?.Key ?? input.TransitionKey;
+        if (data.Workflow.SuppressesHistory || !data.Workflow.IsUpdateDataKey(transitionKey))
             data.Instance.EnableDataBuffering();
 
         var executionContext = new TransitionExecutionContext

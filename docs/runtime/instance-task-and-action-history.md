@@ -132,44 +132,26 @@ cost) and is out of scope here.
 - No gateway/remote plumbing and no subflow descent: like the incident history, the functions
   always answer for the addressed instance only.
 
-## One write per task
+## One row per task, written by the hop's flush
 
-The journal row is written **once, at completion** (`StandardTaskPersistenceStrategy`), with its final
-`status`, `businessStatus`, payloads and timings. A task is therefore not listed by `functions/tasks`
-while it runs: the `busy` row that used to be inserted at creation and updated at completion cost every
-task a second autocommit transaction — a second WAL fsync on the request path. A retry that finds the
-previous attempt's row (by `ExecutionKey`) updates it set-based instead of inserting a second one; a task
-interrupted by a crash leaves no row and is re-executed, which is also what the reused `busy` row led to.
-Under `WorkflowExecution:Bookkeeping:AsynchronousCommit` the write commits with
-`synchronous_commit = off` (visible immediately, flushed by the WAL writer or the connection's next
-synchronous commit); see `BookkeepingWriteOptions`.
+The journal row carries its final `status`, `businessStatus`, payloads (`Request`, the full task
+`Response` including its data output) and timings. A completed or faulted task **stages** it on the
+hop's journal (`StandardTaskPersistenceStrategy` → `Instance.TaskJournal`, shared by every snapshot, so a
+parallel branch never touches the DbContext); the hop's flush (`IHopCommitter`) writes every staged row
+in the same transaction as the hop's data version, the instance and the transition record
+([Hop flush](../architecture/workflow-execution-pipeline.md#hop-flush)). EF inserts the record before the
+rows that reference it.
 
-### A task with data output: one commit for its data row and its journal row
+- A task is not listed by `functions/tasks` while its hop runs: the rows become visible when the hop
+  commits. A hop interrupted by a crash leaves no row and its tasks run again.
+- A retried hop reuses its transition record: the probe (`FindByTransitionAndTaskAsync`, in a unit of
+  work of its own) finds the previous attempt's row by `ExecutionKey`, and the flush updates it
+  set-based (`MarkCompletedAsync`) instead of inserting a second one. The engine's in-hop retry of a task
+  restages the same occurrence: one row, the last attempt's.
+- A task step's failure save (the incident) is a hop flush: the journal rows of the tasks that ran commit
+  with it, together with their data, so the retry's skip of already-succeeded tasks
+  (`GetSuccessfulTaskIdsAsync`) finds both.
+- Extension/Function tasks and `history: none` keep no journal.
 
-When the task's output is appended to the instance's data, the journal row is written **inside that
-append's transaction** (`IInstanceDataWriteService.AppendWithAsync`), right after the data row and under
-the same `Instances` row lock, and both commit together: one commit and one WAL flush per task instead
-of two.
-
-```
-Task.Invoke                     no connection, no transaction, no lock — the task's duration holds nothing
-── one transaction
-   SET LOCAL + Instances FOR UPDATE + head read      (Db.LockAndReadHead)
-   demote + INSERT InstancesData                     (Db.InsertInstanceData)
-   INSERT InstanceTasks  — or the set-based UPDATE of a retry's reused row   (Task.Journal.Complete)
-   COMMIT
-```
-
-- The transaction opens only after the task has returned; nothing is held while it runs. Do not widen
-  it to the invocation: a connection and the instance row lock would then be held for the length of an
-  HTTP call.
-- The journal statement goes to the shared context's connection without `SaveChanges`
-  (`IInstanceTaskRepository.InsertCompletedAsync`, `MarkCompletedAsync`): a `SaveChanges` there would
-  also flush the hop's other pending changes into this transaction. `TaskJournalCoCommitTests` pins the
-  hand-written insert against EF's mapping column by column.
-- Atomic: a crash or a failed journal write leaves neither row, and the retry re-executes the task.
-  Before, the data row could commit without its journal row.
-- `Bookkeeping:AsynchronousCommit` does not apply to these rows: the caller's transaction owns the
-  commit, and it is synchronous.
-- Unchanged, still one commit of its own: a task without data output (or whose output is collected by
-  a FanOut), a task that fails, an Extension/Function task, and `history: none` (no journal).
+Since one data version is written per hop, the journal's `Response` is where a single task's own output
+stays traceable.

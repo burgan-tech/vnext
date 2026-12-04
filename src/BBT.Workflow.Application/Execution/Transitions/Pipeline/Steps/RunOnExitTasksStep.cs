@@ -57,8 +57,6 @@ public sealed class RunOnExitTasksStep(
         // Get task IDs that completed with business success for bypass during retry
         // Only bypass tasks that succeeded at business level (not just platform level)
         var successfulTaskIds = await GetSuccessfulTaskIdsAsync(context, cancellationToken);
-        
-        await TaskJournalAnchor.EnsureAsync(hopCommitter, context, cancellationToken);
 
         var executeResult = await ExecuteTasksWithDetailsAsync(context, scriptContext, successfulTaskIds, cancellationToken);
         if (!executeResult.IsSuccess)
@@ -77,8 +75,8 @@ public sealed class RunOnExitTasksStep(
             if (tasksResult.TaskError != null)
                 context.Items[TaskExecutionErrorKey] = tasksResult.TaskError;
 
-            // Task outputs are already persisted per record by the write service; only the
-            // aggregate's non-data changes (mutations, sync of the latest snapshot) remain.
+            // Task outputs are in the hop's in-memory data already; only the aggregate's non-data
+            // changes (mutations, sync of the latest snapshot) remain.
             context.ApplyScriptContextChanges(scriptContext);
 
             // Record the incident BEFORE the save, so the save commits it together with the
@@ -87,8 +85,12 @@ public sealed class RunOnExitTasksStep(
             // unless the committed flag already says one exists. Recording after the save left the
             // flag false at that moment and produced two incidents for one failure — the boundary's
             // verdict and a bare pipeline row, with the pipeline row the newer of the two.
+            // The save is the hop's flush: the incident commits with the journal rows and the data of the
+            // tasks that ran, which the retry's skip of already-succeeded tasks relies on.
+            // PHASE 3 REMOVES (single-commit hop): a failed hop is discarded and retry re-runs every task, so this
+            // mid-hop flush and the one in the unhandled branch below go away.
             var outcome = BoundaryOutcomeHandler.Handle(context, tasksResult, logger);
-            await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
+            await hopCommitter.CommitAsync(context.Instance, context.Workflow, cancellationToken: cancellationToken);
 
             return outcome;
         }
@@ -111,7 +113,7 @@ public sealed class RunOnExitTasksStep(
             // failure visible.
             try
             {
-                await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
+                await hopCommitter.CommitAsync(context.Instance, context.Workflow, cancellationToken: cancellationToken);
             }
             catch (Exception exception)
             {

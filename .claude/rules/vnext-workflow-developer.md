@@ -47,8 +47,11 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 | 112 | ResolveAvailableStep | Resolve deferred Active status |
 
 **One flush per hop.** Steps mutate the tracked instance/record and never `UpdateAsync(…, true)` on the
-success path; `IHopCommitter` writes the hop in one `SaveChanges` (rest point: the guarded Busy release
-runs inside it). Mid-hop commits that remain on purpose and the outbox gap:
+success path; task outputs merge into `Instance.DataBuffer` and journal rows stage on `Instance.TaskJournal`
+(shared by snapshots — a branch never touches the DbContext). `IHopCommitter` writes the hop in one
+transaction: ONE data version (head checked under the row lock, kept not overwritten), the journal, the
+instance and the record (rest point: the guarded Busy release runs first). A task step's failure save goes
+through it too. `updateData` data keeps the short funnel. Remaining mid-hop commits and the outbox gap:
 `docs/architecture/workflow-execution-pipeline.md` § Hop flush.
 
 **Epilogue order is Auto → Schedule.** When Auto picked a winner (`Directives.NextTransition` set),
@@ -276,6 +279,10 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - An interaction wait (`State.IsInteractionWait`: Busy subtype + `interaction`) parks Busy with no owner:
   updateData's continuation and the state's firing timer take it over. An armed (not yet due) timer is
   never an owner (`InstanceJob.IsLiveTransitionOwner`). Full guide: `docs/domain/long-poll-termination.md`.
+- A parked gate (Busy at a state with unsatisfied autos) is rechecked after commit by whichever writer committed
+  second — the parking owner (one data-ETag read) or an updateData whose row-lock write saw another state
+  (`ParkedGateRecheck` → `TransitionRunner` → `IParkedGateRecheck`). Takeover only through the continuation
+  claim; never add a takeover path that skips it. Full guide: `docs/architecture/workflow-execution-pipeline.md#parked-gate-recheck`.
 - Full guide: `docs/runtime/status-locking.md`.
 
 ## Multi-domain hosting (`APP_DOMAINS`)
@@ -373,8 +380,10 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - Immutable, SemVer-versioned: task results → Patch, schema additions → Minor, breaking → Major.
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
-- `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; data is buffered
-  (`InstanceDataBuffer`, outside the EF navigation) and flushed at Finish, SubFlow handoff or fault; a
+- One version per hop: a hop's appends merge in `InstanceDataBuffer` (outside the EF navigation) and its
+  flush writes one row (ONE bump of the head by the strongest strategy, no gaps). Visible to others only after commit.
+- `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; the buffer spans the
+  stage's inline hops and is written once at Finish, SubFlow handoff, rest or fault; a
   non-Finish rest faults (`Instance:100046`); a `none` parent needs `none` S children (`Instance:100044`);
   `/retry` → 409. Full guide: `docs/runtime/history-mode.md`.
 - `Instances.ModifiedAt`: never rely on Aether's audit interceptor (null-only), nor on `OwnsStatus`. Stamp on a write the

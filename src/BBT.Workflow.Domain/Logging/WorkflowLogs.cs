@@ -341,21 +341,50 @@ public static partial class WorkflowLogs
         string? errorCode);
 
     /// <summary>
-    /// Logs when an updateData execution found the instance parked Busy with no live owner but lost
-    /// the continuation claim to a concurrent updateData that satisfied the same auto gate. The
-    /// winner is already running the chain from the same state; running it a second time would
-    /// repeat every side effect of that chain.
+    /// Logs when an updateData execution found the instance parked Busy with no live owner but could not
+    /// claim the continuation in the state it evaluated: either a concurrent continuation holds the claim,
+    /// or the instance is no longer in that state (a chain moved it while the updateData ran). In the
+    /// second case the gate of the state it is in now is rechecked after the commit (ParkedGateRecheck).
     /// </summary>
     [LoggerMessage(
         EventId = 10182,
         Level = LogLevel.Information,
-        Message = "UpdateData {TransitionKey} on instance {InstanceId} lost the continuation claim for {NextTransitionKey} in state {StateKey}; a concurrent continuation owns it")]
+        Message = "UpdateData {TransitionKey} on instance {InstanceId} could not claim the continuation {NextTransitionKey} in state {StateKey}: the claim is held or the instance left that state")]
     public static partial void UpdateDataContinuationClaimLost(
         this ILogger logger,
         Guid instanceId,
         string transitionKey,
         string nextTransitionKey,
         string? stateKey);
+
+    /// <summary>
+    /// Logs when a gate recheck after a committed run found the instance parked Busy in a state whose automatic
+    /// transition is now satisfied (the data the gate waited for landed while the gate's own evaluation ran on older
+    /// data), claimed the gate and hands the winner over as a new stage.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10286,
+        Level = LogLevel.Information,
+        Message = "Parked gate in state {StateKey} on instance {InstanceId} rechecked after commit: {NextTransitionKey} is satisfied and taken over")]
+    public static partial void ParkedGateRecheckTookOver(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string nextTransitionKey);
+
+    /// <summary>
+    /// Logs when a gate recheck after a committed run could not evaluate the gate (a rule failed or the context could
+    /// not be built). The instance stays parked as before; the next signal re-evaluates it.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10287,
+        Level = LogLevel.Warning,
+        Message = "Parked gate in state {StateKey} on instance {InstanceId} could not be rechecked: {ErrorCode}")]
+    public static partial void ParkedGateRecheckFailed(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string? errorCode);
 
     /// <summary>
     /// Logs when clearing an updateData continuation claim failed. Harmless for correctness: the
@@ -5177,8 +5206,8 @@ public static partial class WorkflowLogs
         string flow);
 
     /// <summary>
-    /// Logs a data append that was merged into the in-memory buffer of a <c>history: none</c> instance
-    /// instead of being persisted (vnext#1006).
+    /// Logs a data append that was merged into the hop's in-memory buffer instead of being persisted; the hop's
+    /// flush writes it.
     /// </summary>
     [LoggerMessage(
         EventId = 20477,
@@ -5190,11 +5219,12 @@ public static partial class WorkflowLogs
         string version);
 
     /// <summary>
-    /// Logs the single write of a <c>history: none</c> instance's buffered data (vnext#1006).
+    /// Logs the write of a hop's buffered data — one version per hop (a <c>history: none</c> stage: one per stage).
+    /// Debug: it fires on every hop that changed data.
     /// </summary>
     [LoggerMessage(
         EventId = 20478,
-        Level = LogLevel.Information,
+        Level = LogLevel.Debug,
         Message = "Instance data buffer flushed. InstanceId={InstanceId}, Version={Version}, Persisted={Persisted}")]
     public static partial void InstanceDataBufferFlushed(
         this ILogger logger,
@@ -5203,8 +5233,9 @@ public static partial class WorkflowLogs
         bool persisted);
 
     /// <summary>
-    /// Logs that the persisted data head moved since the buffer was attached (for example a SubFlow
-    /// output mapping wrote in between); the buffered delta is re-based onto the persisted head.
+    /// Logs that the persisted data head moved since the hop loaded its data (a concurrent <c>updateData</c>, a
+    /// SubFlow output mapping): detected under the row lock inside the flush, the hop's delta is re-based onto the
+    /// persisted head instead of overwriting it.
     /// </summary>
     [LoggerMessage(
         EventId = 20479,
@@ -5215,19 +5246,6 @@ public static partial class WorkflowLogs
         Guid instanceId,
         string? baseVersion,
         string? headVersion);
-
-    /// <summary>
-    /// Logs a best-effort buffer flush that failed on the fault path. The fault still proceeds; the
-    /// buffered data is lost (accepted for <c>history: none</c>, vnext#1006).
-    /// </summary>
-    [LoggerMessage(
-        EventId = 20480,
-        Level = LogLevel.Error,
-        Message = "Instance data buffer flush failed on the fault path; the fault proceeds without it. InstanceId={InstanceId}")]
-    public static partial void InstanceDataBufferFlushFailed(
-        this ILogger logger,
-        Exception exception,
-        Guid instanceId);
 
     /// <summary>
     /// Logs that a <c>history: none</c> stage came to rest at a non-Finish state and is faulted (vnext#1006).

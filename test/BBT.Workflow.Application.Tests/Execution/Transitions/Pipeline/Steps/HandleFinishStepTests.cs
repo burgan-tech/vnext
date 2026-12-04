@@ -24,8 +24,7 @@ public class HandleFinishStepTests
     [Fact]
     public async Task ExecuteAsync_Cancel_ShouldPassTerminationAndCallerModeToInstance()
     {
-        var repository = Substitute.For<IInstanceRepository>();
-        var step = new HandleFinishStep(repository, Substitute.For<ILogger<HandleFinishStep>>());
+        var step = new HandleFinishStep(Substitute.For<ILogger<HandleFinishStep>>());
         var instance = CreateSubItem();
         var termination = TerminationContext.Direct(Guid.NewGuid());
         var context = CreateCancelContext(instance, termination);
@@ -42,58 +41,18 @@ public class HandleFinishStepTests
 
         // The completion is not saved here: it rides the hop's flush with the state change.
         instance.Status.ShouldBe(InstanceStatus.Completed);
-        await repository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
-    /// <summary>
-    /// history: none (vnext#1006): the buffered data is written once, and the completion is saved
-    /// INSIDE that write (same transaction) — a Completed instance never commits without its data.
-    /// </summary>
-    [Fact]
-    public async Task ExecuteAsync_HistoryNone_CompletesInsideTheBufferFlush()
-    {
-        var repository = Substitute.For<IInstanceRepository>();
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        var completedInsideFlush = false;
-        writer.FlushAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow?>(), Arg.Any<Func<CancellationToken, Task>?>(), Arg.Any<CancellationToken>())
-            .Returns(async callInfo =>
-            {
-                callInfo.ArgAt<Instance>(0).Status.ShouldNotBe(InstanceStatus.Completed);
-                await callInfo.ArgAt<Func<CancellationToken, Task>?>(2)!(CancellationToken.None);
-                completedInsideFlush = callInfo.ArgAt<Instance>(0).Status.Equals(InstanceStatus.Completed);
-                return (InstanceData?)null;
-            });
-        var step = new HandleFinishStep(repository, Substitute.For<ILogger<HandleFinishStep>>(),
-            instanceDataWriteService: writer);
-        var instance = InstanceFactory.CreateDefault();
-        instance.EnableDataBuffering();
-        var context = CreateFinishContext(instance);
-
-        var result = await step.ExecuteAsync(context, CancellationToken.None);
-
-        result.IsSuccess.ShouldBeTrue();
-        completedInsideFlush.ShouldBeTrue();
-        await repository.Received(1).UpdateAsync(instance, true, CancellationToken.None);
-        context.Items["IsFinishState"].ShouldBe(true);
-    }
-
-
-    /// <summary>
-    /// The lock is handed back on the ambient unit of work's OnCompleted, not inline. Releasing before
-    /// the commit would announce "the section is free" for a transition that can still roll back, and
-    /// a second instance could walk straight into it.
-    /// </summary>
     [Fact]
     public async Task ExecuteAsync_Finish_ReleasesTrackedLocksOnlyAfterTheCommit()
     {
-        var repository = Substitute.For<IInstanceRepository>();
         var locks = Substitute.For<IResourceLockService>();
         var (uowManager, completeAsync) = CreateUowManagerCapturingOnCompleted();
         var instance = InstanceFactory.CreateDefault();
         instance.TrackResourceLock("txnlimit:a");
         instance.TrackResourceLock("txnlimit:b");
         var step = new HandleFinishStep(
-            repository, Substitute.For<ILogger<HandleFinishStep>>(),
+            Substitute.For<ILogger<HandleFinishStep>>(),
             resourceLockService: locks, uowManager: uowManager);
 
         var result = await step.ExecuteAsync(CreateFinishContext(instance), CancellationToken.None);
@@ -116,13 +75,12 @@ public class HandleFinishStepTests
     [Fact]
     public async Task ExecuteAsync_Cancel_ReleasesTrackedLocksAfterTheCommit()
     {
-        var repository = Substitute.For<IInstanceRepository>();
         var locks = Substitute.For<IResourceLockService>();
         var (uowManager, completeAsync) = CreateUowManagerCapturingOnCompleted();
         var instance = CreateSubItem();
         instance.TrackResourceLock("txnlimit:c");
         var step = new HandleFinishStep(
-            repository, Substitute.For<ILogger<HandleFinishStep>>(),
+            Substitute.For<ILogger<HandleFinishStep>>(),
             resourceLockService: locks, uowManager: uowManager);
 
         await step.ExecuteAsync(
@@ -140,7 +98,6 @@ public class HandleFinishStepTests
     [Fact]
     public async Task ExecuteAsync_Finish_WhenAReleaseThrows_StillReleasesTheRest()
     {
-        var repository = Substitute.For<IInstanceRepository>();
         var locks = Substitute.For<IResourceLockService>();
         locks.ReleaseAsync("txnlimit:a", Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns<Task<bool>>(_ => throw new InvalidOperationException("lock store down"));
@@ -149,7 +106,7 @@ public class HandleFinishStepTests
         instance.TrackResourceLock("txnlimit:a");
         instance.TrackResourceLock("txnlimit:b");
         var step = new HandleFinishStep(
-            repository, Substitute.For<ILogger<HandleFinishStep>>(),
+            Substitute.For<ILogger<HandleFinishStep>>(),
             resourceLockService: locks, uowManager: uowManager);
 
         await step.ExecuteAsync(CreateFinishContext(instance), CancellationToken.None);
@@ -164,13 +121,12 @@ public class HandleFinishStepTests
     [Fact]
     public async Task ExecuteAsync_Finish_WithNoTrackedLocks_ArmsNothing()
     {
-        var repository = Substitute.For<IInstanceRepository>();
         var locks = Substitute.For<IResourceLockService>();
         var uow = Substitute.For<IUnitOfWork>();
         var uowManager = Substitute.For<IUnitOfWorkManager>();
         uowManager.Current.Returns(uow);
         var step = new HandleFinishStep(
-            repository, Substitute.For<ILogger<HandleFinishStep>>(),
+            Substitute.For<ILogger<HandleFinishStep>>(),
             resourceLockService: locks, uowManager: uowManager);
 
         await step.ExecuteAsync(CreateFinishContext(InstanceFactory.CreateDefault()), CancellationToken.None);
@@ -206,8 +162,7 @@ public class HandleFinishStepTests
         var policy = new CarriedHeaderPolicy(
             Options.Create(new SubFlowCarriedHeadersOptions { Emit = emit }),
             NullLogger<CarriedHeaderPolicy>.Instance);
-        return new HandleFinishStep(Substitute.For<IInstanceRepository>(),
-            Substitute.For<ILogger<HandleFinishStep>>(), carriedHeaderPolicy: policy);
+        return new HandleFinishStep(Substitute.For<ILogger<HandleFinishStep>>(), carriedHeaderPolicy: policy);
     }
 
     private static Dictionary<string, string?> Hdrs() => new()
@@ -270,8 +225,7 @@ public class HandleFinishStepTests
     public async Task Root_Instance_Finish_Never_Captures_Headers()
     {
         var policy = Substitute.For<ICarriedHeaderPolicy>();
-        var step = new HandleFinishStep(Substitute.For<IInstanceRepository>(),
-            Substitute.For<ILogger<HandleFinishStep>>(), carriedHeaderPolicy: policy);
+        var step = new HandleFinishStep(Substitute.For<ILogger<HandleFinishStep>>(), carriedHeaderPolicy: policy);
         var context = CreateFinishContext(InstanceFactory.CreateDefault(), Hdrs());
 
         (await step.ExecuteAsync(context, CancellationToken.None)).IsSuccess.ShouldBeTrue();

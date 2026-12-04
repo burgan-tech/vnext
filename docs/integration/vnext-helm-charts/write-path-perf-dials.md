@@ -28,6 +28,10 @@ behaviour or improve it without configuration:
    `WorkflowExecution:Bookkeeping:AsynchronousCommit` lets the journal writes commit with
    `synchronous_commit = off`. The transition record is written by the hop's single flush and is not
    affected (docs/architecture/workflow-execution-pipeline.md § Hop flush).
+   **Superseded (single-commit hop, phase 2):** the task journal is now written by the hop's flush, in
+   the same synchronous transaction as the hop's state and data; `AsynchronousCommit` is no longer read
+   (deprecation `config-workflow-execution-bookkeeping-asynchronous-commit`). Do not add the key to the
+   chart; drop it where it was added. Handoff: [single-commit-hop-task-data](single-commit-hop-task-data.md).
 
 Source of truth: `vnext-meta/unreleased/http-client-pool-and-terminal-lock-wait.json`,
 `instance-data-append-pipelining.json`, `bookkeeping-commits.json`; `docs/runtime/task-invocation-routing.md`.
@@ -42,9 +46,10 @@ Source of truth: `vnext-meta/unreleased/http-client-pool-and-terminal-lock-wait.
   - Execution: `WorkflowHttpClient__MaxConnectionsPerServer` (50),
     `WorkflowHttpClient__PooledConnectionLifetimeSeconds` (600),
     `WorkflowHttpClient__PooledConnectionIdleTimeoutSeconds` (120).
-  - Orchestration: `WorkflowExecution__Bookkeeping__AsynchronousCommit` (false).
+  - ~~Orchestration: `WorkflowExecution__Bookkeeping__AsynchronousCommit` (false).~~ No longer read —
+    see item 4.
 - `RESOURCE_TUNING.md`: add the guidance below on `PooledConnectionIdleTimeoutSeconds` (keep it below
-  the gateway's keep-alive timeout) and on when to enable `AsynchronousCommit`.
+  the gateway's keep-alive timeout). (The `AsynchronousCommit` guidance below is historical — the key is no longer read.)
 - PostgreSQL: recommend `commit_delay` (group commit, e.g. `1000` µs with the default
   `commit_siblings = 5`) for environments where the runtime's many small autocommit transactions
   contend. No durability loss. This is a database parameter, not a runtime key; document it where the
@@ -61,8 +66,6 @@ orchestration:
       value: "600"
     - name: Workflow__TaskInvocation__PooledConnectionIdleTimeoutSeconds
       value: "120"
-    - name: WorkflowExecution__Bookkeeping__AsynchronousCommit
-      value: "false"
 execution:
   env:
     - name: WorkflowHttpClient__MaxConnectionsPerServer

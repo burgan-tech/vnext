@@ -1,0 +1,33 @@
+{
+  "releaseNote": {
+    "summary": "A transition hop writes its task outputs as one data version and its task journal in the same flush as its state, so task data becomes visible when the hop commits.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "single-commit-hop-task-data",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "transition pipeline / InstancesData / InstanceTasks",
+      "since": "next",
+      "severity": "info",
+      "title": "One data version per hop; task data and journal rows are written with the hop",
+      "description": "Inside a transition hop, the request body, every task output and an agent's summary merge into the hop's in-memory data; scripts, rules and later tasks of the same hop read the merged content as before. Nothing is written per task any more: the hop's flush writes ONE InstancesData version (its version is ONE bump of the head by the strongest strategy any of the hop's appends carried, so the version advances one step per hop. Before: a hop at data version 1.0.1 whose three tasks each wrote a patch-strategy output stored 1.0.2, 1.0.3 and 1.0.4 and ended on 1.0.4. After: the same hop stores one row, 1.0.2. A hop mixing a minor body mapping and patch task outputs bumps minor once (1.0.1 -> 1.1.0); a hop that changed no data stores no row) and one InstanceTasks row per task, in the same transaction as the instance row and the transition record. The data head is read under the instance row lock inside that transaction: a version a concurrent updateData wrote during the hop is kept and the hop's delta lands on top of it. Visible consequences: (1) a hop with N tasks adds one data version instead of N and the version advances by one step per hop, so the data history no longer has a version per task, and the latest data version string after a multi-task hop - and anything derived from it in responses (the data version, the data ETag) - differs from what earlier runtimes produced; each task's own output stays on its task journal row (InstanceTasks.Response, functions/tasks); (2) task data and journal rows are visible to other requests (pollers, GetInstance, functions/tasks, related-instance reads) only when the hop commits; (3) a task that reads the instance back from the database during the hop sees the data as it was before the hop; (4) a task step that fails still commits the journal rows and data of the tasks that ran, together with the incident, so retry keeps skipping the tasks that succeeded. updateData, SubFlow output mapping, publish and instance creation keep writing each append at once. history: none still writes its data once per stage.",
+      "action": "None required. A consumer that counted data versions per task, predicted a version number from the number of tasks, or polled for an intermediate data version within one transition, reads the task's own output from functions/tasks (InstanceTasks.Response) or the hop's final version instead. A task that must see an earlier task's output of the same hop reads it from its script context, not from the database."
+    }
+  ],
+  "deprecations": [
+    {
+      "id": "config-workflow-execution-bookkeeping-asynchronous-commit",
+      "type": "value",
+      "component": "runtime",
+      "path": "WorkflowExecution:Bookkeeping:AsynchronousCommit",
+      "deprecatedSince": "next",
+      "removedAt": null,
+      "replacement": null,
+      "severity": "info",
+      "message": "No longer read. The task journal is written by the transition hop's flush, in the same synchronous transaction as the hop's state and data, so there is no separate journal commit to make asynchronous. The key is ignored and can be removed from configuration; it never affected instance state, data or outbox rows."
+    }
+  ]
+}

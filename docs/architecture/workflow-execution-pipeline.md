@@ -205,45 +205,105 @@ parent aggregate. See [Inline Auto-Chain Context Reuse](inline-chain-context-reu
 
 ## Hop flush
 
-A hop has one writer. Lifecycle steps mutate the change-tracked instance and the transition record;
-`IHopCommitter` (`HopCommitter`) writes everything the hop changed on the flow's unit of work in **one**
-`SaveChanges` — one database transaction, its commands batched — when the hop ends. No transaction is
-open while the hop runs its tasks: the physical transaction is the flush itself. The Busy flag taken at
-admission, not a database lock, keeps a second writer out of the hop.
+A hop has one writer. Lifecycle steps mutate the change-tracked instance and the transition record; task
+outputs, the hop's request body and an agent's summary merge into the hop's **in-memory data**
+(`Instance.DataBuffer`, shared by every snapshot of the instance — the script context and parallel task
+branches), so later tasks, scripts and rules of the same hop read the merged content; every task's journal
+row (`InstanceTasks`, with its `Request`/`Response`) is **staged** on `Instance.TaskJournal`. A parallel task
+branch never touches the DbContext for any of this. `IHopCommitter` (`HopCommitter`) writes the hop in
+**one** database transaction when the hop ends. No transaction is open while the hop runs its tasks: the
+physical transaction is the flush itself. The Busy flag taken at admission, not a database lock, keeps a
+second writer out of the hop.
 
 `TransitionPipeline.RunChainAsync` flushes at exactly one point per hop:
 
 | Hop ends with | Flush |
 | --- | --- |
-| an automatic continuation | `CommitAsync`, before the next hop's context is built on the same instance |
+| an automatic continuation | `CommitAsync(continuesInline: true)`, before the next hop's context is built on the same instance |
 | a post-commit handoff (SubFlow start, forward) | `CommitAsync`, before the runner hands the work off |
-| a rest point | `CommitAtRestAsync`: one transaction that runs the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) and then the save; the state notification job is armed after it commits |
+| a rest point | `CommitAtRestAsync`: the guarded Busy→Active release (`TransitionSettlement.SettleStatusAsync`, `UPDATE … WHERE "Status" = 'B'`) runs first inside the flush transaction; the state notification job is armed after it commits |
 | a failure that faults | `CommitAsync` best effort, before the fault reloads the instance in its own unit of work |
 | a rejection (`onConflict: reject`) | none — the change set is discarded |
 
-What the flush sends for an ordinary hop: the instance `UPDATE` (changed columns only, `ModifiedAt`
-stamped by the flush), the transition record `INSERT` — once, already completed by
-`FinalizeTransitionStep` — and any other row the hop tracked (a SubFlow correlation, incidents). At a
-rest point the release CAS runs first in the same transaction. A column another unit of work wrote
-set-based during the hop (a sub-state or effective-status projection) is not overwritten unless this hop
-changed it too. A lost release CAS writes no status: the run's pending status change is dropped, so the
-winner's status stands.
+What one flush sends, in this order inside one transaction:
+
+1. at a rest point, the guarded Busy release;
+2. the hop's data as **one** `InstancesData` version: the instance row is locked `FOR UPDATE`, the head is
+   read under that lock, the accumulated delta of the hop is merged onto it (encryption, hashing, master-schema
+   validation as for any append) and the row is inserted. Its version is **one** bump of the head by the
+   strongest strategy the hop's appends carried (Major over Minor over Patch; three patch tasks → head +
+   one patch) — decision D2, no version gaps. A head that moved since the hop loaded its data — a concurrent `updateData`, a sub-item write — is
+   **detected and kept**: the hop's delta lands on top of it (`InstanceDataBufferDrift` logged), it is never
+   overwritten. A merge that changes nothing writes no row;
+3. the journal rows: a new one joins the `SaveChanges`, a row a retried hop reused is updated set-based;
+4. one `SaveChanges`: the instance `UPDATE` (changed columns only, `ModifiedAt` stamped by the flush), the
+   transition record `INSERT` — once, already completed by `FinalizeTransitionStep`, before the journal rows
+   that reference it — and any other row the hop tracked (a SubFlow correlation, incidents).
+
+A column another unit of work wrote set-based during the hop (a sub-state or effective-status projection) is
+not overwritten unless this hop changed it too. A lost release CAS writes no status: the run's pending status
+change is dropped, so the winner's status stands. What the flush wrote is taken into the aggregate (latest
+data row, rebased buffer, cleared journal) only after the commit; a flush that fails leaves the hop's data and
+journal staged, and the fault path's flush writes them.
+
+Visibility: a task's data output and journal row are visible to other requests (pollers, `GetInstance`,
+`functions/tasks`, related-instance reads) only when the hop commits. The intermediate data states of a hop
+are not separate versions any more; each task's own output stays on its journal row (`InstanceTasks.Response`).
+Inside the hop, a reader that reaches the instance by id instead of through the hop's aggregate — a script's
+`GetFileAsync` on its own instance (`InstanceFileAppService`) — sees the hop's pending data through `HopDataView`
+(ambient for the hop and its task branches). `GetInstance` / `GetInstanceData` tasks aimed at the hop's own
+instance read the database and therefore see the data as it was before the hop; read it from the script
+context instead.
+
+A `history: none` stage (vnext#1006) keeps its buffer across its inline hops (`continuesInline: true`) and
+writes its data once — at Finish, SubFlow handoff, rest or fault; it keeps no record and no journal.
+
+**Not hops — the short funnel.** `updateData` (its body and its own tasks' output), SubFlow output mapping,
+publish and instance creation write their data at once through `IInstanceDataWriteService.AppendAsync`. Their
+task journal rows still ride the hop's flush.
+
+**A task step's failure save** (the incident a boundary or an unhandled failure records) is a flush too: the
+incident commits with the journal rows and the data of the tasks that ran, so a retry that skips the hop's
+already-succeeded tasks finds their data.
 
 Still committed **mid-hop**, deliberately, until later phases of the single-commit-hop plan move them
 into the flush:
 
-- the transition record before the hop's first task or agent tool call runs (`TaskJournalAnchor`, used by
-  the three task steps and `RunAgentStep`): the task journal
-  (`InstanceTasks`) commits in units of its own and references the record by foreign key. A hop with
-  tasks therefore writes the record as `INSERT` before the tasks and one `UPDATE` in its flush;
-- task output data and the task journal (`InstanceDataWriteService`, task persistence);
-- a task step's failure save that commits the incident before the fault path runs;
-- job rows (`InstanceJobs`) and the `history: none` buffer flush;
+- the task step failure save above (one extra flush on a failure path);
+- job rows (`InstanceJobs`);
 - the SubProcess correlation written by `SubProcessTaskExecutor`.
 
 The outbox rows are **not** part of the flush: they live in `MessagingDbContext` (`sys_queues`), a
 different DbContext, and are still staged by `TransitionRunner` after the chain, in a commit of their own.
 State and its outbox events are therefore not yet atomic.
+
+### Parked gate recheck
+
+A state with automatic transitions none of which is satisfied **parks** the instance Busy (a fan-in gate). Two
+writers race on such a gate: the chain that parks it evaluates the rule on the data it holds, and an `updateData`
+that brings the awaited data evaluates the automatic transitions of the state it **loaded**. Since the hop writes
+its state and data only at its flush, an `updateData` can load the instance before the chain's flush and write its
+data after the chain's rule ran — then the chain parks on a rule that never saw the data, the `updateData`
+evaluates a state the instance already left (its claim on that state fails), and nobody re-evaluates the gate:
+Busy with no owner (ContractSigning, 2026-12-03).
+
+Both writes take the `Instances` row lock, so whichever commits second sees the other; that one asks for a
+recheck (`ParkedGateRecheck` on the context, run by `TransitionRunner` after the stage commits, in a fresh scope —
+`IParkedGateRecheck`):
+
+| Side | Asks when | Recheck cost on its common path |
+|---|---|---|
+| The owner that parks | it rests Busy in a gate state (automatic transitions, not AiAgent) | ONE read: the latest data ETag, compared with what its gate saw; a flush that merged onto a moved head skips the comparison |
+| A non-owning `updateData` | its data write found the instance (read in the row-lock statement, no extra command) in another state than the one it evaluated | none (the race path itself) |
+
+On a moved head or a moved state the recheck confirms the instance is still Busy in that gate with no open SubFlow
+(and, for the `updateData` side, no live owner — the same probe as the updateData continuation), loads it through
+the context factory, evaluates the gate's automatic transitions in order, claims the gate
+(`TryClaimContinuationAsync`, the same claim the updateData continuation uses) and takes it over. The winner runs
+as the runner's next stage, pre-reserved and holding the claim, which its chain releases when it ends. The claim is
+what stops the two sides (and an updateData continuation) from all running the winner; a recheck asks only when the
+data or the state actually moved, and evaluates on the committed data, so it cannot ask again for the same write.
+A failed rule or context load logs `ParkedGateRecheckFailed` (10287) and leaves the instance parked as before.
 
 ## Failure Modes
 

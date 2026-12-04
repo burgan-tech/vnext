@@ -136,6 +136,36 @@ public sealed class InstanceFileAppServiceTests
         await _store.Received(1).GetAsync(Binding, F1, Arg.Any<CancellationToken>());
     }
 
+    /// <summary>
+    /// Single-commit hop: a mapping that relocated an upload in this hop has put the handle only into the hop's pending
+    /// data — the database still holds the pre-hop row until the flush. A read of the hop's OWN instance from inside
+    /// the hop (a script's GetFileAsync) must find it; any other instance, or no running hop, reads the database.
+    /// </summary>
+    [Fact]
+    public async Task FileOnlyInTheRunningHopsPendingData_IsFoundForThatInstanceOnly()
+    {
+        Seed("1.0.0", """{ "other": 1 }""");
+        var hopInstance = Instance.Create(_instance.Id, Flow, "1.0.0", key: "customer-1");
+        hopInstance.EnableDataBuffering();
+        var pending = new JsonData($$"""{ "passport": {{Handle(F1)}}, "other": 1 }""");
+        hopInstance.DataBuffer!.Accept(hopInstance.Id, pending, InstanceData.ComputeDataHash(pending), "1.0.1", pending, VersionStrategy.IncreasePatch);
+
+        (await _sut.ReadAsync(Request(F1), CancellationToken.None)).Error.Code.ShouldBe(WorkflowErrorCodes.FileNotFound);
+
+        using (HopDataView.Enter(hopInstance))
+        {
+            var result = await _sut.ReadAsync(Request(F1), CancellationToken.None);
+            result.IsSuccess.ShouldBeTrue();
+            result.Value!.Path.ShouldBe("passport");
+        }
+
+        var otherHop = Instance.Create(Guid.NewGuid(), Flow, "1.0.0");
+        otherHop.EnableDataBuffering();
+        otherHop.DataBuffer!.Accept(otherHop.Id, pending, InstanceData.ComputeDataHash(pending), "1.0.1", pending, VersionStrategy.IncreasePatch);
+        using (HopDataView.Enter(otherHop))
+            (await _sut.ReadAsync(Request(F1), CancellationToken.None)).Error.Code.ShouldBe(WorkflowErrorCodes.FileNotFound);
+    }
+
     [Fact]
     public async Task FileInArrayItem_IsFoundByItsId()
     {

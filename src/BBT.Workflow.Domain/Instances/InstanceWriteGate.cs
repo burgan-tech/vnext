@@ -2,8 +2,11 @@ namespace BBT.Workflow.Instances;
 
 /// <summary>
 /// The process-wide, striped per-instance write gate. Every in-process writer that
-/// read-modify-writes state belonging to ONE instance takes this gate first, so that two
-/// branches of the same instance never touch the shared DbContext concurrently.
+/// read-modify-writes state belonging to ONE instance from a parallel task branch takes this gate
+/// first, so that two branches of the same instance never touch the shared DbContext concurrently.
+/// A transition hop's own data appends and journal rows no longer do (they merge in memory and are written
+/// by the hop's flush); the writers left are the short data funnel (an <c>updateData</c>'s same-order tasks)
+/// and the SubProcess correlation write.
 /// <para>
 /// Why it exists: parallel task branches (fan-out) each get their own DI scope, but Aether's
 /// ambient (AsyncLocal) UnitOfWork flows into every branch and hands them all the SAME
