@@ -907,6 +907,39 @@ public class TransitionPipelineTests
             .AcceptPersistedStatusAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>());
     }
 
+    /// <summary>
+    /// vnext#1233: a JSON Patch the write funnel refused at the apply changed nothing — no data row, no record — so the
+    /// hop hands its refusal back without faulting, whatever the code (a 409 conflict is not one of the codes that
+    /// normally release). The same failure from a hop that did not say so still faults.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RunAsync_AHopThatRefusedItsRequestUnchanged_IsNotFaulted(bool refusedUnchanged, bool faulted)
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        var conflict = Error.Conflict(WorkflowErrorCodes.JsonPatchConflict, "JSON Patch operation 0 was refused");
+        _mockSteps[0].ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().RefusedUnchanged = refusedUnchanged;
+                return Task.FromResult(Result<StepOutcome>.Fail(conflict));
+            });
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        context.Instance.Status.Equals(InstanceStatus.Faulted).ShouldBe(faulted);
+        if (refusedUnchanged)
+        {
+            result.Error.Code.ShouldBe(WorkflowErrorCodes.JsonPatchConflict);
+            await _mockInstanceRepository.DidNotReceive().UpdateAsync(
+                Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        }
+    }
+
     [Fact]
     public async Task RunAsync_BypassKindOnAnInstanceThatIsNotFaulted_DoesNotUnfault()
     {

@@ -74,6 +74,35 @@ public sealed class SchemaExposurePlan
     }
 
     /// <summary>
+    /// The rule keys this caller may not see (<c>x-roles</c> it does not satisfy), in rule-key form. Empty unless
+    /// <see cref="Outcome"/> is <see cref="SchemaExposureOutcome.Ready"/>.
+    /// </summary>
+    public IReadOnlyList<string> HiddenRuleKeys =>
+        _pathsWithRoles.Where(path => !_visiblePaths.Contains(path)).ToList();
+
+    /// <summary>
+    /// The rule keys whose values this caller reads masked (<c>x-masking</c> it is not exempt from), in rule-key form.
+    /// <c>x-encryption</c> rules are not counted: a write of such a field is sealed or hashed, never stored as shown.
+    /// Empty unless <see cref="Outcome"/> is <see cref="SchemaExposureOutcome.Ready"/>.
+    /// </summary>
+    public IReadOnlyList<string> MaskedRuleKeys =>
+        _activeMaskRules.Where(rule => !rule.Value.IsEncryption).Select(rule => rule.Key).ToList();
+
+    /// <summary>
+    /// Prunes only the paths the caller may not see from <paramref name="data"/>, leaving every other value as it is (no
+    /// mask): the shape a check of the caller's own write reads (vnext#1233). Valid only when <see cref="Outcome"/> is
+    /// <see cref="SchemaExposureOutcome.Ready"/>.
+    /// </summary>
+    /// <param name="data">The object to prune; never modified.</param>
+    public JsonElement PruneHidden(JsonElement data)
+    {
+        if (Outcome != SchemaExposureOutcome.Ready)
+            throw new InvalidOperationException($"An exposure plan with outcome {Outcome} cannot be applied.");
+
+        return InstanceDataRoleFilter.Apply(data, _pathsWithRoles, _visiblePaths, NoRules, maskingEngine: null);
+    }
+
+    /// <summary>
     /// True when this caller reads the elements of the array at <paramref name="arrayPath"/> incompletely (vnext#1261): a
     /// field inside its items is hidden from it (<c>x-roles</c>), or an element value is masked for it (<c>x-masking</c>,
     /// including on scalar items, keyed under the array's own path). A merge replaces an array whole, so such a caller

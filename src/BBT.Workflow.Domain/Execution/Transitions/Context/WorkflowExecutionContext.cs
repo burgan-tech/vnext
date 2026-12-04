@@ -107,6 +107,14 @@ public sealed class WorkflowExecutionContext
     public bool TrustedPayload { get; set; }
 
     /// <summary>
+    /// The body arrived as the top-level JSON array of the public transition endpoint (vnext#1233): the only request a
+    /// transition that takes JSON Patch accepts. Copied from the input's server-only <c>JsonPatchBody</c> flag.
+    /// Transport-only, never serialized: a queued job re-enters without it, its accept having checked the body.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool JsonPatchBody { get; set; }
+
+    /// <summary>
     /// The request is a relay an OLDER-version parent sent with the chain-reserve claim
     /// (<c>TransitionInput.ChainReserved</c>): it enters pre-reserved (<see cref="IsPreReserved"/>),
     /// yet its body is a client payload that no level has run the x-storage file swap on — the older

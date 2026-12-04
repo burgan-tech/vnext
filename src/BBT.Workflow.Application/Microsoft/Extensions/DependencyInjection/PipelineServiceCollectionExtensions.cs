@@ -67,6 +67,10 @@ public static class PipelineServiceCollectionExtensions
         // Validation Services
         services.AddScoped<ITransitionValidationService, TransitionValidationService>();
 
+        // vnext#1233: JSON Patch input of updateData — read at validation, prepared again at the apply when the
+        // hop re-enters from its job.
+        services.AddScoped<IJsonPatchInputGate, JsonPatchInputGate>();
+
         // Busy-as-mutex admission gate: Busy pre-check + short-lock reserve
         services.AddScoped<ITransitionAdmissionService, TransitionAdmissionService>();
 

@@ -1083,6 +1083,36 @@ public static partial class WorkflowLogs
         string expressionError);
 
     /// <summary>
+    /// Logs when the JSON Patch of an asynchronous updateData hop is refused at its apply (vnext#1233): the request was
+    /// accepted (202) before the data changed under it. The data is unchanged, the hop's record is closed as failed and
+    /// the instance goes on — it is not faulted. The code says why; no value is logged.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10294,
+        Level = LogLevel.Warning,
+        Message = "JSON Patch not applied: the asynchronous updateData hop was refused at its apply; data unchanged, record closed as failed. InstanceId={InstanceId}, TransitionKey={TransitionKey}, ErrorCode={ErrorCode}")]
+    public static partial void JsonPatchApplySkipped(
+        this ILogger logger,
+        Guid instanceId,
+        string transitionKey,
+        string? errorCode);
+
+    /// <summary>
+    /// Logs when applying a JSON Patch failed for a reason that is not the patch's — a database or infrastructure failure
+    /// (vnext#1233). Nothing was written and the instance is not faulted; the caller gets <c>Instance:100066</c> (sync) or the
+    /// hop is recorded as failed (async).
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10295,
+        Level = LogLevel.Warning,
+        Message = "JSON Patch apply failed; nothing was written and the instance is not faulted. InstanceId={InstanceId}, TransitionKey={TransitionKey}")]
+    public static partial void JsonPatchApplyFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
+    /// <summary>
     /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent
     /// decision) labelled <c>dynamicExpresso</c> did not evaluate as an expression but ran as a C# script — the meaning
     /// such a script had before the label was honoured. Kept for compatibility; relabel the script with a file

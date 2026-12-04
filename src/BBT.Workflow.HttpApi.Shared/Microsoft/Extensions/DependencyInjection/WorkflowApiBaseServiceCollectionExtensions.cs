@@ -623,6 +623,16 @@ public static class WorkflowApiBaseServiceCollectionExtensions
             opt.Map(WorkflowErrorCodes.EncryptionKeyUnavailable, HttpStatusCode.ServiceUnavailable);
             opt.Map(WorkflowErrorCodes.EncryptionSchemaUnavailable, HttpStatusCode.ServiceUnavailable);
             opt.Map(WorkflowErrorCodes.EncryptedValueReserved, HttpStatusCode.BadRequest);
+            // JSON Patch input (vnext#1233): a malformed or refused document is the caller's error, an operation that does
+            // not fit the current data a conflict, a JSON Patch media type sent to a merge transition 415.
+            opt.Map(WorkflowErrorCodes.JsonPatchInvalid, HttpStatusCode.BadRequest);
+            opt.Map(WorkflowErrorCodes.JsonPatchConflict, HttpStatusCode.Conflict);
+            opt.Map(WorkflowErrorCodes.JsonPatchProtectedField, HttpStatusCode.BadRequest);
+            opt.Map(WorkflowErrorCodes.JsonPatchMediaNotSupported, HttpStatusCode.UnsupportedMediaType);
+            opt.Map(WorkflowErrorCodes.JsonPatchInputDisabled, HttpStatusCode.BadRequest);
+            opt.Map(WorkflowErrorCodes.JsonPatchBodyRequired, HttpStatusCode.BadRequest);
+            opt.Map(WorkflowErrorCodes.JsonPatchSchemaUnavailable, HttpStatusCode.ServiceUnavailable);
+            opt.Map(WorkflowErrorCodes.JsonPatchApplyFailed, HttpStatusCode.ServiceUnavailable);
             // x-storage file offload: binding failure is transient (503); a malformed node is the caller's error.
             opt.Map(WorkflowErrorCodes.FileStoreUnavailable, HttpStatusCode.ServiceUnavailable);
             // Rule-based selection that read the caller's roles while the role provider was down: transient.

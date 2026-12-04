@@ -364,6 +364,31 @@ public sealed class InstanceDataWriteService(
         if (versionResolver is not null)
             plan = plan with { Version = versionResolver(head) };
 
+        return await WritePlannedAsync(
+            context, instance, head, schema, plan, encryption, PlannedWrite.Merge, touchInstance, cancellationToken);
+    }
+
+    /// <summary>What a planned write does beyond a merge's tail: dedup or not, and the caller's check of the result.</summary>
+    private sealed record PlannedWrite(bool Deduplicate, Func<System.Text.Json.JsonElement, Result>? Verify)
+    {
+        public static readonly PlannedWrite Merge = new(Deduplicate: true, Verify: null);
+    }
+
+    /// <summary>
+    /// The tail every append shares once its content is planned on the opened head: hashes, dedup, the caller's check,
+    /// the master schema, the seal and the insert.
+    /// </summary>
+    private async Task<InstanceData?> WritePlannedAsync(
+        WorkflowDbContext context,
+        Instance instance,
+        InstanceDataHeadRow? head,
+        SchemaDefinition? schema,
+        AppendPlan plan,
+        EncryptionPlan encryption,
+        PlannedWrite write,
+        bool touchInstance,
+        CancellationToken cancellationToken)
+    {
         // x-encryption "hash" is applied to the merged document BEFORE dedup: the digest is deterministic
         // within the instance, so an unchanged value hashes to what the head already stores.
         var content = encryption.Secret is { } secret
@@ -384,10 +409,14 @@ public sealed class InstanceDataWriteService(
             ? head is not null && string.Equals(dataHash, head.DataHash, StringComparison.OrdinalIgnoreCase)
             : plan.IsDuplicate;
 
-        if (isDuplicate)
+        if (isDuplicate && write.Deduplicate)
         {
             return null;
         }
+
+        // The caller's check reads the result as written, before x-encryption hashes it — the plaintext the preview read.
+        if (write.Verify?.Invoke(plan.Content.JsonElement) is { IsSuccess: false } refused)
+            throw new InstanceDataPatchRefusedException(refused.Error);
 
         await ValidateAgainstSchemaAsync(schema, content);
 
@@ -408,6 +437,240 @@ public sealed class InstanceDataWriteService(
         await PersistAsync(context, instance, row, demoteStaleLatest: head is not null, touchInstance, cancellationToken);
         return row;
     }
+
+    // ── JSON Patch (vnext#1233) ─────────────────────────────────────────────
+
+    private static readonly System.Text.Json.JsonElement EmptyObject =
+        System.Text.Json.JsonDocument.Parse("{}").RootElement.Clone();
+
+    /// <inheritdoc />
+    public async Task<InstanceData?> AppendPatchAsync(
+        Instance instance,
+        InstanceDataPatch patch,
+        VersionStrategy? versionStrategy,
+        Definitions.Workflow? workflow,
+        bool touchInstance,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        ArgumentNullException.ThrowIfNull(patch);
+
+        // history: none admits no updateData (WorkflowValidator), the one transition that takes a patch. Its buffer can
+        // only fold merges, so a patch is refused rather than turned into one.
+        if (instance.DataBuffer is not null)
+        {
+            throw new InstanceDataPatchRefusedException(Error.Validation(
+                WorkflowErrorCodes.JsonPatchInvalid,
+                "A JSON Patch document cannot be applied to an instance whose data is buffered (history: none).",
+                "body"));
+        }
+
+        // No x-storage offload: the field-security guard refuses every operation related to an x-storage path, so a
+        // patch carries no file content to swap.
+        var schema = await LoadSchemaAsync(workflow, cancellationToken);
+
+        using var gate = await InstanceWriteGate.AcquireAsync(instance.Id, cancellationToken);
+        var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
+
+        return await RunLockedAsync(
+            context,
+            instance.Id,
+            head => AppendPatchLockedAsync(context, instance, head, patch, versionStrategy, schema, touchInstance, cancellationToken),
+            cancellationToken,
+            savepointWhenAmbient: true);
+    }
+
+    private async Task<InstanceData?> AppendPatchLockedAsync(
+        WorkflowDbContext context,
+        Instance instance,
+        InstanceDataHeadRow? head,
+        InstanceDataPatch patch,
+        VersionStrategy? versionStrategy,
+        SchemaLoad schemaLoad,
+        bool touchInstance,
+        CancellationToken cancellationToken)
+    {
+        var schema = ResolveSchema(schemaLoad, head);
+        var numberPolicy = NumberPolicy();
+
+        // The head in the key form a patch addresses — the form any merge writes it in — with its tokens and digests as
+        // stored: the patch sees the document's shape, never a plaintext it would have to protect again.
+        var canonicalHead = head is null
+            ? null
+            : new InstanceDataHeadRow
+            {
+                Id = head.Id,
+                Version = head.Version,
+                DataHash = head.DataHash,
+                Data = Canonical(new JsonData(head.Data).JsonElement, numberPolicy).Json,
+                LineMax = head.LineMax
+            };
+        var stored = canonicalHead is null ? null : new JsonData(canonicalHead.Data);
+
+        var applied = ApplyPatch(stored, patch.Document);
+        if (!applied.IsSuccess)
+            throw new InstanceDataPatchRefusedException(WorkflowErrors.JsonPatchRefused(applied.Error!));
+
+        var patched = applied.Value!;
+        RefuseIntroducedReservedValue(instance.Id, patched, stored);
+        patched = StripComputedFields(schema, patched);
+
+        // Opens the head and turns every echoed token back into its plaintext, so the result is the engine's view: the
+        // tail hashes, validates and seals it exactly as it does a merged document.
+        var (encryption, _, sanitized) =
+            await PrepareEncryptionAsync(context, instance.Id, schema, canonicalHead, patched, cancellationToken);
+
+        var plan = PlanPatch(head, sanitized, versionStrategy, numberPolicy);
+        return await WritePlannedAsync(
+            context, instance, head, schema, plan, encryption,
+            new PlannedWrite(Deduplicate: !patch.NeverDeduplicate, patch.VerifyResult), touchInstance, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<Result> PreviewPatchAsync(
+        Instance instance,
+        InstanceDataPatch patch,
+        Definitions.Workflow workflow,
+        string? culture = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        ArgumentNullException.ThrowIfNull(patch);
+
+        // What the operations do to the data does not depend on anything that can be unavailable: a conflict is answered
+        // here, before the request is accepted.
+        var numberPolicy = NumberPolicy();
+        var stored = instance.LatestData is { } latest ? Canonical(latest.Data.JsonElement, numberPolicy) : null;
+
+        var applied = ApplyPatch(stored, patch.Document);
+        if (!applied.IsSuccess)
+            return Result.Fail(WorkflowErrors.JsonPatchRefused(applied.Error!));
+
+        var patched = applied.Value!;
+        if (EncryptedValueFormat.MayContainReserved(patched.Json)
+            && EncryptedValueFormat.FindIntroducedToken(patched.JsonElement, stored?.JsonElement) is { } path)
+        {
+            return Result.Fail(WorkflowErrors.EncryptedValueReserved(path));
+        }
+
+        try
+        {
+            return await PreviewPatchedAsync(instance, patch, patched, workflow, culture, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The rest is an early refusal, never the authority: what it cannot evaluate here (a token it cannot open, a
+            // schema that does not build, a cache failure) is decided by the apply, under the row lock.
+            logger.IntakeMasterSchemaPreviewSkipped(ex, instance.Id, workflow.Schema?.Key);
+            return Result.Ok();
+        }
+    }
+
+    /// <summary>The caller's check and the master schema over a patched document, as far as they can run without the lock.</summary>
+    private async Task<Result> PreviewPatchedAsync(
+        Instance instance,
+        InstanceDataPatch patch,
+        JsonData patched,
+        Definitions.Workflow workflow,
+        string? culture,
+        CancellationToken cancellationToken)
+    {
+        var schema = (await LoadSchemaAsync(workflow, cancellationToken)).Schema;
+        var content = StripComputedFields(schema, patched);
+
+        // The caller's check reads plaintext, as at the apply: stored tokens are opened (a read, like any GET).
+        var view = content;
+        if (protector is not null && EncryptedValueFormat.MayContainToken(content.Json))
+        {
+            var context = await dbContextProvider.GetDbContextAsync(cancellationToken);
+            view = (await protector.UnprotectAsync(context.CurrentSchemaName, instance.Id, content, cancellationToken)).Plain;
+        }
+
+        if (patch.VerifyResult?.Invoke(view.JsonElement) is { IsSuccess: false } refused)
+            return refused;
+
+        // The master schema as the merge preview runs it: not over protected values, which the apply hashes and seals
+        // with the instance secret first.
+        if (!executionOptions.Value.InstanceDataWrite.IntakeMasterSchemaPreview || schema is null
+            || (protector is not null && GetProtectedPaths(schema).Any)
+            || EncryptedValueFormat.MayContainReserved(content.Json))
+        {
+            return Result.Ok();
+        }
+
+        using var activity = PipelineStepActivityHelper.StartOperationActivity("Schema.ValidateMaster");
+        var plan = PlanPatch(head: null, content, versionStrategy: null, NumberPolicy());
+        var result = jsonSchemaValidator.Validate(
+            schema.Schema,
+            plan.Content.JsonElement,
+            new SchemaValidationOptions(Culture: culture, IncludeVocabularyDetails: true));
+        if (!result.IsSuccess)
+            activity?.SetStatus(ActivityStatusCode.Error, result.Error.Message);
+
+        return result;
+    }
+
+    /// <summary>
+    /// A reserved-prefix value in the patched document must be an echo of a value stored under the same rule key, at most
+    /// as many times as it is stored there — the request rule (<see cref="EncryptedValueFormat.FindIntroducedToken"/>).
+    /// Checked under the lock on the head it reads, because a patch carries the stored values it does not touch.
+    /// </summary>
+    private void RefuseIntroducedReservedValue(Guid instanceId, JsonData patched, JsonData? stored)
+    {
+        if (!EncryptedValueFormat.MayContainReserved(patched.Json)
+            || EncryptedValueFormat.FindIntroducedToken(patched.JsonElement, stored?.JsonElement) is not { } path)
+        {
+            return;
+        }
+
+        logger.EncryptedValueRejectedOnWrite(instanceId, path);
+        throw new EncryptedValueReservedException(path);
+    }
+
+    /// <summary>The patch applied to <paramref name="stored"/> (an empty object when the instance has no data yet).</summary>
+    private static Shared.Patching.JsonPatchResult<JsonData> ApplyPatch(JsonData? stored, Shared.Patching.JsonPatchDocument document)
+    {
+        System.Text.Json.Nodes.JsonNode root = stored is null
+            ? new System.Text.Json.Nodes.JsonObject()
+            : System.Text.Json.Nodes.JsonNode.Parse(stored.Json)!;
+
+        var applied = Shared.Patching.JsonPatchApplier.Apply(root, document);
+        return applied.IsSuccess
+            ? Shared.Patching.JsonPatchResult<JsonData>.Ok(
+                JsonData.FromElement(System.Text.Json.JsonSerializer.SerializeToElement(applied.Value)))
+            : Shared.Patching.JsonPatchResult<JsonData>.Fail(applied.Error!);
+    }
+
+    /// <summary>
+    /// The plan of a patch write: the result is the whole new document, written in the canonical form a merge writes
+    /// (camelCase keys, sorted, the instance's number policy) and hashed the same way, so a patch and a merge that produce
+    /// the same data produce the same row hash. The version moves as for a merge; the first row takes the default.
+    /// </summary>
+    internal static AppendPlan PlanPatch(
+        InstanceDataHeadRow? head,
+        JsonData result,
+        VersionStrategy? versionStrategy,
+        JsonNumberPolicy numberPolicy)
+    {
+        var canonical = JsonCanonicalizer.MergeAndCanonicalize(EmptyObject, result.JsonElement, numberPolicy);
+        var content = JsonData.FromNormalized(canonical.NormalizedJson);
+        if (head is null)
+            return new AppendPlan(content, WorkflowConstants.DefaultVersion, IsDuplicate: false);
+
+        return new AppendPlan(
+            content,
+            InstanceData.IncrementVersion(head.Version, versionStrategy ?? VersionStrategy.None),
+            string.Equals(canonical.DataHash, head.DataHash, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary><paramref name="data"/> in the canonical form a merge writes.</summary>
+    private static JsonData Canonical(System.Text.Json.JsonElement data, JsonNumberPolicy numberPolicy)
+        => JsonData.FromNormalized(JsonCanonicalizer.MergeAndCanonicalize(EmptyObject, data, numberPolicy).NormalizedJson);
+
+    private JsonNumberPolicy NumberPolicy()
+        => executionOptions.Value.InstanceDataWrite.PreserveNumericPrecision
+            ? JsonNumberPolicy.PreservePrecision
+            : JsonNumberPolicy.Legacy;
 
     /// <inheritdoc />
     public async Task<InstanceData> AppendExplicitAsync(
@@ -585,17 +848,48 @@ public sealed class InstanceDataWriteService(
         WorkflowDbContext context,
         Guid instanceId,
         Func<InstanceDataHeadRow?, Task<T?>> body,
-        CancellationToken cancellationToken) where T : class
+        CancellationToken cancellationToken,
+        bool savepointWhenAmbient = false) where T : class
     {
         var gate = ContextGates.GetValue(context, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            return await RunLockedCoreAsync(context, instanceId, body, cancellationToken);
+            if (!savepointWhenAmbient || context.Database.CurrentTransaction is not { SupportsSavepoints: true } ambient)
+                return await RunLockedCoreAsync(context, instanceId, body, cancellationToken);
+
+            return await RunInSavepointAsync(ambient, () => RunLockedCoreAsync(context, instanceId, body, cancellationToken), cancellationToken);
         }
         finally
         {
             gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> inside a savepoint of the caller's transaction, for a write whose refusal must leave
+    /// nothing behind (a JSON Patch, vnext#1233): on any exception the savepoint is rolled back — the row lock, a secret
+    /// created for the write and the aborted-transaction state with it — and the caller's transaction stays usable.
+    /// Outside an ambient transaction the funnel owns its transaction, and a refusal rolls all of it back instead.
+    /// </summary>
+    private static async Task<T?> RunInSavepointAsync<T>(
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction ambient,
+        Func<Task<T?>> work,
+        CancellationToken cancellationToken) where T : class
+    {
+        var savepoint = $"vnext_patch_{Guid.NewGuid():N}";
+        await ambient.CreateSavepointAsync(savepoint, cancellationToken);
+        try
+        {
+            var result = await work();
+            await ambient.ReleaseSavepointAsync(savepoint, cancellationToken);
+            return result;
+        }
+        catch (Exception)
+        {
+            // CancellationToken.None: the rollback must run even when the write failed because the caller cancelled.
+            await ambient.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+            throw;
         }
     }
 

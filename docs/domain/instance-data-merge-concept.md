@@ -76,6 +76,12 @@ is no replace mode, no per-transition opt-out, no schema-level flag
   invariant for every writer (`InstanceDataWriteService` refuses a non-object delta), and a JSON `null`
   output writes nothing. A retry with a non-object body is refused before the instance is unfaulted.
 
+**Removing a key, clearing a value with `null` or editing one array element** is what a merge cannot
+express. A flow can declare its `updateData` transition with `inputFormat: { type: json-patch }` and take an
+RFC 6902 JSON Patch document instead of a merge body: `add` / `remove` / `replace` applied to the stored data
+under the row lock, with index-based array edits — see [JSON Patch Input](json-patch-input.md). Every other
+transition keeps the merge.
+
 A per-transition `bodyMode: merge | input-only` opt-out has been asked for and is an open
 design question — `input-only` interacts with the full-merge invariant above (every version
 carries the complete state), so it needs its own decision before any implementation.
@@ -104,6 +110,9 @@ at a SubFlow handoff or on a fault) — one `InstancesData` row per instance wit
 - A non-object body for a transition, start or retry without a mapping is a 400 (`Instance:100058`);
   a non-object task or mapping output fails that task or step with the same code. Instance data never
   stops being a JSON object.
+- A JSON Patch `updateData` refused at the apply changes nothing and never faults the instance: a sync caller
+  gets the refusal (400 / 409 / 503), an async hop is closed as failed with Warning `10294`
+  ([JSON Patch Input](json-patch-input.md#when-the-apply-refuses)).
 - Duplicate version sequence is guarded by database uniqueness.
 - Out-of-order readers should use ETag or `VersionNo` rather than timestamps alone.
 - Scripts that mutate a copied `ScriptContext` must apply changes back to the live

@@ -151,6 +151,17 @@ public sealed class Transition : IHasKey
     public bool HasDataMapping => Mapping is not null || Output is not null;
 
     /// <summary>
+    /// How the transition reads its request body (vnext#1233). Absent ⇒ a JSON object merged into the instance data.
+    /// </summary>
+    [JsonInclude]
+    [JsonPropertyName("inputFormat")]
+    public TransitionInputFormat? InputFormat { get; private set; }
+
+    /// <summary>True when the body is an RFC 6902 JSON Patch document (<c>inputFormat.type: json-patch</c>).</summary>
+    [JsonIgnore]
+    public bool TakesJsonPatch => InputFormat?.IsJsonPatch == true;
+
+    /// <summary>
     /// Optional free-text description of when this transition applies (issue #1105). On an
     /// <see cref="StateType.AiAgent"/> state it is one source of the "when" text the agent sees for a
     /// candidate transition (after <c>decision.hintsMapping</c> and <c>decision.hints</c>). Never
@@ -363,6 +374,11 @@ public sealed class Transition : IHasKey
     public void SetMapping(ScriptCode code)
     {
         Mapping = code;
+    }
+
+    public void SetInputFormat(TransitionInputFormat? inputFormat)
+    {
+        InputFormat = inputFormat;
     }
 
     public static Transition Create(

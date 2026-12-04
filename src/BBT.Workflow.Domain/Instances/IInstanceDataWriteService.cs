@@ -149,4 +149,51 @@ public interface IInstanceDataWriteService
         Definitions.Workflow workflow,
         string? culture = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Writes a JSON Patch (vnext#1233): applies <paramref name="patch"/> to the head read under the per-instance row
+    /// lock — canonicalized, with its stored tokens and digests — and writes the result through the same tail as a merge
+    /// (computed fields dropped, tokens echoed, hashes, dedup, master schema, seal). The outcome is authoritative here.
+    /// </summary>
+    /// <remarks>
+    /// Every refusal throws before anything is persisted and rolls the lock transaction back — or, inside an ambient
+    /// transaction, a savepoint — secret creation included: an operation that does not fit the head or a failed
+    /// <see cref="InstanceDataPatch.VerifyResult"/> (<see cref="ExceptionHandling.InstanceDataPatchRefusedException"/>), a
+    /// reserved value that is not an echo, a result the master schema refuses, a lock or statement timeout, an
+    /// unavailable key. A result equal to the stored data writes no row unless <see cref="InstanceDataPatch.NeverDeduplicate"/>.
+    /// </remarks>
+    /// <param name="instance">The instance; its in-memory latest is refreshed on success.</param>
+    /// <param name="patch">The canonical, checked patch.</param>
+    /// <param name="versionStrategy">How the version moves, as for a merge.</param>
+    /// <param name="workflow">The instance's workflow definition, naming the master schema.</param>
+    /// <param name="touchInstance">Stamp <c>Instances.ModifiedAt</c> with the new row (updateData).</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    /// <returns>The new row, or <c>null</c> when the result equals the stored data.</returns>
+    Task<InstanceData?> AppendPatchAsync(
+        Instance instance,
+        InstanceDataPatch patch,
+        VersionStrategy? versionStrategy,
+        Definitions.Workflow? workflow,
+        bool touchInstance,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The dry run of a JSON Patch at intake (vnext#1233): applies <paramref name="patch"/> to the instance's latest data
+    /// as loaded — no lock, no write — and answers what <see cref="AppendPatchAsync"/> would refuse on that data: an
+    /// operation that does not fit it (409), a reserved value that is not an echo, a failed
+    /// <see cref="InstanceDataPatch.VerifyResult"/>, a result the master schema refuses. Not authoritative: the data may
+    /// change before the apply. A check it cannot evaluate here (protected values it cannot open, an unreadable schema)
+    /// is left to the apply.
+    /// </summary>
+    /// <param name="instance">The aggregate whose latest data the patch is applied to; not modified.</param>
+    /// <param name="patch">The canonical, checked patch.</param>
+    /// <param name="workflow">The instance's workflow definition, naming the master schema.</param>
+    /// <param name="culture">Culture for the validation messages; <c>null</c> uses the default.</param>
+    /// <param name="cancellationToken">Token to monitor for cancellation requests.</param>
+    Task<Result> PreviewPatchAsync(
+        Instance instance,
+        InstanceDataPatch patch,
+        Definitions.Workflow workflow,
+        string? culture = null,
+        CancellationToken cancellationToken = default);
 }

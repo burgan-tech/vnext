@@ -27,6 +27,10 @@ All three deserialize into the same `Transition` type (`BBT.Workflow.Definitions
 `.UpdateData` / `.Exit`), so they carry the full transition surface: `labels`, `view`, `schema`,
 `mapping`, `onExecutionTasks`, `annotations` and — the subject of this document — `roles`.
 
+`updateData` alone may also declare `inputFormat: { type: json-patch, scope? }` (vnext#1233): it then takes an
+RFC 6902 JSON Patch document as its top-level array body instead of a merge body, and cannot carry a `mapping` or
+an `output` block. See [JSON Patch Input](json-patch-input.md).
+
 ## Client discovery: they appear in `availableTransitions`
 
 All three are listed by the State function alongside state and shared transitions, so the vNext

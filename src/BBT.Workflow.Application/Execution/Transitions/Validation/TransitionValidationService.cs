@@ -25,7 +25,8 @@ public class TransitionValidationService(
     IVersionRegistryWriteGuard versionRegistryWriteGuard,
     ITransitionSchemaResolver schemaResolver,
     ISchemaFieldFilterService schemaFieldFilterService,
-    IInstanceDataWriteService? instanceDataWriteService = null) : ITransitionValidationService
+    IInstanceDataWriteService? instanceDataWriteService = null,
+    IJsonPatchInputGate? jsonPatchInputGate = null) : ITransitionValidationService
 {
     /// <inheritdoc />
     /// <summary>
@@ -38,6 +39,15 @@ public class TransitionValidationService(
     {
         using var activity = PipelineStepActivityHelper.StartTransitionActivity(
             "Transition.Validate", context.TransitionKey);
+
+        // vnext#1233: a JSON Patch is not merged — its own chain (see ValidateJsonPatchAsync).
+        if (context.TakesJsonPatch())
+        {
+            var patchResult = await ValidateJsonPatchAsync(context, cancellationToken);
+            if (!patchResult.IsSuccess)
+                activity?.SetStatus(ActivityStatusCode.Error, patchResult.Error.Message);
+            return patchResult;
+        }
 
         // 0. The body is merged into the instance data (a JSON object) key by key: it must be an object itself
         // unless the transition's mapping builds the object it writes.
@@ -113,7 +123,9 @@ public class TransitionValidationService(
     /// </remarks>
     private static Result ValidateBodyShape(TransitionExecutionContext context)
     {
-        if (context.Transition?.HasDataMapping == true
+        // A transition that takes JSON Patch reads an array of operations; IJsonPatchInputGate checks it.
+        if (context.TakesJsonPatch()
+            || context.Transition?.HasDataMapping == true
             || IsRelayedToActiveSubflow(context)
             || InstanceDataShape.NonObjectKind(context.DataElement) is not { } kind)
         {
@@ -121,6 +133,53 @@ public class TransitionValidationService(
         }
 
         return Result.Fail(WorkflowErrors.InstanceDataNotAnObject(kind));
+    }
+
+    /// <summary>
+    /// The chain of an <c>updateData</c> hop whose transition takes JSON Patch (vnext#1233), in the order that keeps every
+    /// refusal independent of the data until the data is read:
+    /// <list type="number">
+    /// <item>the request itself — kill switch, body shape, document, conventions, scope (<see cref="IJsonPatchInputGate.ReadDocument"/>);</item>
+    /// <item>the state-machine policy, as for every transition;</item>
+    /// <item>the caller's addressability over the master schema's rules (<see cref="IJsonPatchInputGate.PrepareAsync"/>);</item>
+    /// <item>the operations applied to the stored data — a missing target is a 409 — and the result checked against the
+    /// transition schema over the caller's view and the master schema, whose errors are filtered to what the caller may know.</item>
+    /// </list>
+    /// The transition schema never validates the operations themselves, and none of the merge checks (non-object body,
+    /// reserved prefixes in the body, protected array write-back, merge preview) applies: their concerns are the patch's
+    /// addressability and result checks. The write funnel applies the patch again under the row lock, and that apply is the
+    /// authority; this is the early answer.
+    /// </summary>
+    private async Task<Result> ValidateJsonPatchAsync(
+        TransitionExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        // No gate registered (a host without the pipeline services): fail closed rather than merge an array.
+        if (jsonPatchInputGate is null)
+            return Result.Fail(WorkflowErrors.JsonPatchInputDisabled(context.TransitionKey));
+
+        var read = jsonPatchInputGate.ReadDocument(context);
+        if (!read.IsSuccess)
+            return Result.Fail(read.Error);
+
+        var policy = await ValidatePolicyAsync(context, cancellationToken);
+        if (!policy.IsSuccess)
+            return policy;
+
+        var prepared = await jsonPatchInputGate.PrepareAsync(context, cancellationToken);
+        if (!prepared.IsSuccess)
+            return Result.Fail(prepared.Error);
+
+        if (prepared.Value is not { } patch || instanceDataWriteService is null || context.Instance is null)
+            return Result.Ok();
+
+        var preview = await instanceDataWriteService.PreviewPatchAsync(
+            context.Instance, patch, context.Workflow, ResolveCulture(context.Headers), cancellationToken);
+        if (preview.IsSuccess || !string.Equals(preview.Error.Code, WorkflowErrorCodes.ValidationErrors, StringComparison.Ordinal))
+            return preview;
+
+        // The master schema's own refusal: its members may name keys this caller cannot see.
+        return Result.Fail(await jsonPatchInputGate.FilterResultErrorAsync(context, preview.Error, cancellationToken));
     }
 
     /// <summary>The parent relays this request to its active SubFlow: a Manual, non-boundary hop the forward step runs for.</summary>

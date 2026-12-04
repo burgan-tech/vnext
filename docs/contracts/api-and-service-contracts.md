@@ -75,6 +75,23 @@ Instance data is a JSON object that every body is merged into key by key
 | `Instance:100058` (task / mapping output) | — | A task output (or its output mapping) that is not an object fails that task (`target`: the task key): its error boundary decides, an unhandled one faults the instance. A failed task response keeps its own failure (its error body is not written). A transition mapping that returns one fails the step and faults the instance; a start mapping fails the start with `400` (with `history: none` the start mapping runs in the start hop, so the instance faults instead). A JSON `null` output writes nothing |
 | `Instance:100058` (retry) | `400` | A retry body that is not an object for an unmapped failed transition, refused before the instance is unfaulted (it stays Faulted). On a parent whose failure sits in a SubFlow child the parent refuses any non-object body, since it cannot see the child's mapping; retry the child itself |
 
+### JSON Patch input (`Instance:100059`–`Instance:100066`)
+
+An `updateData` transition declared `inputFormat: { type: json-patch }` takes an RFC 6902 document as the top-level
+array body of `PATCH …/transitions/{key}`; `Content-Type: application/json-patch+json` is accepted, not required.
+Full contract, operations and field-security rules: [JSON Patch Input](../domain/json-patch-input.md).
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `Instance:100059` `JsonPatchInvalid` | `400` | Malformed document, unsupported `op` (`test` / `move` / `copy`), limits, root target, non-camelCase segment, out of `scope`; the transition or master schema refusing the result |
+| `Instance:100060` `JsonPatchConflict` | `409` | An operation does not fit the stored data (missing target, index out of range) |
+| `Instance:100061` `JsonPatchProtectedField` | `400` | An operation the caller may not send (`x-roles`, masked ancestor, `x-storage`, `x-computed`) |
+| `Instance:100062` `JsonPatchMediaNotSupported` | `415` | `application/json-patch+json` sent to a transition that reads a merge body |
+| `Instance:100063` `JsonPatchInputDisabled` | `400` | `WorkflowExecution:InstanceDataWrite:JsonPatchInput` is `false` |
+| `Instance:100064` `JsonPatchBodyRequired` | `400` | The document is not the top-level array body (envelope, raw mode, relay, event), or a retry carries a body (an empty `attributes` object counts as none) |
+| `Instance:100065` `JsonPatchSchemaUnavailable` | `503` | The master schema cannot be read |
+| `Instance:100066` `JsonPatchApplyFailed` | `503` | The apply failed for a reason that is not the patch's; nothing written |
+
 ### Custom function verbs and payload validation
 
 A custom function may declare `verbs[]` and an `inputSchema`. Both are opt-in — a function that

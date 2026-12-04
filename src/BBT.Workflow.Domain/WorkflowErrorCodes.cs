@@ -183,6 +183,60 @@ public static class WorkflowErrorCodes
     /// </summary>
     public const string InstanceDataNotAnObject = "Instance:100058";
 
+    /// <summary>
+    /// A JSON Patch document (vnext#1233) that is refused before any data is read: not an array, too many operations, a
+    /// malformed operation or pointer, an operation other than add / remove / replace, the whole document as a target, a
+    /// segment not in the stored camelCase key form, colliding value keys, or a path outside the declared scope. The body
+    /// names the operation index and path, never a value. Maps to HTTP 400.
+    /// </summary>
+    public const string JsonPatchInvalid = "Instance:100059";
+
+    /// <summary>
+    /// A JSON Patch operation does not fit the instance data (vnext#1233): its target, or for add its parent, does not
+    /// exist, an array position is out of range, or the path goes through a value that is not a container. Nothing is
+    /// written. Maps to HTTP 409.
+    /// </summary>
+    public const string JsonPatchConflict = "Instance:100060";
+
+    /// <summary>
+    /// A JSON Patch operation addresses a field this caller may not write through a patch (vnext#1233): hidden from it, a
+    /// strict ancestor of a field it sees masked, a file or a computed field, or a stored token that is not an echo. The
+    /// answer is the same whether or not the field exists. Maps to HTTP 400.
+    /// </summary>
+    public const string JsonPatchProtectedField = "Instance:100061";
+
+    /// <summary>
+    /// The request declares <c>Content-Type: application/json-patch+json</c> but the transition reads a merge body
+    /// (vnext#1233). Maps to HTTP 415.
+    /// </summary>
+    public const string JsonPatchMediaNotSupported = "Instance:100062";
+
+    /// <summary>
+    /// The transition takes JSON Patch but JSON Patch input is switched off in this environment
+    /// (<c>WorkflowExecution:InstanceDataWrite:JsonPatchInput</c>, vnext#1233). Maps to HTTP 400.
+    /// </summary>
+    public const string JsonPatchInputDisabled = "Instance:100063";
+
+    /// <summary>
+    /// The transition takes JSON Patch but the request does not carry it as the top-level JSON array body of the public
+    /// transition endpoint (vnext#1233): an envelope, a raw-mode body, a non-array body, a runtime relay, an event or a
+    /// retry body. Maps to HTTP 400.
+    /// </summary>
+    public const string JsonPatchBodyRequired = "Instance:100064";
+
+    /// <summary>
+    /// The transition takes JSON Patch and the workflow declares a master schema that cannot be read now (vnext#1233):
+    /// without it the field-security rules a patch is checked against are unknown, so the request is refused rather than
+    /// applied unchecked. Transient. Maps to HTTP 503.
+    /// </summary>
+    public const string JsonPatchSchemaUnavailable = "Instance:100065";
+
+    /// <summary>
+    /// The write funnel could not apply a JSON Patch for a reason that is not the patch's (vnext#1233) — a database or
+    /// infrastructure failure. Nothing was written; the instance is not faulted. Transient. Maps to HTTP 503.
+    /// </summary>
+    public const string JsonPatchApplyFailed = "Instance:100066";
+
     #endregion
 
     #region AI Agent Errors (issue #1105)

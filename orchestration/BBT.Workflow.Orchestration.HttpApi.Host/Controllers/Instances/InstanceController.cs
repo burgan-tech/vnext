@@ -219,6 +219,18 @@ public sealed class InstanceController(
             ? WorkflowErrors.RequestBodyNotAnObject(kind)
             : null;
 
+    /// <summary>
+    /// The body is a JSON array read as a standard payload — no <c>x-vnext-payload-mode: raw</c> header — the one shape a
+    /// JSON Patch document is accepted in (vnext#1233). A raw-mode array is business data, never a patch.
+    /// </summary>
+    internal static bool IsJsonPatchBody(IHeaderDictionary headers, JsonElement? body)
+        => body is { ValueKind: JsonValueKind.Array } && PayloadModeDetector.IsStandard(headers, body);
+
+    /// <summary>The request declares <c>application/json-patch+json</c> (parameters ignored).</summary>
+    internal static bool IsJsonPatchMedia(string? contentType)
+        => Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var mediaType)
+           && mediaType.MediaType.Equals("application/json-patch+json", StringComparison.OrdinalIgnoreCase);
+
     [ApiExplorerSettings(IgnoreApi = true)]
     [HttpPost("{domain}/workflows/{workflow}/sub/instances/start")]
     [SubEndpointGate(RuntimeCallOperations.SubStart)]
@@ -866,7 +878,11 @@ public sealed class InstanceController(
         var httpContext = httpContextAccessor.HttpContext;
         var headers = httpContext?.Request.Headers ?? new HeaderDictionary();
 
-        if (UnbindableBody(headers, body) is { } refusedBody)
+        // vnext#1233: a top-level array read as a standard payload is the one shape a JSON Patch document is accepted in.
+        // It goes on to intake marked as such, which refuses it for any transition that does not take JSON Patch
+        // (Instance:100058, as before) — only the transition's definition can tell.
+        var jsonPatchBody = IsJsonPatchBody(headers, body);
+        if (!jsonPatchBody && UnbindableBody(headers, body) is { } refusedBody)
             return InstanceResponseActionResultMapper.ToActionResult(Result<TransitionOutput>.Fail(refusedBody), HttpContext);
 
         TransitionDataInput? data;
@@ -874,7 +890,7 @@ public sealed class InstanceController(
         {
             data = null;
         }
-        else if (PayloadModeDetector.IsStandard(headers, body))
+        else if (PayloadModeDetector.IsStandard(headers, body) && !jsonPatchBody)
         {
             data = JsonSerializer.Deserialize<TransitionDataInput>(body.Value, JsonSerializerOptions.Web);
         }
@@ -883,7 +899,11 @@ public sealed class InstanceController(
             data = new TransitionDataInput(body);
         }
 
-        var input = new TransitionInput(domain, workflow, data, sync);
+        var input = new TransitionInput(domain, workflow, data, sync)
+        {
+            JsonPatchBody = jsonPatchBody,
+            JsonPatchMedia = IsJsonPatchMedia(httpContext?.Request.ContentType)
+        };
         if (httpContext is not null)
         {
             input.Headers = httpContext.Request.Headers.ToDictionary(s => s.Key.ToLower(), s => s.Value.FirstOrDefault()?.ToString());
