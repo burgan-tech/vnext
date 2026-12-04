@@ -1,4 +1,9 @@
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
 using BBT.Aether.Events;
 using BBT.Workflow.Instances.Events;
 using BBT.Workflow.Logging;
@@ -7,13 +12,22 @@ using BBT.Workflow.SubFlow;
 using BBT.Workflow.Workers.Inbox.Forwarding;
 using BBT.Aether.Tracing;
 using BBT.Workflow.Workers.Inbox.Tracing;
+using Microsoft.Extensions.Logging;
 
 namespace BBT.Workflow.Workers.Inbox.Handlers;
 
 /// <summary>
-/// Forwards <see cref="InstanceSubFaultedEvent"/> to the Orchestration <c>sub/fault</c> internal
-/// endpoint via Dapr service invocation. Thin relay: Orchestration's <c>ISubflowFaultService</c>
-/// propagates the fault to the parent.
+/// Forwards <see cref="InstanceSubFaultedEvent"/> to this domain's Orchestration via Dapr service
+/// invocation. Thin relay, two routes:
+/// <list type="bullet">
+/// <item>The parent is hosted here: the <c>sub/fault</c> internal endpoint, where
+/// <c>ISubflowFaultService</c> propagates the fault to the parent. This is that parent's only
+/// delivery (the post-commit relay skips a parent hosted here).</item>
+/// <item>The parent lives in another domain: the <c>internal/sub-relay/fault</c> endpoint of the
+/// SUB item, where <c>ICrossDomainFaultBackupService</c> delivers the fault to the parent's domain
+/// again. This is the durable backup of the cross-domain post-commit relay (vnext#1256): before
+/// it, the event was dropped here and a lost relay left the parent Busy.</item>
+/// </list>
 /// </summary>
 internal sealed class InstanceSubFaultedEventHandler(
     IRuntimeInfoProvider runtimeInfoProvider,
@@ -25,16 +39,6 @@ internal sealed class InstanceSubFaultedEventHandler(
         CancellationToken cancellationToken)
     {
         var eventData = envelope.Data;
-
-        if (!runtimeInfoProvider.IsDomainMatch(eventData.Domain))
-        {
-            logger.SubFlowFaultIgnoredDomainMismatch(
-                eventData.Domain,
-                runtimeInfoProvider.Domain,
-                eventData.SubInstanceId,
-                eventData.InstanceId);
-            return;
-        }
 
         using var traceScope = EventTraceScope.Start(
             "InstanceSubFaulted.Handle", eventData, correlationIdProvider,
@@ -124,14 +128,55 @@ internal sealed class InstanceSubFaultedEventHandler(
                     RearmAttempt = eventData.RearmAttempt
                 };
 
-                var route = $"api/v1/{eventData.Domain}/workflows/{eventData.Flow}/instances/{eventData.InstanceId}/sub/fault";
-                await forwarder.ForwardAsync(HttpMethod.Post, route, body,
-                    eventData.Domain, eventData.Flow, eventData.Version, eventData.InstanceId, cancellationToken);
+                if (runtimeInfoProvider.IsDomainMatch(eventData.Domain))
+                {
+                    var route = $"api/v1/{eventData.Domain}/workflows/{eventData.Flow}/instances/{eventData.InstanceId}/sub/fault";
+                    await forwarder.ForwardAsync(HttpMethod.Post, route, body,
+                        eventData.Domain, eventData.Flow, eventData.Version, eventData.InstanceId, cancellationToken);
+                    return;
+                }
+
+                await ForwardToCrossDomainBackupAsync(eventData, body, cancellationToken);
             }
         }
         catch (Exception ex) when (traceScope.RecordFailure(ex))
         {
             throw;
         }
+    }
+
+    /// <summary>
+    /// The parent lives in another domain, which this worker cannot reach: it hands the fault to its
+    /// OWN Orchestration, addressed by the SUB item (hosted here, so the domain scope and the flow
+    /// schema open as for any local request). That endpoint checks the fault is still the sub item's
+    /// current one and makes the single cross-domain call. It answers 2xx for every outcome that
+    /// ends the delivery, so any other answer is re-delivered — an older Orchestration's 404 too.
+    /// </summary>
+    private Task ForwardToCrossDomainBackupAsync(
+        InstanceSubFaultedEvent eventData,
+        SubFlowFaultedInput body,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(eventData.SubFlowName))
+        {
+            // Every runtime that raises this event names the sub item's flow; without it the sub item
+            // cannot be addressed. Fail the delivery so it ends as a dead letter, not as a silent drop.
+            throw new InvalidOperationException(
+                $"instance.sub.faulted for sub {eventData.SubInstanceId} carries no sub flow name; " +
+                "the cross-domain fault backup cannot address the sub item.");
+        }
+
+        // An event raised by an older runtime carries no sub domain: it was raised by this runtime's
+        // primary domain or by one co-hosted with it, and the primary is the best address there is.
+        var subDomain = string.IsNullOrWhiteSpace(eventData.SubDomain)
+            ? runtimeInfoProvider.Domain
+            : eventData.SubDomain;
+
+        Activity.Current?.SetTag(TelemetryConstants.TagNames.RelayRoute, "remote");
+
+        var route = $"api/v1/{subDomain}/workflows/{eventData.SubFlowName}/instances/{eventData.SubInstanceId}/internal/sub-relay/fault";
+        return forwarder.ForwardAsync(HttpMethod.Post, route, body,
+            subDomain, eventData.SubFlowName, null, eventData.SubInstanceId, cancellationToken,
+            redeliverOnAnyFailure: true);
     }
 }

@@ -25,6 +25,10 @@ public interface IOrchestrationForwarder
     /// which is re-delivered.
     /// Pass <c>runtimeCallTarget</c> when the route is a gated runtime-internal endpoint: the request
     /// then carries a runtime-caller token for that target (vnext#1265).
+    /// Pass <c>redeliverOnAnyFailure</c> for a route whose endpoint answers 2xx for every outcome that
+    /// ends the delivery: there a non-transient error response is never "this request cannot
+    /// succeed" — it is an Orchestration that does not serve the route yet (a rolling update) — so
+    /// it is re-delivered too, and the inbox dead-letters it after its retry budget (vnext#1256).
     /// </summary>
     Task ForwardAsync<TBody>(
         HttpMethod method,
@@ -35,5 +39,6 @@ public interface IOrchestrationForwarder
         string? version,
         Guid instanceId,
         CancellationToken cancellationToken,
-        RuntimeCallTarget? runtimeCallTarget = null);
+        RuntimeCallTarget? runtimeCallTarget = null,
+        bool redeliverOnAnyFailure = false);
 }

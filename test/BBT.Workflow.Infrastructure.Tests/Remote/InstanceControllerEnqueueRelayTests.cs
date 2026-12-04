@@ -190,6 +190,7 @@ public sealed class InstanceControllerEnqueueRelayTests
             Substitute.For<ISubflowCompletionService>(),
             Substitute.For<ISubflowStateService>(),
             Substitute.For<ISubflowFaultService>(),
+            Substitute.For<ICrossDomainFaultBackupService>(),
             Substitute.For<ISubflowCancellationService>(),
             Substitute.For<IInstanceCancellationService>(),
             Substitute.For<IChildSubflowCancellationService>(),

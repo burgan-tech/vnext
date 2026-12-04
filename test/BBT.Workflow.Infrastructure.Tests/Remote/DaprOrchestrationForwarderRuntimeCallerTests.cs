@@ -96,6 +96,39 @@ public sealed class DaprOrchestrationForwarderRuntimeCallerTests
                 Parent, CancellationToken.None, Complete));
     }
 
+    /// <summary>
+    /// The cross-domain fault backup route answers 2xx for everything that ends a delivery, so on it a
+    /// 4xx is an Orchestration that does not serve the route yet (a rolling update) or a rejected
+    /// body — never "delivered". Dropping it would lose the fault's only backup (vnext#1256).
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task Forward_OnARouteThatIsNeverDropped_ShouldThrowForEveryErrorStatus(HttpStatusCode status)
+    {
+        var handler = new CapturingHandler(status, "");
+
+        var exception = await Should.ThrowAsync<HttpRequestException>(() =>
+            Forwarder(handler, Identity(null)).ForwardAsync(HttpMethod.Post, BackupRoute, new { }, "partner", "child-flow",
+                null, Parent, CancellationToken.None, redeliverOnAnyFailure: true));
+
+        exception.StatusCode.ShouldBe(status);
+    }
+
+    [Fact]
+    public async Task Forward_OnARouteThatIsNeverDropped_ShouldStillAcceptASuccess()
+    {
+        var handler = new CapturingHandler(HttpStatusCode.OK, "");
+
+        await Should.NotThrowAsync(() =>
+            Forwarder(handler, Identity(null)).ForwardAsync(HttpMethod.Post, BackupRoute, new { }, "partner", "child-flow",
+                null, Parent, CancellationToken.None, redeliverOnAnyFailure: true));
+    }
+
+    private static string BackupRoute => $"api/v1/partner/workflows/child-flow/instances/{Parent}/internal/sub-relay/fault";
+
     private static string Route => $"api/v1/core/workflows/parent-flow/instances/{Parent}/complete";
 
     private static DaprOrchestrationForwarder Forwarder(HttpMessageHandler handler, IRuntimeCallerSigner signer)

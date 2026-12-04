@@ -21,13 +21,18 @@ namespace BBT.Workflow.Execution.PostCommit.Relay;
 /// <see cref="IPostCommitEventRelay{TEvent}.RelayAsync"/>, reports
 /// <see cref="PostCommitRelayOutcomes.Skipped"/> and the event travels the outbox alone, exactly as
 /// an unregistered type does. <c>null</c> relays as usual.</param>
+/// <param name="HasCrossDomainBackup">Set when a relay to ANOTHER domain that fails is delivered again
+/// by a durable path, so the failure is a delay and not a loss: the dispatcher then does not report
+/// <c>PostCommitTerminalRelayLost</c> (40142). <c>false</c> — the default — for every event whose
+/// cross-domain leg has no backup.</param>
 public readonly record struct PostCommitRelayTarget(
     string Domain,
     Guid ParentInstanceId,
     Guid SubInstanceId,
     bool? Sync = null,
     TimeSpan? RemoteTimeout = null,
-    string? SkipReason = null);
+    string? SkipReason = null,
+    bool HasCrossDomainBackup = false);
 
 /// <summary>Outcome values written to <c>vnext.relay.outcome</c>.</summary>
 public static class PostCommitRelayOutcomes

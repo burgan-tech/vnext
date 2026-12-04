@@ -109,6 +109,7 @@ public sealed class EventPayloadBindingTests
             subflowCompletionService: Substitute.For<ISubflowCompletionService>(),
             subflowStateService: Substitute.For<ISubflowStateService>(),
             subflowFaultService: Substitute.For<ISubflowFaultService>(),
+            crossDomainFaultBackupService: Substitute.For<ICrossDomainFaultBackupService>(),
             subflowCancellationService: Substitute.For<ISubflowCancellationService>(),
             cancellationService: Substitute.For<IInstanceCancellationService>(),
             childSubflowCancellationService: Substitute.For<IChildSubflowCancellationService>(),

@@ -32,6 +32,16 @@ public sealed class WorkflowExecutionOptions
     public bool DirectEnqueueContinuations { get; set; } = true;
 
     /// <summary>
+    /// Durable backup of the cross-domain sub-fault relay (vnext#1256). ON (default): a child's fault
+    /// whose post-commit relay did not reach a parent in another domain is delivered again by this
+    /// domain's Inbox through <c>ICrossDomainFaultBackupService</c>, until it arrives or the Inbox
+    /// retry budget ends. OFF: that backup relays nothing, and a lost relay is reported by
+    /// <c>PostCommitTerminalRelayLost</c> (40142) again. Read on Orchestration only — the Inbox
+    /// always forwards and this host decides. Optional; no deployment has to set it.
+    /// </summary>
+    public bool CrossDomainFaultBackupEnabled { get; set; } = true;
+
+    /// <summary>
     /// When enabled, aggregate instance loads include only the IsLatest data row instead of the
     /// full version history — the full-merge model makes the latest row self-sufficient for
     /// pipeline merges, script context and polling, turning O(history) IO per load into O(1).

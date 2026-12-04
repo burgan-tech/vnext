@@ -47,6 +47,7 @@ public sealed class InstanceController(
     ISubflowCompletionService subflowCompletionService,
     ISubflowStateService subflowStateService,
     ISubflowFaultService subflowFaultService,
+    ICrossDomainFaultBackupService crossDomainFaultBackupService,
     ISubflowCancellationService subflowCancellationService,
     IInstanceCancellationService cancellationService,
     IChildSubflowCancellationService childSubflowCancellationService,
@@ -351,6 +352,37 @@ public sealed class InstanceController(
             "SubFlow fault", workflow, instance,
             cancellationToken);
         return Ok();
+    }
+
+    /// <summary>
+    /// Durable backup of the cross-domain sub-fault relay (vnext#1256). Internal endpoint this
+    /// domain's Inbox forwards an <c>instance.sub.faulted</c> event to when the PARENT lives in
+    /// another domain. The route addresses the faulted SUB item (hosted here); the body is the fault
+    /// as the parent's <c>sub/fault</c> endpoint takes it.
+    /// <para>
+    /// Answers 200 for every outcome that ends the delivery — relayed, a stale fault that was not
+    /// relayed, the backup switched off — and 503 for everything else, so the Inbox delivers the
+    /// event again and dead-letters it after its retry budget. It never answers a 4xx on purpose:
+    /// the Inbox would read that as "cannot succeed" and the only backup would be gone.
+    /// </para>
+    /// </summary>
+    [ApiExplorerSettings(IgnoreApi = true)]
+    [HttpPost("{domain}/workflows/{workflow}/instances/{instance}/internal/sub-relay/fault")]
+    public async Task<IActionResult> RelaySubFaultAcrossDomainsAsync(
+        [FromRoute] string domain,
+        [FromRoute] string workflow,
+        [FromRoute] Guid instance,
+        [FromBody] SubFlowFaultedInput request,
+        CancellationToken cancellationToken = default)
+    {
+        // The route is the sub item's address; a body about another sub item is not this request's.
+        var outcome = request.SubInstanceId == instance
+            ? await crossDomainFaultBackupService.RelayAsync(request, cancellationToken)
+            : CrossDomainFaultBackupOutcome.Retry;
+
+        return outcome == CrossDomainFaultBackupOutcome.Retry
+            ? StatusCode(StatusCodes.Status503ServiceUnavailable)
+            : Ok();
     }
 
     /// <summary>

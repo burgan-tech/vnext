@@ -68,6 +68,14 @@ public class InstanceSubFaultedEvent : IDistributedEvent, ILaneAwareDistributedE
     public string? SubFlowName { get; init; }
 
     /// <summary>
+    /// The domain that hosts the faulted sub item itself (<see cref="Domain"/> is the PARENT's).
+    /// The sub item's own runtime uses it to address the sub item when it delivers this event a
+    /// second time to a parent in another domain (vnext#1256). <c>null</c> on an event raised by
+    /// an older runtime; the receiver then assumes its own primary domain.
+    /// </summary>
+    public string? SubDomain { get; init; }
+
+    /// <summary>
     /// Error message from the SubFlow's active incident
     /// </summary>
     public string? IncidentMessage { get; init; }

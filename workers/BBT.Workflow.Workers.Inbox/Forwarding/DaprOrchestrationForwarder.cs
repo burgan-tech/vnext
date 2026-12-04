@@ -93,7 +93,8 @@ public sealed class DaprOrchestrationForwarder : IOrchestrationForwarder
         string? version,
         Guid instanceId,
         CancellationToken cancellationToken,
-        RuntimeCallTarget? runtimeCallTarget = null)
+        RuntimeCallTarget? runtimeCallTarget = null,
+        bool redeliverOnAnyFailure = false)
     {
         // The Inbox worker's ONLY outbound call. Without this span the timeout budget, the
         // transient/non-transient decision and the deliberate drop all collapse into one generic
@@ -202,6 +203,19 @@ public sealed class DaprOrchestrationForwarder : IOrchestrationForwarder
                 _logger.InboxForwardRefusedByGate(method.Method, route, instanceId);
                 throw new HttpRequestException(
                     $"Sub-endpoint gate on '{_orchestrationAppId}' refused {method} {route}.",
+                    inner: null,
+                    statusCode: response.StatusCode);
+            }
+
+            // A route that answers 2xx for everything that ends the delivery has no "cannot succeed"
+            // response: a 404 here is an Orchestration that does not serve the route yet. Dropping it
+            // would lose the only backup of a cross-domain sub fault without a trace (vnext#1256).
+            if (redeliverOnAnyFailure)
+            {
+                SetOutcome(activity, "redeliver", statusCode);
+                _logger.InboxForwardRedeliveredOnErrorStatus(method.Method, route, instanceId, statusCode);
+                throw new HttpRequestException(
+                    $"Response {statusCode} from '{_orchestrationAppId}' for {method} {route}.",
                     inner: null,
                     statusCode: response.StatusCode);
             }

@@ -1,0 +1,55 @@
+{
+  "releaseNote": {
+    "summary": "A child that faults now tells a parent in another domain at once, and its Inbox delivers the fault again if that call is lost, so the parent no longer stays Busy.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "sub-fault-relayed-after-fault-commit",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "instance.sub.faulted (post-commit relay to {domain}/workflows/{workflow}/instances/{instance}/sub/fault, parent in another domain)",
+      "since": "next",
+      "severity": "info",
+      "title": "A sub item's fault reaches a parent in another domain right after the fault commits",
+      "description": "When a SubFlow or SubProcess child faults and its parent is hosted in another domain, the runtime now calls the parent's sub/fault endpoint through service invocation right after the child's fault commits: when a pipeline step failed with no error-boundary reroute, when post-commit coordination failed, when its transition job timed out, and when a parent faults while settling its own child because no error-boundary rule matched. Before, that fault was delivered only through the Inbox, and the child domain's Inbox drops an event whose parent it does not host, so the parent stayed Busy with no incident (vnext#1256). When that call is lost (it failed, it timed out, the process stopped before it), the child domain's Inbox no longer drops the event: it hands it to the cross-domain fault backup on its own Orchestration, which relays it to the parent's domain again inside the Inbox retry budget (5 attempts over about 15 minutes at the defaults), and only while the child still rests in that fault. A parent hosted in the same runtime (including a domain co-hosted through APP_DOMAINS) is unchanged: it still learns of the fault through the Inbox.",
+      "action": "None required. A cross-domain parent's errorBoundary on its SubFlow state now runs when the child faults; review flows that relied on that parent staying Busy. Parents already stuck Busy by an earlier cross-domain fault are not recovered by the upgrade. The backup can be switched off with WorkflowExecution:CrossDomainFaultBackupEnabled=false on Orchestration (optional key, default true)."
+    },
+    {
+      "id": "child-fault-wins-over-start-compensation",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "SubFlow start that fails after the child, hosted by another runtime than the parent, was created and faulted",
+      "since": "next",
+      "severity": "info",
+      "title": "A child's own fault wins over its parent's start compensation once its settlement has finished",
+      "description": "When a SubFlow child is created, faults in its own start chain and has already reported that fault to its parent, the parent's start compensation no longer faults the parent on top of it: the parent rests where its error boundary put it, with one incident (log 10268). Before, a parent whose boundary had routed it to a non-terminal recovery state was then faulted there with a second incident. The compensation steps aside only when the start's correlation is closed with outcome Faulted and marked settled, which is written after the parent's boundary transition succeeded; a child that was never created, a missing correlation, a child that completed or was canceled, a SubProcess start, and a fault settlement that has not finished leave the parent faulted, as before. In practice this applies to a parent whose child is hosted by another runtime, because only that child's fault is relayed while the start call is still in flight. When one runtime hosts both (the same domain, or domains co-hosted through APP_DOMAINS) the child's fault goes through the Inbox and normally arrives after the compensation has already faulted the parent; an Inbox delivery that finishes first is treated the same way.",
+      "action": "None required."
+    },
+    {
+      "id": "sub-fault-domain-mismatch-logged-as-warning",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "Inbox worker log EventId 40111 (retired); post-commit relay logs 40125, 40126, 40133, 40142; cross-domain fault backup logs 40143-40147",
+      "since": "next",
+      "severity": "info",
+      "title": "Relay failures are findable: ids on the relay logs, new logs for the cross-domain fault backup",
+      "description": "The post-commit relay failure logs 40125, 40126 and 40133 now carry the sub and parent instance ids and the route. A sub item's completed or canceled event that could not be relayed to a parent in another domain logs 40142 at Error; a fault logs 40142 only while its cross-domain backup is switched off. The Inbox worker no longer writes 40111: it forwards a fault whose parent is hosted in another domain instead of dropping it. The backup logs 40143 (an attempt failed, the event is delivered again), 40144 (a stale fault was not relayed), 40145 (the backup is switched off), 40146 (acknowledged, Debug) and 40147 (a non-transient status on the never-dropped Inbox route).",
+      "action": "Alert on 40142, and on dead-lettered instance.sub.faulted rows in the child domain's sys_queues.InboxMessages (Status = 4): the runtime logs nothing when the Inbox retry budget ends. Remove alerts keyed to 40111."
+    }
+  ],
+  "knownIssues": [
+    {
+      "id": "sub-fault-cross-domain-backup-is-bounded",
+      "affectedVersions": ">=next",
+      "severity": "warning",
+      "component": "runtime",
+      "path": "POST {domain}/workflows/{workflow}/instances/{instance}/sub/fault (cross-domain fault relay)",
+      "title": "A cross-domain child fault is delivered again for about 15 minutes only, and three parent-fault sites still do not relay upward.",
+      "description": "A child in another domain reports its fault to the parent through one post-commit relay call, and the child domain's Inbox delivers it again when that call is lost. That backup is bounded by the Inbox retry budget (5 attempts over about 15 minutes at the defaults); a parent domain that stays unreachable longer leaves a dead-lettered instance.sub.faulted row and the parent Busy. A row left in Processing by an Inbox worker that crashed mid-forward is neither retried nor dead-lettered. Completed and canceled events have no cross-domain backup yet (vnext#1357). Separately, a parent that faults while settling its own child because its definition cannot be loaded, or because its output mapping fails on completion, publishes its upward fault to the outbox only; in a chain whose upper two levels are in different domains, that grandparent is told only by the Inbox backup, after the broker round trip.",
+      "workaround": "Find dead-lettered rows with: SELECT ... FROM sys_queues.\"InboxMessages\" WHERE \"EventName\" = 'instance.sub.faulted' AND \"Status\" = 4, in the child domain's database. Once the parent domain is reachable, reset them to pending (Status = 0, RetryCount = 0, NextRetryTime, LockedBy and LockedUntil to NULL); the backup then checks again that the child still rests in that fault (docs/runtime/event-publish-modes.md).",
+      "fixedIn": null
+    }
+  ]
+}
