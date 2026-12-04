@@ -236,6 +236,40 @@ public sealed class TransitionSettlementVerdictTests : IDisposable
         context.Directives.Activation.ShouldBeNull();
     }
 
+    [Fact]
+    public void PlanBusyRelease_FollowsTheSettlementsGuard()
+    {
+        TransitionSettlement.PlanBusyRelease(CreateContext(CreateBusyInstance(), ownsStatus: true), InstanceStatus.Active)
+            .ShouldNotBeNull().EffectiveStatus.ShouldBe(InstanceStatus.Active);
+        TransitionSettlement.PlanBusyRelease(CreateContext(CreateBusyInstance(), ownsStatus: false), InstanceStatus.Active)
+            .ShouldBeNull();
+        TransitionSettlement.PlanBusyRelease(CreateContext(CreateBusyInstance(), ownsStatus: true), resolvedStatus: null)
+            .ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(true, "flipped")]
+    [InlineData(false, "lost")]
+    public async Task ARelease_TheFlushAlreadySent_IsReadNotSentAgain(bool released, string casTag)
+    {
+        var collected = Listen();
+        var context = CreateContext(CreateBusyInstance(), ownsStatus: true);
+        var release = TransitionSettlement.PlanBusyRelease(context, InstanceStatus.Active).ShouldNotBeNull();
+        release.Complete(released);
+        if (released)
+            context.Instance.Active(); // what the flush's AcceptBusyReleaseAsync did with the outcome
+        var repository = Substitute.For<IInstanceRepository>();
+
+        await TransitionSettlement.SettleStatusAsync(
+            context, InstanceStatus.Active, repository, NullLogger.Instance, chainSettled: true,
+            CancellationToken.None, release);
+
+        await repository.DidNotReceive().TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>());
+        collected.Single(a => a.DisplayName == "Transition.Settle")
+            .GetTagItem(TelemetryConstants.TagNames.SettleCas).ShouldBe(casTag);
+        (context.Directives.Activation is not null).ShouldBe(released);
+    }
+
     private static Task Apply(
         TransitionExecutionContext context,
         InstanceStatus? resolvedStatus,

@@ -220,14 +220,15 @@ public class InstanceCommandAppServiceStartRedundantWorkTests : IDisposable
     }
 
     [Fact]
-    public async Task Async_start_leaves_the_load_to_the_accept()
+    public async Task Async_start_hands_the_created_instance_to_its_accept()
     {
         var input = CreateInput(withPayload: true);
         input.Sync = false;
 
         await _service.StartAsync(input, CancellationToken.None);
 
-        _captured!.CreatedInstance.ShouldBeNull();
+        _captured!.CreatedInstance.ShouldNotBeNull();
+        _captured.CreatedInstance!.Id.ToString().ShouldBe(_captured.InstanceId);
     }
 
     [Fact]

@@ -341,21 +341,50 @@ public static partial class WorkflowLogs
         string? errorCode);
 
     /// <summary>
-    /// Logs when an updateData execution found the instance parked Busy with no live owner but lost
-    /// the continuation claim to a concurrent updateData that satisfied the same auto gate. The
-    /// winner is already running the chain from the same state; running it a second time would
-    /// repeat every side effect of that chain.
+    /// Logs when an updateData execution found the instance parked Busy with no live owner but could not
+    /// claim the continuation in the state it evaluated: either a concurrent continuation holds the claim,
+    /// or the instance is no longer in that state (a chain moved it while the updateData ran). In the
+    /// second case the gate of the state it is in now is rechecked after the commit (ParkedGateRecheck).
     /// </summary>
     [LoggerMessage(
         EventId = 10182,
         Level = LogLevel.Information,
-        Message = "UpdateData {TransitionKey} on instance {InstanceId} lost the continuation claim for {NextTransitionKey} in state {StateKey}; a concurrent continuation owns it")]
+        Message = "UpdateData {TransitionKey} on instance {InstanceId} could not claim the continuation {NextTransitionKey} in state {StateKey}: the claim is held or the instance left that state")]
     public static partial void UpdateDataContinuationClaimLost(
         this ILogger logger,
         Guid instanceId,
         string transitionKey,
         string nextTransitionKey,
         string? stateKey);
+
+    /// <summary>
+    /// Logs when a gate recheck after a committed run found the instance parked Busy in a state whose automatic
+    /// transition is now satisfied (the data the gate waited for landed while the gate's own evaluation ran on older
+    /// data), claimed the gate and hands the winner over as a new stage.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10286,
+        Level = LogLevel.Information,
+        Message = "Parked gate in state {StateKey} on instance {InstanceId} rechecked after commit: {NextTransitionKey} is satisfied and taken over")]
+    public static partial void ParkedGateRecheckTookOver(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string nextTransitionKey);
+
+    /// <summary>
+    /// Logs when a gate recheck after a committed run could not evaluate the gate (a rule failed or the context could
+    /// not be built). The instance stays parked as before; the next signal re-evaluates it.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10287,
+        Level = LogLevel.Warning,
+        Message = "Parked gate in state {StateKey} on instance {InstanceId} could not be rechecked: {ErrorCode}")]
+    public static partial void ParkedGateRecheckFailed(
+        this ILogger logger,
+        Guid instanceId,
+        string stateKey,
+        string? errorCode);
 
     /// <summary>
     /// Logs when clearing an updateData continuation claim failed. Harmless for correctness: the
@@ -417,11 +446,11 @@ public static partial class WorkflowLogs
     [LoggerMessage(
         EventId = 10143,
         Level = LogLevel.Debug,
-        Message = "Stale latest InstanceData row demoted for instance {InstanceId} before inserting VersionNo {VersionNo}")]
+        Message = "Stale latest InstanceData row demoted for instance {InstanceId} before inserting Sequence {Sequence}")]
     public static partial void InstanceDataStaleLatestDemoted(
         this ILogger logger,
         Guid instanceId,
-        long versionNo);
+        long sequence);
 
     /// <summary>
     /// Logs when an InstanceData write statement was cancelled by statement_timeout.
@@ -905,8 +934,8 @@ public static partial class WorkflowLogs
 
     /// <summary>
     /// Logs that a hop failed inside <c>CreateTransitionRecordStep</c> — its mapping, its data write or the
-    /// master-schema check — before its transition record was saved, and that the record was saved
-    /// unfinished so retry can re-run the hop (vnext#1252).
+    /// master-schema check — before its transition record was staged, and that the record was staged so the
+    /// fault writes it unfinished and retry can re-run the hop (vnext#1252).
     /// </summary>
     [LoggerMessage(
         EventId = 10271,
@@ -918,20 +947,6 @@ public static partial class WorkflowLogs
         string transitionKey,
         Guid transitionRecordId);
 
-    /// <summary>
-    /// Logs that the open record of a hop that failed inside <c>CreateTransitionRecordStep</c> could not be
-    /// saved. The hop still faults the instance; retry then finds no open record (<c>Instance:100028</c>) and
-    /// the reserved cancel is the way out (vnext#1252).
-    /// </summary>
-    [LoggerMessage(
-        EventId = 10272,
-        Level = LogLevel.Warning,
-        Message = "The record of failed transition {TransitionKey} could not be saved; retry will not find it. InstanceId={InstanceId}")]
-    public static partial void FailedTransitionRecordNotSaved(
-        this ILogger logger,
-        Guid instanceId,
-        string transitionKey,
-        Exception exception);
 
     /// <summary>
     /// Logs when task input mapping/handler fails.
@@ -1081,6 +1096,35 @@ public static partial class WorkflowLogs
         this ILogger logger,
         string transitionKey,
         string expressionError);
+
+    /// <summary>
+    /// Logs when the flush that ends a hop (the hop's one <c>SaveChanges</c>) fails. Nothing of the hop
+    /// reached the database in that flush; the instance is faulted next.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10284,
+        Level = LogLevel.Error,
+        Message = "Hop flush failed for transition {TransitionKey}. InstanceId={InstanceId}")]
+    public static partial void HopCommitFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
+    /// <summary>
+    /// Logs when a job a hop armed could not be enqueued after the hop's flush committed. The hop is written and its
+    /// job row stays; the scheduler never received the job, so it does not fire.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 10288,
+        Level = LogLevel.Error,
+        Message = "Enqueue of a job armed by transition {TransitionKey} failed after its hop was written. InstanceId={InstanceId}")]
+    public static partial void FlushedJobArmFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid instanceId,
+        string transitionKey);
+
 
     /// <summary>
     /// Logs when a value slot (transition timer, workflow timeout, SubFlow timeout override, agent prompt, agent
@@ -2019,6 +2063,78 @@ public static partial class WorkflowLogs
         this ILogger logger,
         Guid subInstanceId,
         Guid parentInstanceId);
+
+    /// <summary>
+    /// Logs when a sub item's terminal or state-change delivery finds no correlation row while the parent's pending
+    /// record says the parent started that sub item and has not committed the relation yet. The delivery fails
+    /// retryably instead of being dropped.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40142,
+        Level = LogLevel.Information,
+        Message = "Correlation for sub item {SubInstanceId} of parent {ParentInstanceId} is not committed yet; {Signal} delivery will be retried")]
+    public static partial void SubItemCorrelationPending(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string signal);
+
+    /// <summary>
+    /// Logs when the pending-relation record of a SubProcess start could not be written. The child is started anyway;
+    /// a terminal delivery that outruns the parent's commit is then dropped, as without the record.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40143,
+        Level = LogLevel.Warning,
+        Message = "Pending correlation record for sub item {SubInstanceId} of parent {ParentInstanceId} could not be written")]
+    public static partial void PendingSubItemCorrelationWriteFailed(
+        this ILogger logger,
+        Exception exception,
+        Guid subInstanceId,
+        Guid parentInstanceId);
+
+    /// <summary>
+    /// Logs when a SubProcess child started by the running hop finished inside its own start: its terminal, stored on
+    /// the hop's record of the child, closed the correlation the hop created, and the hop's flush writes it closed.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40144,
+        Level = LogLevel.Information,
+        Message = "SubProcess correlation for sub item {SubInstanceId} of parent {ParentInstanceId} closed in the running hop with outcome {Outcome}")]
+    public static partial void SubProcessCorrelationClosedInHop(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string outcome);
+
+    /// <summary>
+    /// Logs when a SubProcess start returned a failure after its child had already reached a terminal: no correlation
+    /// is created, and the terminal stored on the hop's record of the child is dropped with it.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40145,
+        Level = LogLevel.Warning,
+        Message = "SubProcess start for sub item {SubInstanceId} of parent {ParentInstanceId} failed after the child reached {Outcome}; no correlation is created")]
+    public static partial void SubProcessTerminalDroppedWithFailedStart(
+        this ILogger logger,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string outcome);
+
+    /// <summary>
+    /// Logs when a sub item's terminal delivery reached the parent while the parent's running hop is still starting
+    /// that sub item: the terminal is stored for the hop instead of being written to the database.
+    /// </summary>
+    [LoggerMessage(
+        EventId = 40146,
+        Level = LogLevel.Debug,
+        Message = "{Outcome} terminal of sub item {SubInstanceId} stored on the running hop of parent {ParentInstanceId}: {Recording}")]
+    public static partial void SubItemTerminalStoredInRunningHop(
+        this ILogger logger,
+        string outcome,
+        Guid subInstanceId,
+        Guid parentInstanceId,
+        string recording);
 
     /// <summary>
     /// Logs when a SubFlow state change is rejected because the correlation already carries a
@@ -4368,20 +4484,6 @@ public static partial class WorkflowLogs
         Guid instanceId,
         int count);
 
-    /// <summary>
-    /// Logs when an incident could not be persisted at the point it was recorded. The transition
-    /// still faults with its ORIGINAL error; the pipeline's fault path then records its own
-    /// fallback incident, so the failure is not lost — only its boundary attribution is.
-    /// </summary>
-    [LoggerMessage(
-        EventId = 20204,
-        Level = LogLevel.Error,
-        Message = "Failed to persist the incident recorded for instance {InstanceId} on transition {TransitionKey}")]
-    public static partial void IncidentPersistFailed(
-        this ILogger logger,
-        Exception exception,
-        Guid instanceId,
-        string transitionKey);
 
     /// <summary>
     /// Logs when an informational incident is recorded (Log/Ignore action - already resolved).
@@ -4667,6 +4769,14 @@ public static partial class WorkflowLogs
         Level = LogLevel.Debug,
         Message = "Data function ETag unchanged for instance {Instance}; returning 304 from fingerprint")]
     public static partial void DataFunctionEtagNotModified(
+        this ILogger logger,
+        string instance);
+
+    [LoggerMessage(
+        EventId = 20526,
+        Level = LogLevel.Debug,
+        Message = "Instance GET ETag unchanged for instance {Instance}; returning 304 from the instance-row projection")]
+    public static partial void InstanceGetEtagNotModified(
         this ILogger logger,
         string instance);
 
@@ -5149,8 +5259,8 @@ public static partial class WorkflowLogs
         string flow);
 
     /// <summary>
-    /// Logs a data append that was merged into the in-memory buffer of a <c>history: none</c> instance
-    /// instead of being persisted (vnext#1006).
+    /// Logs a data append that was merged into the hop's in-memory buffer instead of being persisted; the hop's
+    /// flush writes it.
     /// </summary>
     [LoggerMessage(
         EventId = 20477,
@@ -5162,11 +5272,12 @@ public static partial class WorkflowLogs
         string version);
 
     /// <summary>
-    /// Logs the single write of a <c>history: none</c> instance's buffered data (vnext#1006).
+    /// Logs the write of a hop's buffered data — one version per hop (a <c>history: none</c> stage: one per stage).
+    /// Debug: it fires on every hop that changed data.
     /// </summary>
     [LoggerMessage(
         EventId = 20478,
-        Level = LogLevel.Information,
+        Level = LogLevel.Debug,
         Message = "Instance data buffer flushed. InstanceId={InstanceId}, Version={Version}, Persisted={Persisted}")]
     public static partial void InstanceDataBufferFlushed(
         this ILogger logger,
@@ -5175,8 +5286,9 @@ public static partial class WorkflowLogs
         bool persisted);
 
     /// <summary>
-    /// Logs that the persisted data head moved since the buffer was attached (for example a SubFlow
-    /// output mapping wrote in between); the buffered delta is re-based onto the persisted head.
+    /// Logs that the persisted data head moved since the hop loaded its data (a concurrent <c>updateData</c>, a
+    /// SubFlow output mapping): detected under the row lock inside the flush, the hop's delta is re-based onto the
+    /// persisted head instead of overwriting it.
     /// </summary>
     [LoggerMessage(
         EventId = 20479,
@@ -5187,19 +5299,6 @@ public static partial class WorkflowLogs
         Guid instanceId,
         string? baseVersion,
         string? headVersion);
-
-    /// <summary>
-    /// Logs a best-effort buffer flush that failed on the fault path. The fault still proceeds; the
-    /// buffered data is lost (accepted for <c>history: none</c>, vnext#1006).
-    /// </summary>
-    [LoggerMessage(
-        EventId = 20480,
-        Level = LogLevel.Error,
-        Message = "Instance data buffer flush failed on the fault path; the fault proceeds without it. InstanceId={InstanceId}")]
-    public static partial void InstanceDataBufferFlushFailed(
-        this ILogger logger,
-        Exception exception,
-        Guid instanceId);
 
     /// <summary>
     /// Logs that a <c>history: none</c> stage came to rest at a non-Finish state and is faulted (vnext#1006).

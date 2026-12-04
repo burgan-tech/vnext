@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using BBT.Workflow.Logging;
 using System.Text;
 using BBT.Workflow.ExceptionHandling;
@@ -49,9 +50,9 @@ public sealed class EfCoreInstanceRepository(
         // Default (legacy) load pulls the full InstanceData history. With latest-only loading
         // enabled (WorkflowExecution:LatestOnlyInstanceLoading), only the IsLatest row is
         // included: the full-merge model makes it self-sufficient for pipeline merges, script
-        // context and polling (it carries the complete state, the highest version and the
-        // highest VersionNo of its own version line). History-dependent callers must use
-        // FindByIdentifierWithFullHistoryAsync / FindByIdentifierWithFullDataAsync — aggregates
+        // context and polling (it carries the complete state and is the row Instances.DataSequence
+        // names). History-dependent callers must use
+        // FindDataByVersionAsync / FindByIdentifierWithFullDataAsync — aggregates
         // materialized through the identifier finders are marked partially loaded and fail fast
         // on history reads. ChildCorrelations are always filtered to active-only.
         var query = await base.WithDetailsAsync();
@@ -251,10 +252,13 @@ public sealed class EfCoreInstanceRepository(
         CancellationToken cancellationToken = default)
     {
         var dbSet = await GetDbSetAsync();
+        // One statement, not three, for the reason FindForSubflowStartAsync gives: the latest data row
+        // and the correlation of this child (UX_InstancesCorrelations_SubFlowInstanceId) are each at
+        // most one row, so the join repeats nothing.
         var instance = await dbSet
             .Include(i => i.DataList.Where(d => d.IsLatest))
             .Include(i => i.ChildCorrelations.Where(c => c.SubFlowInstanceId == subInstanceId))
-            .AsSplitQuery()
+            .AsSingleQuery()
             .FirstOrDefaultAsync(i => i.Id == instanceId, cancellationToken);
         instance?.MarkDataPartiallyLoaded();
         return instance;
@@ -576,7 +580,7 @@ public sealed class EfCoreInstanceRepository(
     }
 
     /// <inheritdoc />
-    public async Task<bool> TryAttachCreatedAsync(Instance instance, CancellationToken cancellationToken = default)
+    public async Task<bool> TryAttachHandedOverAsync(Instance instance, CancellationToken cancellationToken = default)
     {
         // Events left on the aggregate would ride this unit of work's next save and be published again.
         if (instance.GetDomainEvents().Count > 0)
@@ -668,19 +672,30 @@ public sealed class EfCoreInstanceRepository(
     /// <inheritdoc />
     public async Task<bool> TryReleaseBusyAsync(Instance instance, CancellationToken cancellationToken = default)
     {
-        var effectiveStatus = instance.HasActiveSubFlow ? null : InstanceStatus.Active;
+        var release = BusyRelease.For(instance);
+        release.Complete(await TryTransitionStatusAsync(
+            instance.Id, InstanceStatus.Busy, InstanceStatus.Active, cancellationToken, release.EffectiveStatus));
+        await AcceptBusyReleaseAsync(instance, release, cancellationToken);
+        return release.Released!.Value;
+    }
 
-        if (!await TryTransitionStatusAsync(
-                instance.Id, InstanceStatus.Busy, InstanceStatus.Active, cancellationToken, effectiveStatus))
+    /// <inheritdoc />
+    public async Task AcceptBusyReleaseAsync(
+        Instance instance, BusyRelease release, CancellationToken cancellationToken = default)
+    {
+        if (release.Released is not true)
         {
-            return false;
+            // Lost: the row is no longer Busy, so its status belongs to whoever changed it. A status the run
+            // still carries as a pending change — Busy mirrored from an admission that flipped the row in
+            // another unit of work — must not reach the row through the save that closes the hop.
+            await AlignStatusBaselineAsync(instance);
+            return;
         }
 
         instance.Active();
-        if (effectiveStatus is not null)
-            instance.SetEffectiveStatus(effectiveStatus);
+        if (release.EffectiveStatus is not null)
+            instance.SetEffectiveStatus(release.EffectiveStatus);
         await AlignStatusBaselineAsync(instance);
-        return true;
     }
 
     /// <inheritdoc />
@@ -767,6 +782,14 @@ public sealed class EfCoreInstanceRepository(
         }
 
         var status = entry.Property(nameof(Instance.Status));
+
+        // AcceptPersistedBusyAsync leaves Status modified on purpose while the caller's ModifiedBy stamp is
+        // pending: the next save is the write the audit interceptor stamps. Aligning Status here would drop
+        // that write when nothing else of the row changed — a start that rests in its initial state then
+        // ends with no UPDATE and an empty modifiedBy. Keep a write for the stamp: ModifiedAt, which the
+        // CAS has just set anyway.
+        var keepsAuditWrite = status.IsModified && WouldStampModificationAudit(entry);
+
         status.OriginalValue = instance.Status;
         status.IsModified = false;
 
@@ -775,6 +798,9 @@ public sealed class EfCoreInstanceRepository(
         var effectiveStatus = entry.Property(nameof(Instance.EffectiveStatus));
         effectiveStatus.OriginalValue = instance.EffectiveStatus;
         effectiveStatus.IsModified = false;
+
+        if (keepsAuditWrite)
+            entry.Property(nameof(Instance.ModifiedAt)).IsModified = true;
     }
 
     /// <inheritdoc />
@@ -833,17 +859,6 @@ public sealed class EfCoreInstanceRepository(
             property.OriginalValue = currentValue;
             property.IsModified = false;
         }
-    }
-
-    /// <inheritdoc />
-    public async Task ArmLongPollAckAsync(Guid instanceId, Guid token, CancellationToken cancellationToken = default)
-    {
-        await (await GetDbSetAsync())
-            .Where(i => i.Id == instanceId)
-            .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(i => i.LongPollAckToken, token)
-                    .SetProperty(i => i.ModifiedAt, DateTime.UtcNow),
-                cancellationToken);
     }
 
     /// <summary>
@@ -932,11 +947,13 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// The tracked detailed load when latest-only loading is on — the pipeline's hop-1 load
     /// (<c>GetActiveAsync</c>). Same aggregate shape as the split path (latest data row + open
-    /// child correlations), in two commands instead of three: the latest data row is at most one
-    /// row per instance, so it joins the instance row in a single query with nothing to multiply,
-    /// and the open correlations follow as one explicit collection load keyed on the instance id.
-    /// The correlations are deliberately NOT joined too: an instance with several open
-    /// correlations would repeat the latest data's jsonb once per correlation row.
+    /// child correlations): the latest data row is at most one row per instance, so it joins the
+    /// instance row in a single query with nothing to multiply, and that query also answers
+    /// whether the instance has an open correlation at all. Only then do the open correlations
+    /// follow, as one explicit collection load keyed on the instance id — so an instance with no
+    /// open child (most of them) costs one command, one with a child two. The correlations are
+    /// deliberately NOT joined: an instance with several open correlations would repeat the latest
+    /// data's jsonb once per correlation row.
     /// </summary>
     private async Task<Instance?> FindByIdentifierLatestOnlyAsync(
         string? identifier,
@@ -946,31 +963,62 @@ public sealed class EfCoreInstanceRepository(
 
         using (PipelineStepActivityHelper.StartOperationActivity(QueryExecuteSpan))
         {
-            var instance = Guid.TryParse(identifier, out var instanceId)
-                ? await query.FirstOrDefaultAsync(p => p.Id == instanceId, cancellationToken)
-                : null;
-
-            // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
-            // keeps the fallback deterministic by returning the most recent instance for the key.
-            instance ??= await query
-                .Where(p => p.Key == identifier)
-                .OrderByDescending(p => p.CreatedAt)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            if (instance is null)
+            var root = await FindRootWithOpenCorrelationFlagAsync(query, identifier, cancellationToken);
+            if (root is null)
             {
                 return null;
             }
 
-            var context = await GetDbContextAsync();
-            await context.Entry(instance)
-                .Collection(i => i.ChildCorrelations)
-                .Query()
-                .Where(c => !c.IsCompleted)
-                .LoadAsync(cancellationToken);
+            var instance = root.Instance;
+            var correlations = (await GetDbContextAsync()).Entry(instance).Collection(i => i.ChildCorrelations);
+            if (root.HasOpenCorrelation)
+            {
+                await correlations
+                    .Query()
+                    .Where(c => !c.IsCompleted)
+                    .LoadAsync(cancellationToken);
+            }
+            else
+            {
+                // Nothing open at the moment the row was read: the empty collection IS the filtered
+                // include's answer, so mark it loaded instead of asking again.
+                correlations.IsLoaded = true;
+            }
 
             return MarkIfPartiallyLoaded(instance);
         }
+    }
+
+    /// <summary>
+    /// An instance root read together with whether it had an open child correlation in the same
+    /// statement (an <c>EXISTS</c> beside the row), so the caller loads the correlations only when
+    /// there is one.
+    /// </summary>
+    private sealed record InstanceRootRow(Instance Instance, bool HasOpenCorrelation);
+
+    /// <summary>
+    /// Resolves the identifier (id first, then the most recent row for the key) over
+    /// <paramref name="query"/>, projecting the open-correlation flag with the row. The query's
+    /// includes still apply to the projected entity, and a tracking query still tracks it.
+    /// </summary>
+    private static async Task<InstanceRootRow?> FindRootWithOpenCorrelationFlagAsync(
+        IQueryable<Instance> query,
+        string? identifier,
+        CancellationToken cancellationToken)
+    {
+        var instance = Guid.TryParse(identifier, out var instanceId)
+            ? await Project(query.Where(p => p.Id == instanceId)).FirstOrDefaultAsync(cancellationToken)
+            : null;
+
+        // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
+        // keeps the fallback deterministic by returning the most recent instance for the key.
+        return instance ?? await Project(query
+                .Where(p => p.Key == identifier)
+                .OrderByDescending(p => p.CreatedAt))
+            .FirstOrDefaultAsync(cancellationToken);
+
+        static IQueryable<InstanceRootRow> Project(IQueryable<Instance> source) =>
+            source.Select(i => new InstanceRootRow(i, i.ChildCorrelations.Any(c => !c.IsCompleted)));
     }
 
     /// <summary>
@@ -1069,34 +1117,46 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// The no-tracking twin of <see cref="FindByIdentifierLatestOnlyAsync"/> — the load behind every
     /// read endpoint (GET instance, data/view/schema/master functions). Same aggregate shape as the
-    /// split path (latest data row + open child correlations) in two commands instead of three: the
-    /// latest data row is at most one row per instance, so it joins the instance row with nothing to
-    /// multiply, and the open correlations follow as one query keyed on the instance id. The
-    /// correlations are not joined too, for the reason the tracked twin gives. The tracked
-    /// collection loader does not apply to a detached aggregate, so the rows are attached through
+    /// split path (latest data row + open child correlations): the instance row, its latest data row
+    /// and whether it has an open correlation in one command; the open correlations, keyed on the
+    /// instance id, in a second one only when there is one. The tracked collection loader does not
+    /// apply to a detached aggregate, so the rows are attached through
     /// <see cref="Instance.AcceptLoadedChildCorrelations"/>.
     /// </summary>
     private async Task<Instance?> FindByIdentifierAsReadOnlyLatestOnlyAsync(
         string identifier,
         CancellationToken cancellationToken)
     {
-        var instance = await FindReadOnlyRootAsync(identifier, cancellationToken);
-        if (instance is null)
+        IQueryable<Instance> query;
+        using (PipelineStepActivityHelper.StartOperationActivity(QueryPrepareSpan))
         {
-            return null;
+            query = (await base.WithDetailsAsync())
+                .AsNoTracking()
+                .Include(i => i.DataList.Where(d => d.IsLatest))
+                .AsSingleQuery();
         }
 
         using (PipelineStepActivityHelper.StartOperationActivity(QueryExecuteSpan))
         {
-            var instanceId = instance.Id;
-            var openCorrelations = await (await GetDbContextAsync()).Set<InstanceCorrelation>()
-                .AsNoTracking()
-                .Where(c => c.ParentInstanceId == instanceId && !c.IsCompleted)
-                .ToListAsync(cancellationToken);
-            instance.AcceptLoadedChildCorrelations(openCorrelations);
-        }
+            var root = await FindRootWithOpenCorrelationFlagAsync(query, identifier, cancellationToken);
+            if (root is null)
+            {
+                return null;
+            }
 
-        return MarkIfPartiallyLoaded(instance);
+            var instance = root.Instance;
+            if (root.HasOpenCorrelation)
+            {
+                var instanceId = instance.Id;
+                var openCorrelations = await (await GetDbContextAsync()).Set<InstanceCorrelation>()
+                    .AsNoTracking()
+                    .Where(c => c.ParentInstanceId == instanceId && !c.IsCompleted)
+                    .ToListAsync(cancellationToken);
+                instance.AcceptLoadedChildCorrelations(openCorrelations);
+            }
+
+            return MarkIfPartiallyLoaded(instance);
+        }
     }
 
     /// <inheritdoc />
@@ -1277,7 +1337,8 @@ public sealed class EfCoreInstanceRepository(
             i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
             i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
             i.HasActiveIncident,
-            i.LongPollAckToken != null));
+            i.LongPollAckToken != null,
+            i.DataSequence));
 
     /// <inheritdoc />
     public async Task<InstanceExecutionSnapshot?> GetExecutionSnapshotAsync(
@@ -1287,6 +1348,96 @@ public sealed class EfCoreInstanceRepository(
         var dbSet = await GetDbSetAsync();
         return await QueryExecutionSnapshotAsync(dbSet.AsNoTracking(), identifier, cancellationToken);
     }
+
+    /// <inheritdoc />
+    public async Task<InstanceIntakeLoad?> LoadForIntakeAsync(
+        string identifier,
+        CancellationToken cancellationToken = default)
+    {
+        if (!LatestOnlyLoading)
+        {
+            var snapshot = await GetExecutionSnapshotAsync(identifier, cancellationToken);
+            return snapshot is null ? null : new InstanceIntakeLoad(snapshot, null);
+        }
+
+        IQueryable<Instance> query;
+        using (PipelineStepActivityHelper.StartOperationActivity(QueryPrepareSpan))
+        {
+            query = (await base.WithDetailsAsync())
+                .AsNoTracking()
+                .Include(i => i.DataList.Where(d => d.IsLatest))
+                .AsSingleQuery();
+        }
+
+        using (PipelineStepActivityHelper.StartOperationActivity(QueryExecuteSpan))
+        {
+            var row = Guid.TryParse(identifier, out var instanceId)
+                ? await ProjectIntake(query.Where(i => i.Id == instanceId)).FirstOrDefaultAsync(cancellationToken)
+                : null;
+
+            // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
+            // keeps the fallback deterministic, mirroring QueryExecutionSnapshotAsync.
+            row ??= await ProjectIntake(query
+                    .Where(i => i.Key == identifier)
+                    .OrderByDescending(i => i.CreatedAt))
+                .FirstOrDefaultAsync(cancellationToken);
+            if (row is null)
+                return null;
+
+            var instance = row.Instance;
+            var active = row.ActiveSubFlow;
+            if (row.OpenCorrelations > (active is null ? 0 : 1))
+            {
+                // Another open child (a SubProcess) beside the active SubFlow: the whole open set, as the
+                // read-only load reads it.
+                var id = instance.Id;
+                instance.AcceptLoadedChildCorrelations(await (await GetDbContextAsync()).Set<InstanceCorrelation>()
+                    .AsNoTracking()
+                    .Where(c => c.ParentInstanceId == id && !c.IsCompleted)
+                    .ToListAsync(cancellationToken));
+            }
+            else if (active is not null)
+            {
+                instance.AcceptLoadedChildCorrelations([active]);
+            }
+
+            MarkIfPartiallyLoaded(instance);
+            var snapshot = new InstanceExecutionSnapshot(
+                instance.Id,
+                instance.Key,
+                instance.Status,
+                instance.CurrentState,
+                instance.Flow,
+                instance.FlowVersion,
+                active is not null,
+                active is null
+                    ? null
+                    : new ActiveSubFlowRef(active.SubFlowInstanceId, active.SubFlowDomain, active.SubFlowName, active.SubFlowVersion),
+                instance.EffectiveStatus);
+            return new InstanceIntakeLoad(snapshot, instance);
+        }
+    }
+
+    /// <summary>
+    /// An instance row read by the intake: the aggregate (with the query's includes), how many child correlations
+    /// were open, and the open blocking SubFlow (<c>S</c>) one — all in the same statement, so the proxy decision
+    /// and an instance whose only open child is that SubFlow cost one command.
+    /// </summary>
+    private sealed record InstanceIntakeRow(Instance Instance, int OpenCorrelations, InstanceCorrelation? ActiveSubFlow);
+
+    /// <remarks>
+    /// The active SubFlow member uses the snapshot projection's filter and order
+    /// (<see cref="ProjectExecutionSnapshot"/>): served by IX_InstancesCorrelations_ActiveBlockingSubFlow, earliest
+    /// first. At most one blocking S correlation is open at a time; the ordering only makes the pick deterministic.
+    /// </remarks>
+    private static IQueryable<InstanceIntakeRow> ProjectIntake(IQueryable<Instance> query) =>
+        query.Select(i => new InstanceIntakeRow(
+            i,
+            i.ChildCorrelations.Count(c => !c.IsCompleted),
+            i.ChildCorrelations
+                .Where(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)
+                .OrderBy(c => c.CreatedAt)
+                .FirstOrDefault()));
 
     /// <summary>
     /// Core execution-snapshot projection over an instance queryable. Internal so integration tests
@@ -1362,7 +1513,7 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// Core data-fingerprint projection over an instance queryable. Internal so integration tests
     /// can run the exact production query against a real database without composing the repository.
-    /// The latest-data ETag subquery is served index-only by UX_InstancesData_Instance_IsLatest.
+    /// The data term is the instance row's DataSequence: no InstancesData read.
     /// </summary>
     internal static async Task<InstanceDataFingerprint?> QueryDataFingerprintAsync(
         IQueryable<Instance> query,
@@ -1388,10 +1539,83 @@ public sealed class EfCoreInstanceRepository(
         query.Select(i => new InstanceDataFingerprint(
             i.Id,
             i.Key,
-            i.DataList.Where(d => d.IsLatest).Select(d => d.ETag).FirstOrDefault(),
+            i.DataSequence,
             i.FlowVersion,
             i.EffectiveState,
             i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)));
+
+    /// <inheritdoc />
+    public async Task<InstanceGetFingerprint?> GetInstanceFingerprintAsync(
+        string identifier,
+        CancellationToken cancellationToken = default)
+    {
+        var context = await GetDbContextAsync();
+        var compiled = CompiledFingerprintQueries.For(context);
+
+        if (Guid.TryParse(identifier, out var instanceId))
+        {
+            var byId = await compiled.GetById(context, instanceId, cancellationToken);
+            if (byId is not null)
+                return byId;
+        }
+
+        return await compiled.GetByKey(context, identifier, cancellationToken);
+    }
+
+    /// <summary>
+    /// Core instance-GET fingerprint projection over an instance queryable: the uncompiled twin of
+    /// <see cref="CompiledFingerprintQueries.GetById"/> / <see cref="CompiledFingerprintQueries.GetByKey"/>, run by the
+    /// integration tests. Both use <see cref="GetFingerprintProjection"/>, so they cannot diverge.
+    /// </summary>
+    internal static async Task<InstanceGetFingerprint?> QueryInstanceFingerprintAsync(
+        IQueryable<Instance> query,
+        string identifier,
+        CancellationToken cancellationToken)
+    {
+        if (Guid.TryParse(identifier, out var instanceId))
+        {
+            var byId = await query.Where(i => i.Id == instanceId).Select(GetFingerprintProjection)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (byId is not null)
+                return byId;
+        }
+
+        return await query.Where(i => i.Key == identifier).OrderByDescending(i => i.CreatedAt)
+            .Select(GetFingerprintProjection)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// The one projection behind the instance-GET fingerprint, term for term the values
+    /// <see cref="InstanceGetFingerprint.FromInstance"/> takes from a loaded aggregate.
+    /// </summary>
+    private static readonly System.Linq.Expressions.Expression<Func<Instance, InstanceGetFingerprint>> GetFingerprintProjection =
+        i => new InstanceGetFingerprint(
+            i.Id,
+            i.Key,
+            i.Flow,
+            i.FlowVersion,
+            i.Tags,
+            i.CurrentState,
+            i.EffectiveState,
+            i.Status,
+            i.EffectiveStatus,
+            i.Type,
+            i.EffectiveStateType,
+            i.EffectiveStateSubType,
+            i.CurrentStateType,
+            i.CurrentStateSubType,
+            i.Stage,
+            i.CompletedAt,
+            i.Duration,
+            i.CreatedAt,
+            i.ModifiedAt,
+            i.CreatedBy,
+            i.CreatedByBehalfOf,
+            i.ModifiedBy,
+            i.ModifiedByBehalfOf,
+            i.HasActiveIncident,
+            i.DataSequence);
 
     /// <summary>
     /// Compiled forms of the poll-path fingerprint queries. A compiled query skips the
@@ -1440,7 +1664,8 @@ public sealed class EfCoreInstanceRepository(
                         i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
                         i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
                         i.HasActiveIncident,
-                        i.LongPollAckToken != null))
+                        i.LongPollAckToken != null,
+                        i.DataSequence))
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, string, CancellationToken, Task<InstanceStateFingerprint?>> StateByKey =
@@ -1462,7 +1687,25 @@ public sealed class EfCoreInstanceRepository(
                         i.ChildCorrelations.Select(c => c.CompletedAt).Max(),
                         i.ChildCorrelations.Select(c => c.SubFlowStateChangedAt).Max(),
                         i.HasActiveIncident,
-                        i.LongPollAckToken != null))
+                        i.LongPollAckToken != null,
+                        i.DataSequence))
+                    .FirstOrDefault());
+
+        public readonly Func<WorkflowDbContext, Guid, CancellationToken, Task<InstanceGetFingerprint?>> GetById =
+            EF.CompileAsyncQuery((WorkflowDbContext context, Guid id, CancellationToken ct) =>
+                context.Set<Instance>()
+                    .AsNoTracking()
+                    .Where(i => i.Id == id)
+                    .Select(GetFingerprintProjection)
+                    .FirstOrDefault());
+
+        public readonly Func<WorkflowDbContext, string, CancellationToken, Task<InstanceGetFingerprint?>> GetByKey =
+            EF.CompileAsyncQuery((WorkflowDbContext context, string key, CancellationToken ct) =>
+                context.Set<Instance>()
+                    .AsNoTracking()
+                    .Where(i => i.Key == key)
+                    .OrderByDescending(i => i.CreatedAt)
+                    .Select(GetFingerprintProjection)
                     .FirstOrDefault());
 
         public readonly Func<WorkflowDbContext, Guid, CancellationToken, Task<InstanceDataFingerprint?>> DataById =
@@ -1473,7 +1716,7 @@ public sealed class EfCoreInstanceRepository(
                     .Select(i => new InstanceDataFingerprint(
                         i.Id,
                         i.Key,
-                        i.DataList.Where(d => d.IsLatest).Select(d => d.ETag).FirstOrDefault(),
+                        i.DataSequence,
                         i.FlowVersion,
                         i.EffectiveState,
                         i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)))
@@ -1488,44 +1731,11 @@ public sealed class EfCoreInstanceRepository(
                     .Select(i => new InstanceDataFingerprint(
                         i.Id,
                         i.Key,
-                        i.DataList.Where(d => d.IsLatest).Select(d => d.ETag).FirstOrDefault(),
+                        i.DataSequence,
                         i.FlowVersion,
                         i.EffectiveState,
                         i.ChildCorrelations.Any(c => !c.IsCompleted && c.SubFlowType == SubFlowType.SubFlow)))
                     .FirstOrDefault());
-    }
-
-    /// <inheritdoc />
-    public async Task<Instance?> FindByIdentifierWithFullHistoryAsync(string identifier,
-        CancellationToken cancellationToken = default)
-    {
-        // Read-only query for history enumeration. Uses AsNoTracking since the caller
-        // only reads; WithDetailsAsync is not used here to keep the query detached.
-        var dbSet = await GetDbSetAsync();
-        var query = dbSet
-            .Include(i => i.DataList)
-            .Include(i => i.ChildCorrelations.Where(c => !c.IsCompleted))
-            .AsNoTracking()
-            .AsSplitQuery();
-
-        if (Guid.TryParse(identifier, out var instanceId))
-        {
-            var response = await query
-                .FirstOrDefaultAsync(
-                    p => p.Id == instanceId,
-                    cancellationToken);
-            if (response != null)
-            {
-                return response;
-            }
-        }
-
-        // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
-        // keeps the fallback deterministic by returning the most recent instance for the key.
-        return await query
-            .Where(p => p.Key == identifier)
-            .OrderByDescending(p => p.CreatedAt)
-            .FirstOrDefaultAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -1598,14 +1808,38 @@ public sealed class EfCoreInstanceRepository(
         CancellationToken cancellationToken = default)
     {
         var context = await GetDbContextAsync();
-        var versions = await context.InstancesData
-            .AsNoTracking()
-            .Where(d => d.InstanceId == instanceId)
+        var rows = context.InstancesData.AsNoTracking().Where(d => d.InstanceId == instanceId);
+
+        // The numbers narrow the candidates in SQL; FindBestMatch still decides among them, so the answer is the one
+        // over every stored version (InstanceDataVersionNumbers.CandidatesFor).
+        var versions = await Narrow(rows, InstanceDataVersionNumbers.CandidatesFor(version))
             .Select(d => d.Version)
             .Distinct()
             .ToListAsync(cancellationToken);
 
         return InstanceDataVersionComparer.FindBestMatch(versions, version);
+
+        static IQueryable<InstanceData> Narrow(IQueryable<InstanceData> rows, InstanceDataVersionCandidates candidates)
+        {
+            if (candidates.IsAll)
+                return rows;
+
+            if (candidates.Major is not { } major)
+                return rows.Where(d => d.Major == null);
+
+            if (candidates.Minor is not { } minor)
+                return rows.Where(d => d.Major == null || d.Major == major);
+
+            if (candidates.Patch is not { } patch)
+                return rows.Where(d => d.Major == null || (d.Major == major && d.Minor == minor));
+
+            if (candidates.PackagePattern is not { } package)
+                return rows.Where(d => d.Major == null || (d.Major == major && d.Minor == minor && d.Patch == patch));
+
+            return rows.Where(d => d.Major == null
+                                   || (d.Major == major && d.Minor == minor && d.Patch == patch)
+                                   || Regex.IsMatch(d.Version, package));
+        }
     }
 
     /// <inheritdoc />
@@ -1622,7 +1856,7 @@ public sealed class EfCoreInstanceRepository(
         return await context.InstancesData
             .AsNoTracking()
             .Where(d => d.InstanceId == instanceId && d.Version == resolved)
-            .OrderByDescending(d => d.VersionNo)
+            .OrderByDescending(d => d.Sequence)
             .FirstOrDefaultAsync(cancellationToken);
     }
 
@@ -1667,7 +1901,7 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// Loads the one active data row of <paramref name="key"/> stored under exactly
     /// <paramref name="version"/>. Several rows can share a version string (each version line has its own
-    /// <c>VersionNo</c> sequence), so the highest ordinal wins — the most recent write of that version,
+    /// <c>Sequence</c>), so the highest sequence wins — the most recent write of that version,
     /// chosen the same way on every call.
     /// </summary>
     private async Task<InstanceAndDataModel?> FindActiveDataByExactVersionAsync(string key, string version,
@@ -1681,7 +1915,7 @@ public sealed class EfCoreInstanceRepository(
                 d => d.InstanceId,
                 (i, d) => new { Instance = i, Data = d })
             .Where(x => x.Data.Version == version)
-            .OrderByDescending(x => x.Data.VersionNo)
+            .OrderByDescending(x => x.Data.Sequence)
             .Select(x => new InstanceAndDataModel
             {
                 Instance = x.Instance,
@@ -1750,7 +1984,7 @@ public sealed class EfCoreInstanceRepository(
             .Where(d => newestInstanceId.Contains(d.InstanceId))
             .OrderByDescending(d => d.IsLatest)
             .ThenByDescending(d => d.EnteredAt)
-            .ThenByDescending(d => d.VersionNo)
+            .ThenByDescending(d => d.Sequence)
             .FirstOrDefaultAsync(cancellationToken);
     }
 

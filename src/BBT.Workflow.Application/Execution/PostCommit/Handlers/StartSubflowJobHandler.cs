@@ -93,9 +93,11 @@ public sealed class StartSubflowJobHandler(
                 // remote runtime did not report one: the authored reference stays. The write is a
                 // single column, because a sync child has already settled this correlation in its own
                 // scope; the tracked copy is pinned too so a later graph save cannot put the
-                // authored value back.
+                // authored value back. A child that runs exactly the authored version (a full version
+                // reference) has nothing to pin: no write.
                 var resolvedVersion = startResult.Value;
-                if (!string.IsNullOrWhiteSpace(resolvedVersion))
+                if (!string.IsNullOrWhiteSpace(resolvedVersion)
+                    && !string.Equals(correlation.SubFlowVersion, resolvedVersion, StringComparison.Ordinal))
                 {
                     // Best-effort: the child already started, so a failed pin must never fail the
                     // start. The authored version stays, exactly as if none had been reported.

@@ -346,7 +346,7 @@ public sealed class WorkflowOutputDeclarativeTests
     {
         var instance = Instance.Create(Guid.NewGuid(), Flow, Version, "ctx-key");
         var row = new InstanceData(Guid.NewGuid(), instance.Id, Version, new JsonData(json), true);
-        typeof(InstanceData).GetProperty(nameof(InstanceData.VersionNo))!.SetValue(row, 1L);
+        typeof(InstanceData).GetProperty(nameof(InstanceData.Sequence))!.SetValue(row, 1L);
         instance.AcceptPersistedData(row);
         return instance;
     }
@@ -406,8 +406,8 @@ public sealed class WorkflowOutputDeclarativeTests
             cache.GetFlowAsync(Domain, Flow, Arg.Any<string?>(), Arg.Any<CancellationToken>())
                 .Returns(Result<Definitions.Workflow>.Ok(workflow));
 
-            Repository.GetExecutionSnapshotAsync(InstanceId.ToString(), Arg.Any<CancellationToken>())
-                .Returns(new InstanceExecutionSnapshot(InstanceId, "key", InstanceStatus.Active, "state1", Flow, Version, false));
+            Repository.LoadForIntakeAsync(InstanceId.ToString(), Arg.Any<CancellationToken>())
+                .Returns(new InstanceIntakeLoad(new InstanceExecutionSnapshot(InstanceId, "key", InstanceStatus.Active, "state1", Flow, Version, false), null));
             _executionService.ExecuteTransitionAsync(Arg.Any<WorkflowExecutionContext>(), Arg.Any<CancellationToken>())
                 .Returns(call =>
                 {

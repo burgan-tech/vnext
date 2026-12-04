@@ -224,6 +224,7 @@ public sealed class SubProcessCorrelationConcurrencyTests
                 new ConfigurationBuilder().Build(),
                 Substitute.For<IDomainDiscoveryResolver>(),
                 Substitute.For<BBT.Aether.Users.ICurrentUser>(),
+                Substitute.For<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore>(),
                 logger);
 
             _task = SubProcessTask.Create(JsonSerializer.SerializeToElement(new

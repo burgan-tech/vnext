@@ -8,10 +8,10 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 
 /// <summary>
 /// Pipeline step that performs the core state transition.
-/// This step changes the instance state and updates the target state in context.
+/// This step changes the instance state in memory and updates the target state in context; the hop's
+/// flush (<see cref="Persistence.IHopCommitter"/>) writes it with everything else the hop changed.
 /// </summary>
 public sealed class ChangeStateStep(
-    IInstanceRepository instanceRepository,
     ILogger<ChangeStateStep> logger) : ITransitionStep
 {
     /// <inheritdoc />
@@ -31,7 +31,7 @@ public sealed class ChangeStateStep(
         // so that CancelScheduledJobs (39) and OnExit (40) ran against the correct current state first
         if (context.Directives.IsTimeoutTransition)
         {
-            return await ApplyTimeoutStateChangeAsync(context, cancellationToken);
+            return ApplyTimeoutStateChange(context);
         }
 
         // Skip if no transition (other non-timeout resume scenarios)
@@ -52,7 +52,7 @@ public sealed class ChangeStateStep(
         // Railway Oriented Programming: Fluent chain
         return await Result.Ok(BuildStateTransitionInfo(context))
             .Tap(info => { if (!skipsStateLifecycle) RecordTransitionMetric(context, info); })
-            .BindAsync(info => PerformStateChangeAsync(context, info, cancellationToken))
+            .BindAsync(info => Task.FromResult(PerformStateChange(context, info)))
             .ThenAsync(_ => UpdateTargetStateInContext(context))
             .OnSuccess(_ => { if (!skipsStateLifecycle) RecordStateEntryMetric(context); })
             .OnSuccess(_ => { if (!skipsStateLifecycle) LogStateChange(context); })
@@ -64,9 +64,7 @@ public sealed class ChangeStateStep(
     /// Applies the timeout state change using the target state pre-resolved by ApplyTimeoutStateStep.
     /// Mirrors the normal PerformStateChangeAsync + UpdateTargetStateInContext flow.
     /// </summary>
-    private async Task<Result<StepOutcome>> ApplyTimeoutStateChangeAsync(
-        TransitionExecutionContext context,
-        CancellationToken cancellationToken)
+    private Result<StepOutcome> ApplyTimeoutStateChange(TransitionExecutionContext context)
     {
         if (context.Target == null)
         {
@@ -78,7 +76,6 @@ public sealed class ChangeStateStep(
         var moved = context.Instance.ChangeState(context.Target);
         DeferModifiedAtStampIfUnmoved(context, moved);
         context.ExtractAndDeferInstanceEvents();
-        await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
 
         // Sync context to reflect the applied state (mirrors UpdateTargetStateInContext)
         context.Current = context.Target;
@@ -136,14 +133,13 @@ public sealed class ChangeStateStep(
     }
 
     /// <summary>
-    /// Performs the actual state change and updates the instance in repository.
-    /// Delegates well-known state key resolution to the Workflow aggregate.
-    /// Uses Result Pattern for error handling without throwing exceptions.
+    /// Performs the actual state change on the tracked instance. Delegates well-known state key
+    /// resolution to the Workflow aggregate. Uses Result Pattern for error handling without throwing
+    /// exceptions. Nothing is written here: the hop's flush sends the new state.
     /// </summary>
-    private async Task<Result<StateTransitionInfo>> PerformStateChangeAsync(
+    private static Result<StateTransitionInfo> PerformStateChange(
         TransitionExecutionContext context,
-        StateTransitionInfo info,
-        CancellationToken cancellationToken)
+        StateTransitionInfo info)
     {
         // Resolve target state through workflow aggregate (handles $self and other well-known keys)
         var stateResult = context.Workflow.GetState(info.Transition.Target, context.Instance.GetCurrentState);
@@ -153,23 +149,9 @@ public sealed class ChangeStateStep(
             return Result<StateTransitionInfo>.Fail(stateResult.Error);
         }
         
-        var target = stateResult.Value!;
-
-        // Entering a Finish state that runs no OnEntry task: nothing between this step (50) and
-        // HandleFinishStep (100) reads the persisted state — no task, no subflow, no automatic
-        // transition, no timer — and HandleFinishStep saves the same tracked aggregate with the
-        // completion columns. Saving here too made every finishing hop pay two autocommit
-        // transactions (two WAL fsyncs) for one row. A Finish state WITH OnEntry tasks keeps the
-        // save: its tasks must run against a persisted state, exactly as any other state's do.
-        var deferToFinish = target.StateType == Definitions.StateType.Finish && target.OnEntries.Count == 0;
-
-        // A deferred Finish save leaves the stamp to the completion at order 100: stamped now and flushed
-        // later, it would overwrite a newer set-based stamp taken in between (the long-poll arm at 75).
-        var moved = context.Instance.ChangeState(target, markModified: !deferToFinish);
+        var moved = context.Instance.ChangeState(stateResult.Value!);
         DeferModifiedAtStampIfUnmoved(context, moved);
         context.ExtractAndDeferInstanceEvents();
-
-        await instanceRepository.UpdateAsync(context.Instance, !deferToFinish, cancellationToken);
 
         return Result<StateTransitionInfo>.Ok(info);
     }

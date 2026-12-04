@@ -59,8 +59,8 @@ public sealed class InstanceListRepositoryIntegrationTests(AttributeIndexPostgre
             var amount = i switch { 1 => "20", 2 or 4 => "10", 5 => null, _ => "null" };
             var amountField = amount == null ? "" : "\"amount\":" + amount + ",";
             var json = "{" + amountField + "\"category\":\"" + (i <= 2 ? "A" : "B") + "\",\"when\":\"2026-01-0" + i + "T00:00:00Z\"}";
-            var history = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0", new JsonData("{\"amount\":-100}"), false) { VersionNo = 1 };
-            var latest = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.1", new JsonData(json), true) { VersionNo = 1 };
+            var history = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0", new JsonData("{\"amount\":-100}"), false) { Sequence = 1 };
+            var latest = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.1", new JsonData(json), true) { Sequence = 2 };
             instance.AcceptPersistedData(history);
             instance.AcceptPersistedData(latest);
         }

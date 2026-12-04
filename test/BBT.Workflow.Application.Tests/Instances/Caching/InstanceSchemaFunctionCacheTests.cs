@@ -63,7 +63,7 @@ public class InstanceSchemaFunctionCacheTests
 
     private static InstanceDataFingerprint CreateFingerprint() =>
         new(Guid.Parse("33333333-3333-3333-3333-333333333333"), "test-key",
-            "01JD2G4YV0EXAMPLEULID0000A", "1.0.0", "review", HasActiveSubFlow: false);
+            41L, "1.0.0", "review", HasActiveSubFlow: false);
 
     [Fact]
     public void BuildKey_UsesDistinctPrefixesForMasterAndSchema()
@@ -182,13 +182,13 @@ public class InstanceSchemaFunctionCacheTests
         var fingerprint = CreateFingerprint();
 
         var masterBaseline = sut.ComputeEtag(CreateMasterInput(), fingerprint);
-        sut.ComputeEtag(CreateMasterInput(), fingerprint with { LatestDataEtag = "01JD2G4YV0OTHERULID000000" })
+        sut.ComputeEtag(CreateMasterInput(), fingerprint with { DataSequence = 42L })
             .ShouldNotBe(masterBaseline);
         sut.ComputeEtag(CreateMasterInput(), fingerprint with { FlowVersion = "2.0.0" })
             .ShouldNotBe(masterBaseline);
 
         var schemaBaseline = sut.ComputeEtag(CreateSchemaInput(), fingerprint, "approve");
-        sut.ComputeEtag(CreateSchemaInput(), fingerprint with { LatestDataEtag = "01JD2G4YV0OTHERULID000000" }, "approve")
+        sut.ComputeEtag(CreateSchemaInput(), fingerprint with { DataSequence = 42L }, "approve")
             .ShouldNotBe(schemaBaseline);
         sut.ComputeEtag(CreateSchemaInput(), fingerprint with { FlowVersion = "2.0.0" }, "approve")
             .ShouldNotBe(schemaBaseline);

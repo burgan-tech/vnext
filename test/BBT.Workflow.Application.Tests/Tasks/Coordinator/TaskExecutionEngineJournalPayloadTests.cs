@@ -68,15 +68,9 @@ public sealed class TaskExecutionEngineJournalPayloadTests
     public async Task WithPersistenceStrategy_JournalTextIsExactlyTheFullResponseSerialization()
     {
         var strategy = Substitute.For<ITaskPersistenceStrategy>();
-        strategy.HandleCreationAsync(Arg.Any<InstanceTask>(), Arg.Any<TaskTrigger>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(call => call.Arg<InstanceTask>());
         InstanceTask? completed = null;
-        strategy.HandleCompletionAsync(Arg.Any<InstanceTask>(), Arg.Any<CancellationToken>())
-            .Returns(call =>
-            {
-                completed = call.Arg<InstanceTask>();
-                return Task.CompletedTask;
-            });
+        strategy.When(s => s.HandleCompletion(Arg.Any<InstanceTask>(), Arg.Any<InstanceTaskJournal?>()))
+            .Do(call => completed = call.Arg<InstanceTask>());
         _strategyFactory.GetStrategy(Arg.Any<TaskExecutionOrigin>())
             .Returns(Result<ITaskPersistenceStrategy>.Ok(strategy));
         ArrangeExecutor(out var seenContexts);

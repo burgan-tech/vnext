@@ -89,8 +89,88 @@ deleting it is a separate change.
 **A SubProcess is started by its own task**: `SubProcessTask` (`TaskType.SubProcess = 14`). That
 executor starts the child and creates the correlation itself —
 `SubProcessTaskExecutor.CreateCorrelationAsync` builds an `InstanceCorrelation` stamped
-`SubFlowType.SubProcess` and calls `AddCorrelation` on the tracked parent. That is the only sanctioned
-path to a `P` relationship.
+`SubFlowType.SubProcess` and calls `AddCorrelation` — inside a transition hop on the running hop's aggregate
+(`HopDataView.RunningHopOf`), so the hop's flush writes it and a discarded hop leaves none; outside a hop (a
+function or extension task list) on the tracked parent, saved at once. That is the only sanctioned path to a `P`
+relationship.
+
+### SubProcess pending correlation
+
+The child is started — and may finish — before the parent's hop commits the correlation row. A terminal
+receiver (`SubflowCompletionService`, `SubflowFaultService`, `SubflowCancellationService`) or the sub-state
+receiver (`SubflowStateService`) that finds no correlation row used to drop the delivery, and the correlation then
+stayed open for good. So, before the start, the executor records the pending relation
+(`IPendingSubItemCorrelationStore`, record `PendingSubItemCorrelation`: parent id, child id, correlation id, type,
+parent state, child domain/flow/version) in the system cache (`IDistributedCacheService`, Redis in a deployment)
+for `Workflow:SubProcess:PendingCorrelationTtlSeconds` (default 210 s). Nothing removes it — its expiry does (one
+`SET` per SubProcess start; a failed write is logged, 40143, and the start proceeds).
+
+| Correlation row | Pending record | Receiver |
+| --- | --- | --- |
+| found | — | settles as before |
+| missing | present | `SubItemCorrelationPendingException` → 503 `Instance:100057`; the inbox redelivers (log 40142) |
+| missing | absent or expired | drops the delivery, as before |
+
+**Coverage, precisely.** Redelivery is paced by the Aether inbox: after the n-th failed attempt the next comes
+`RetryBaseDelay × 2^(n-1)` later, and the attempt that reaches `MaxRetryCount` dead-letters the message. With the worker
+defaults (1 min, 5) the inbox attempts a delivery at t ≈ 0, 60, 180, 420 and 900 s after its first one (the fifth
+failure dead-letters); the post-commit relay tries once at ≈ 0 and only logs a failure. The record's age at an
+attempt is t + d, where d = time from the record write (just before the start) to the first delivery — the child's
+own run plus outbox/broker latency. The default 210 s (user decision 2026-12-03) covers the attempts at ≈ 0, ≈ 60 and
+≈ 180 s while 180 + d < 210: the guard covers a parent hop that commits within about three minutes of the child's
+first terminal delivery. Still dropped: a delivery whose parent has not committed by the ≈ 180 s attempt (the next,
+≈ 420 s, finds the record expired), and any delivery whose d exceeds about 30 s at the third attempt (a child that
+ran long — by then its parent has normally committed). Covering the fourth attempt (≈ 420 s) would need about 450 s;
+a TTL beyond ≈ 900 s turns a stray delivery into a dead letter instead of a drop. A parent that never commits (its hop was discarded) or a delivery for a
+relation that never existed cannot loop: the record expires and the delivery is dropped. The `GET` runs only on a
+delivery that found no row.
+
+**What a dropped terminal leaves.** For a `P` relation the four receivers are the only writers that close a
+correlation (`CompleteCorrelation`); nothing re-emits a `P` terminal event and no sweep closes an open one. A dropped
+delivery therefore leaves the correlation open for good: the parent's state function keeps listing it among the
+active correlations, `context.Related` reports `CorrelationCompleted = false`, and a parent that waits on its
+SubProcess children never sees this one finish. The parent itself is not blocked (`P` never marks it Busy).
+
+**Cross-domain.** The record is written and read on the PARENT's runtime: the executor runs in the parent's hop,
+and every sub-item event names the parent's domain and instance, so the receiver is the parent domain's
+Orchestration (relay or inbox). The child's runtime never touches it, and the key holds only the two instance ids.
+Every replica of the parent's runtime must share the cache (Redis); with a per-process cache a replica that did
+not start the child sees no record and drops the delivery, as before.
+
+### SubProcess child that finishes inside its start
+
+A same-process child (same domain, or a co-hosted one) usually reaches its terminal inside its own start: the
+start runs the child's pipeline, and the child's post-commit relay calls the parent's terminal receiver inline,
+while the parent's hop is still running and its correlation exists nowhere yet. Without help, the receiver finds no
+row, the pending record answers 503 (log 40142), and the Inbox backup closes the correlation once the parent has
+committed: an extra open row, an extra `UPDATE` and a redelivery cycle for every such child.
+
+So the running hop records the children it is starting (`HopDataView.ExpectChild`, under `InstanceWriteGate`)
+right before the local start, with the ids the executor already generated. A terminal receiver — completed,
+faulted or canceled — first asks the parent's running hop (`RunningHopChildTerminal`, under the gate); when the
+hop has a record for that child it stores the terminal there (outcome, child state, time; log 40146) and returns
+without touching the database. `PostProcessAsync` then creates the correlation exactly as before (same
+`CreatedAt`, joining the aggregate at the same moment, same resolved-version pin), applies the stored terminal —
+`UpdateSubFlowState`, `CompleteCorrelation`, `MarkSettled`, what the receiver writes on a persisted row — and adds
+it; the hop's flush writes the row closed (log 40144). No 40142 for that child.
+
+| Case | Path |
+| --- | --- |
+| Child this hop is starting, same process, terminal while the start runs | stored on the record, correlation written closed by the hop's flush |
+| Child finished after its start returned (the record is gone) | durable database path, as before |
+| Correlation that exists in the database — a child started by an earlier hop, even while the parent runs another hop that loaded it | durable database path: probe, lock, load, `UPDATE`, Inbox redelivery |
+| Delivery from outside the hop (the Inbox backup of the same terminal) | database path; once the hop committed, the probe finds it settled |
+| Cross-domain child (remote start) | never recorded; database path with the pending record |
+| Start returns a failure after the child finished | no correlation is created; the stored terminal is dropped with the record (log 40145) — the child keeps its own terminal state, the Inbox backup of its terminal finds no row and drops once the pending record expires, as before |
+| Parent hop discarded | the record and the closed correlation go with the hop (no correlation, as for any discarded hop) |
+
+The record lives on the hop's `HopDataView` scope: it answers only while the scope is open (`Enter` … dispose), only
+for the hop's own instance, and only in the process that started the child. The Phase 4 pending record is still
+written before every start and still answers the deliveries that reach the database path.
+
+**No P branch on `sub:state-changed`.** A SubProcess child never publishes `sub:state-changed`:
+`Instance.PublishPendingSubStateChange` and the upward effective-state propagation both require `IsSubFlow` (an
+`S` child). `SubflowStateService` therefore needs no in-hop branch; only the three terminal receivers have one.
 
 **Correlation version**: `SubFlowVersion` on the correlation holds the child's RESOLVED version, taken
 from the `flowVersion` of the start response, not the authored reference (`1.0` or `latest`). An older
@@ -100,7 +180,9 @@ own resume inside the start still sees the authored value), and a failed pin onl
 The pin is one single-column `UPDATE` (`TryPinSubFlowVersionAsync`), because a sync child has already
 closed this correlation in its own scope by then. The handler pins its tracked copy too, so a later
 whole-graph save cannot put the authored value back; the repository then accepts that copy's two
-pinned columns as persisted, so the unit of work's final save does not write them a second time.
+pinned columns as persisted, so the unit of work's final save does not write them a second time. A child
+that runs exactly the authored version (a full version reference such as `1.0.0`) has nothing to pin, and
+no `UPDATE` is sent.
 
 The council session `2026-09-22-sync-subprocess-continuation-admission` closed `VOID` on this rule:
 the sync/async divergence was a **symptom of the invalid definition**, not a runtime defect to patch

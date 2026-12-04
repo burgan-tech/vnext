@@ -1,0 +1,20 @@
+{
+  "releaseNote": {
+    "summary": "A transition hop is written by one flush: state, completion, transition record and the Busy release commit in one transaction, with fewer database round trips per hop.",
+    "breaking": false,
+    "docs": []
+  },
+  "migrations": [
+    {
+      "id": "single-commit-hop-spine",
+      "type": "behavior",
+      "component": "runtime",
+      "path": "transition pipeline",
+      "since": "next",
+      "severity": "info",
+      "title": "A hop's state change is written once, at the end of the hop",
+      "description": "Lifecycle steps no longer save as they go. The new state, a Finish completion, a SubFlow correlation and the transition record are written by one flush when the hop ends; at a rest point the Busy-to-Active release runs inside that flush, so a poller sees the new state and the released status together. The transition record is inserted once, complete; a hop that runs tasks still inserts it before its first task (the task journal references it) and completes it in the flush. Visible consequences: OnEntry tasks of a hop that also ran OnExecute or OnExit tasks now run before the new state is committed, so a service that reads the instance back from such a task sees the previous state; a hop that fails writes nothing of its own (migration single-commit-hop-failure-retry). Task output data, the task journal and outbox events are not part of the flush yet: state and its events are still committed separately.",
+      "action": "None required. A task that must read the instance's new state from the database should read it from the task's own input instead, or run in a later hop."
+    }
+  ]
+}

@@ -24,7 +24,7 @@ public class InstanceDataWriteServiceTests
         var instance = CreateInstanceWithLatest("1.0.0", out var oldLatest);
         var row = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.1", new JsonData("{\"b\":2}"), true)
         {
-            VersionNo = 2
+            Sequence = 2
         };
 
         instance.AcceptPersistedData(row);
@@ -43,7 +43,7 @@ public class InstanceDataWriteServiceTests
         var instance = CreateInstanceWithLatest("1.0.0", out _);
         var row = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.1", new JsonData("{\"b\":2}"), true)
         {
-            VersionNo = 2
+            Sequence = 2
         };
 
         instance.AcceptPersistedData(row);
@@ -60,7 +60,7 @@ public class InstanceDataWriteServiceTests
         var instance = CreateInstanceWithLatest("2.0.0", out var head);
         var olderLine = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.5", new JsonData("{\"o\":1}"), false)
         {
-            VersionNo = 2
+            Sequence = 2
         };
 
         instance.AcceptPersistedData(olderLine);
@@ -152,7 +152,7 @@ public class InstanceDataWriteServiceTests
         var instance = Instance.Create(InstanceId, "test-flow", "1.0.0");
         latest = new InstanceData(Guid.NewGuid(), instance.Id, version, new JsonData("{\"a\":1}"), true)
         {
-            VersionNo = 1
+            Sequence = 1
         };
         instance.AcceptPersistedData(latest);
         return instance;

@@ -24,16 +24,12 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 /// cleanup path (InstanceCancellationService) stays as an idempotent backstop for the terminal paths
 /// that never reach this step.
 /// </summary>
-/// <param name="instanceRepository">Persists the finished instance.</param>
 /// <param name="logger">Step logger.</param>
 /// <param name="subItemDataResolver">Opens the data a sub-item hands its parent; null uses the stored row.</param>
-/// <param name="instanceDataWriteService">Flushes buffered data for <c>history: none</c> flows.</param>
 /// <param name="carriedHeaderPolicy">Filters the request headers that ride the terminal event to the parent; null disables header capture, production DI always supplies it.</param>
 public sealed class HandleFinishStep(
-    IInstanceRepository instanceRepository,
     ILogger<HandleFinishStep> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
-    IInstanceDataWriteService? instanceDataWriteService = null,
     IResourceLockService? resourceLockService = null,
     IUnitOfWorkManager? uowManager = null,
     IClock? clock = null,
@@ -64,30 +60,13 @@ public sealed class HandleFinishStep(
         var publishCleanup = context.IsCancelTransition()
                              || await IsCleanupNeededAsync(context, cancellationToken);
 
-        // history: none (vnext#1006): the buffered data is written here, once, in the same
-        // transaction as the completion — a Completed instance never commits without its data.
-        if (context.Instance.IsDataBuffered && instanceDataWriteService is not null)
-        {
-            await instanceDataWriteService.FlushAsync(
-                context.Instance,
-                context.Workflow,
-                async ct =>
-                {
-                    UpdateInstanceStatus(context, subItemData, publishCleanup);
-                    context.ExtractAndDeferInstanceEvents();
-                    await instanceRepository.UpdateAsync(context.Instance, true, ct);
-                },
-                cancellationToken);
-            context.Items["IsFinishState"] = true;
-            await ArmResourceLockReleaseAsync(context, cancellationToken);
-            return Result<StepOutcome>.Ok(StepOutcome.Continue());
-        }
-
-        // Railway chain: Update status -> Extract events -> Persist -> Mark finish
+        // Railway chain: Update status -> Extract events -> Mark finish. The completion columns ride the
+        // hop's flush, in the same transaction as the state change into this Finish state and the hop's
+        // data (a history: none stage's single write included) — a Completed instance never commits
+        // without its data.
         return await Result.Ok(context)
             .Tap(ctx => UpdateInstanceStatus(ctx, subItemData, publishCleanup))
             .Tap(ctx => ctx.ExtractAndDeferInstanceEvents())
-            .TapAsync(ctx => instanceRepository.UpdateAsync(ctx.Instance, true, cancellationToken))
             .Tap(ctx => ctx.Items["IsFinishState"] = true)
             .TapAsync(ctx => ArmResourceLockReleaseAsync(ctx, cancellationToken))
             .Map(_ => StepOutcome.Continue());

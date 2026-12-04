@@ -7,8 +7,10 @@ Automatic transition continuations run inline and are awaited. Within one uninte
 resolved `Workflow` definition from the previous hop. This avoids reloading the same aggregate
 and resolving the same definition for every automatic transition.
 
-This is request-scoped reuse, not a process-wide cache. It ends at a commit/post-commit boundary,
-a new dependency-injection scope, a retry, or a subflow callback.
+This is request-scoped reuse, not a process-wide cache. It ends at a post-commit boundary, a new
+dependency-injection scope, a retry, or a subflow callback. Each hop's own flush does **not** end it:
+the flush runs on the same DbContext, so the aggregate stays tracked with the values it just wrote as
+its baseline (see [Hop flush](workflow-execution-pipeline.md#hop-flush)).
 
 ## Execution Model
 
@@ -16,11 +18,12 @@ a new dependency-injection scope, a retry, or a subflow callback.
 flowchart LR
     A["CreateAsync: load workflow + active instance"] --> B["Hop 1: new TransitionExecutionContext"]
     B --> C{"automatic winner?"}
-    C -->|yes| D["CreateFromPreloaded(previous.Workflow, previous.Instance)"]
+    C -->|yes| J["flush hop (one SaveChanges)"]
+    J --> D["CreateFromPreloaded(previous.Workflow, previous.Instance)"]
     D --> E["Hop N: new context + policy validation"]
     E --> C
-    C -->|no| F["settle and commit"]
-    B -->|post-commit job| G["commit + dispose scope"]
+    C -->|no| F["flush hop with the guarded Busy release"]
+    B -->|post-commit job| G["flush hop, runner commit + dispose scope"]
     G --> H["run post-commit work"]
     H --> I["new stage: CreateAsync reloads authoritative state"]
 ```
@@ -76,14 +79,14 @@ The runtime must perform a fresh authoritative load after:
 post-commit work. If the parent continues afterward, the next stage enters a new scope and uses
 `CreateAsync`; it never carries the old tracked entity across DbContexts.
 
-### One exception: the start hop takes the instance its request created
+### Exception: the start hop takes the instance its request created
 
 A sync start creates the instance in its own committed unit of work (`Instance.Create`) and then runs
 the start transition as stage 0 in a new scope. That stage used to read back the row it had just
 written — two SELECTs, the instance with its data row and its correlations. The start path now hands
 the created instance over (`WorkflowExecutionContext.CreatedInstance`, transport-only, used once) and
 `CreateAsync` attaches it **Unchanged** to the stage's DbContext
-(`IInstanceRepository.TryAttachCreatedAsync`) instead of loading it. This is not the forbidden carry:
+(`IInstanceRepository.TryAttachHandedOverAsync`) instead of loading it. This is not the forbidden carry:
 
 - nothing ran in between — the creation committed and nothing else has seen the row yet, so the
   in-memory values are the committed ones (checked column by column against a fresh read on every
@@ -94,11 +97,37 @@ the created instance over (`WorkflowExecutionContext.CreatedInstance`, transport
 - the post-load steps run exactly as after a load (active incidents, x-encryption secret preload);
 - admission is unchanged: the reserve CAS still decides who owns the instance, as it did after a load.
 
+An async start hands it to its **accept** the same way (the accept validates and flips Busy on it); the
+job, a later request, still loads. That accept also skips the duplicate-job probe: no job can exist for an
+instance this request has just created, and a competitor would have had to flip it Busy first, which the
+accept's own flip would then refuse.
+
 It falls back to the load when the instance still carries domain events (a save would publish them
-again), when the stage already tracks one of its keys, when the carried id does not match, for an
-async start (the accept and the job load), and for a `history: none` flow (its creation buffers the
-payload in memory, which a loaded instance would not carry). `Transition.LoadContext` reports
+again), when the stage already tracks one of its keys, when the carried id does not match, and for a
+`history: none` flow (its creation buffers the payload in memory, which a loaded instance would not
+carry; its async accept keeps the probe too). `Transition.LoadContext` reports
 `vnext.context.source=created` for the handover.
+
+### The transition request's intake read
+
+A transition request reads the instance once, at its intake (`Transition.Intake`,
+`IInstanceRepository.LoadForIntakeAsync`): the instance row, its latest data row and its open child
+correlations, no-tracking, with the admission snapshot (Busy fast-fail, terminal refusal, SubFlow proxy)
+built from that same row. The active SubFlow correlation is projected in the same statement, so the proxy
+decision and an instance whose only open child is that SubFlow cost one command; another open child (a
+SubProcess) adds the open set as a second. The intake hands the aggregate to the execution entry
+(`WorkflowExecutionContext.IntakeInstance`, transport-only, used once), and `CreateAsync` attaches it
+Unchanged instead of loading it again — the sync pipeline's context and the async accept's alike. The async
+accept keeps its duplicate-job probe: unlike a created instance, an intake read proves nothing about jobs.
+
+It is the same handover as the created instance, and the same guards hold: nothing has written through this
+request yet, the reserve CAS still decides who owns the instance, and the flush's head check still catches a
+data version written meanwhile. The only difference from the load it replaces is the moment of the read — a
+few milliseconds earlier (definition resolve, proxy check). It falls back to the load in the same cases as
+the created instance, and for a terminal instance (the reserved cancel of a Faulted one), whose admission
+the load decides. With `WorkflowExecution:LatestOnlyInstanceLoading` off, the intake reads only the
+snapshot projection and the execution loads as before. `Transition.LoadContext` reports
+`vnext.context.source=intake` for this handover.
 
 ## Data Consistency
 
@@ -132,8 +161,8 @@ Production SQL counts and end-to-end p50/p95 latency should be measured separate
 ## Observability and Verification
 
 `Transition.LoadContext` is tagged with `vnext.context.source=storage` for the first/fresh load,
-`vnext.context.source=preloaded` for a reused hop and `vnext.context.source=created` for a sync start
-hop that took the instance its request created. There is no dedicated context metric meter.
+`vnext.context.source=preloaded` for a reused hop and `vnext.context.source=created` for a start hop or
+async start accept that took the instance its request created. There is no dedicated context metric meter.
 
 Run the focused tests with:
 

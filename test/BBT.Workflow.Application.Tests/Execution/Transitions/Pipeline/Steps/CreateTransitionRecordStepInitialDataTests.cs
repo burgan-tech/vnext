@@ -63,7 +63,7 @@ public class CreateTransitionRecordStepInitialDataTests
         await _dataWriteService.DidNotReceiveWithAnyArgs().AppendAsync(
             default!, default!, default, default, default, default);
         await _transitionRepository.Received(1).InsertAsync(
-            Arg.Any<InstanceTransition>(), true, Arg.Any<CancellationToken>());
+            Arg.Any<InstanceTransition>(), false, Arg.Any<CancellationToken>());
     }
 
     [Fact]

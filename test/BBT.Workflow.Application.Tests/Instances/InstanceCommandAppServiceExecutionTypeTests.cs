@@ -220,12 +220,36 @@ public sealed class InstanceCommandAppServiceExecutionTypeTests : IDisposable
         _captured!.TrustedPayload.ShouldBe(trusted);
     }
 
+    /// <summary>
+    /// The intake reads the instance once and hands the aggregate it read to the execution, which attaches it
+    /// instead of loading the row again; the snapshot projection is not read as well.
+    /// </summary>
+    [Fact]
+    public async Task TransitionAsync_HandsTheInstanceItsIntakeReadToTheExecution()
+    {
+        SetupInstanceAndWorkflow(WithSharedTransition(executionType: null));
+        var read = Instance.Create(Guid.NewGuid(), Flow, Version, "k");
+        _instanceRepository
+            .LoadForIntakeAsync(read.Id.ToString(), Arg.Any<CancellationToken>())
+            .Returns(new InstanceIntakeLoad(new InstanceExecutionSnapshot(
+                read.Id, "k", InstanceStatus.Active, "s1", Flow, Version, HasActiveSubFlow: false), read));
+        var input = Input(sync: true);
+        input.SuppressResponseEnrichment = true;
+
+        await _service.TransitionAsync(read.Id.ToString(), "go", input, CancellationToken.None);
+
+        _captured!.IntakeInstance.ShouldBeSameAs(read);
+        _captured.CreatedInstance.ShouldBeNull();
+        await _instanceRepository.DidNotReceiveWithAnyArgs().GetExecutionSnapshotAsync(default!, default);
+        await _instanceRepository.Received(1).LoadForIntakeAsync(read.Id.ToString(), Arg.Any<CancellationToken>());
+    }
+
     private void SetupInstanceAndWorkflow(Definitions.Workflow workflow)
     {
         _instanceRepository
-            .GetExecutionSnapshotAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(new InstanceExecutionSnapshot(
-                Guid.NewGuid(), "k", InstanceStatus.Active, "s1", Flow, Version, HasActiveSubFlow: false));
+            .LoadForIntakeAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new InstanceIntakeLoad(new InstanceExecutionSnapshot(
+                Guid.NewGuid(), "k", InstanceStatus.Active, "s1", Flow, Version, HasActiveSubFlow: false), null));
 
         _componentCacheStore
             .GetFlowAsync(Domain, Flow, Arg.Any<string?>(), Arg.Any<CancellationToken>())

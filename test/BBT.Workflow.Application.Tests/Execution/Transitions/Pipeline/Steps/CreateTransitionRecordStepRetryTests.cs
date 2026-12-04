@@ -1,12 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BBT.Aether.Guids;
 using BBT.Aether.Results;
-using BBT.Workflow.Application.Tests.Telemetry;
 using BBT.Workflow.Definitions;
 using BBT.Workflow.Execution;
 using BBT.Workflow.Execution.Pipeline.Steps;
@@ -24,9 +22,8 @@ namespace BBT.Workflow.Application.Tests.Execution.Transitions.Pipeline.Steps;
 /// <summary>
 /// Unit tests for the retry re-entry path of <see cref="CreateTransitionRecordStep"/>: a retry
 /// carries the ORIGINAL transition record id (<c>RetryOfTransitionRecordId</c>) and the step must
-/// reuse that record — the task journal is keyed by transition record id, so only a reused id
-/// lets <c>GetSuccessfulTaskIdsAsync</c> bypass already-completed tasks instead of re-running
-/// their side effects.
+/// reuse that record, so the faulted hop keeps one record; every task runs again and the hop's write
+/// replaces the journal rows the faulted attempt left on it.
 /// </summary>
 [Collection(BBT.Workflow.Application.Tests.TracingDetailLevelCollection.Name)]
 public class CreateTransitionRecordStepRetryTests
@@ -59,8 +56,7 @@ public class CreateTransitionRecordStepRetryTests
 
     /// <summary>
     /// history: none (vnext#1006): no transition row is read or written — not even a retry lookup —
-    /// but the in-memory record is still carried (scripts read CurrentTransition) and marked fresh, so
-    /// the task steps never probe a journal that does not exist.
+    /// but the in-memory record is still carried (scripts read CurrentTransition).
     /// </summary>
     [Fact]
     public async Task ExecuteAsync_HistoryNone_KeepsTheRecordInMemoryOnly()
@@ -73,11 +69,11 @@ public class CreateTransitionRecordStepRetryTests
 
         result.IsSuccess.ShouldBeTrue();
         context.Items[BBT.Workflow.Execution.Pipeline.WellKnownItems.InstanceTransition].ShouldBeOfType<InstanceTransition>();
-        context.Items[CreateTransitionRecordStep.TransitionRecordFreshKey].ShouldBe(true);
         await _transitionRepository.DidNotReceiveWithAnyArgs().FindAsync(Arg.Any<Guid>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
         await _transitionRepository.DidNotReceiveWithAnyArgs().InsertAsync(default!, default, default);
         await _transitionRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
-        await _instanceRepository.Received(1).UpdateAsync(context.Instance, true, Arg.Any<CancellationToken>());
+        // The instance's own field changes ride the hop's flush; the step writes nothing.
+        await _instanceRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
     [Fact]
@@ -97,8 +93,10 @@ public class CreateTransitionRecordStepRetryTests
         context.Items["TransitionRecordId"].ShouldBe(original.Id);
         await _transitionRepository.DidNotReceive()
             .InsertAsync(Arg.Any<InstanceTransition>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
-        await _transitionRepository.Received(1)
-            .UpdateAsync(original, true, Arg.Any<CancellationToken>());
+        // The reused record is tracked by the lookup; its completion rides the hop's flush.
+        await _transitionRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
+        // The retry re-runs every task: its write replaces the rows the faulted attempt left on the record.
+        context.Instance.TaskJournal!.ReplacesRowsOf.ShouldBe(original.Id);
     }
 
     [Fact]
@@ -124,27 +122,15 @@ public class CreateTransitionRecordStepRetryTests
         var result = await _step.ExecuteAsync(context, CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
+        context.Instance.TaskJournal!.ReplacesRowsOf.ShouldBeNull();
+        // Staged on the hop's change set, not saved: the hop's flush inserts it once, complete.
         await _transitionRepository.Received(1)
-            .InsertAsync(Arg.Any<InstanceTransition>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+            .InsertAsync(Arg.Any<InstanceTransition>(), false, Arg.Any<CancellationToken>());
+        await _transitionRepository.DidNotReceive()
+            .InsertAsync(Arg.Any<InstanceTransition>(), true, Arg.Any<CancellationToken>());
         await _transitionRepository.DidNotReceive()
             .FindAsync(Arg.Any<Guid>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task ExecuteAsync_PersistWork_IsOwnedByTransitionRecordPersistSpan()
-    {
-        using var spans = new TraceSpanCollector("BBT.Workflow.Pipeline");
-        var root = spans.Root;
-
-        var result = await _step.ExecuteAsync(CreateContext(), CancellationToken.None);
-
-        result.IsSuccess.ShouldBeTrue();
-        var span = spans.Spans.Single(a =>
-            a.TraceId == root.TraceId && a.DisplayName == "TransitionRecord.Persist");
-        span.ParentId.ShouldBe(root.Id);
-        span.GetTagItem(TelemetryConstants.TagNames.SpanCategory)
-            .ShouldBe(TelemetryConstants.SpanCategories.Business);
-        span.GetTagItem(TelemetryConstants.TagNames.TransitionKey).ShouldBe("test-transition");
+        await _instanceRepository.DidNotReceiveWithAnyArgs().UpdateAsync(default!, default, default);
     }
 
     private static TransitionExecutionContext CreateContext()
@@ -153,6 +139,7 @@ public class CreateTransitionRecordStepRetryTests
         var instance = Instance.Create(Guid.NewGuid(), "test-workflow", "1.0.0");
         var state = workflow.GetState("state1").Value!;
         instance.ChangeState(state);
+        instance.EnableTaskJournal();
 
         return new TransitionExecutionContext
         {

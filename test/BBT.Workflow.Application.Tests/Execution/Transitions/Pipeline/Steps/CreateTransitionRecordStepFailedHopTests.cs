@@ -20,8 +20,9 @@ namespace BBT.Workflow.Application.Tests.Execution.Transitions.Pipeline.Steps;
 /// <summary>
 /// vnext#1252: a hop that fails inside <see cref="CreateTransitionRecordStep"/> — its mapping, the instance key, or
 /// the data write with its master-schema check — used to fault the instance before its transition record was saved,
-/// so retry, which re-runs the latest open record, found nothing (<c>Instance:100028</c>). The step now saves the
-/// record unfinished before the failure travels on, for every hop retry can re-run.
+/// so retry, which re-runs the latest open record, found nothing (<c>Instance:100028</c>). The step now stages the
+/// record before the failure travels on, for every hop retry can re-run; the hop is discarded and the fault writes the
+/// staged record unfinished (single-commit hop).
 /// </summary>
 [Collection(BBT.Workflow.Application.Tests.TracingDetailLevelCollection.Name)]
 public class CreateTransitionRecordStepFailedHopTests
@@ -59,7 +60,7 @@ public class CreateTransitionRecordStepFailedHopTests
     }
 
     [Fact]
-    public async Task MappingFails_SavesTheHopsRecordUnfinished_AndReturnsTheFailure()
+    public async Task MappingFails_StagesTheHopsRecordForTheFault_AndReturnsTheFailure()
     {
         MapperAnswers(Result<object?>.Fail(MappingFailed));
         var context = CreateContext();
@@ -68,19 +69,20 @@ public class CreateTransitionRecordStepFailedHopTests
 
         result.IsSuccess.ShouldBeFalse();
         result.Error.Code.ShouldBe(MappingFailed.Code);
-        await _transitionRepository.DidNotReceiveWithAnyArgs().ForgetAsync(default!);
         var record = _inserted.ShouldHaveSingleItem();
         record.InstanceId.ShouldBe(context.InstanceId);
         record.TransitionId.ShouldBe("approve");
         record.FromState.ShouldBe("state1");
         record.FinishedAt.ShouldBeNull("retry re-runs the latest record that has no finish time");
         record.Body.Json.ShouldContain("\"amount\":1");
-        await _transitionRepository.Received(1).InsertAsync(record, true, Arg.Any<CancellationToken>());
-        context.Items.ContainsKey("TransitionRecordId").ShouldBeFalse("the hop did not get past its record");
+        // Staged, not saved: the hop is discarded and the fault writes the record (IHopCommitter.DiscardAsync).
+        await _transitionRepository.Received(1).InsertAsync(record, false, Arg.Any<CancellationToken>());
+        await _transitionRepository.DidNotReceive().InsertAsync(Arg.Any<InstanceTransition>(), true, Arg.Any<CancellationToken>());
+        context.Items[BBT.Workflow.Execution.Pipeline.WellKnownItems.InstanceTransition].ShouldBeSameAs(record);
     }
 
     [Fact]
-    public async Task DataWriteThrows_SavesTheRecord_AndRethrowsTheException()
+    public async Task DataWriteThrows_StagesTheRecord_AndRethrowsTheException()
     {
         MapperAnswers(Result<object?>.Ok(new { amount = 1, notInTheSchema = true }));
         var thrown = new InvalidOperationException("JSON schema validation failed");
@@ -97,7 +99,7 @@ public class CreateTransitionRecordStepFailedHopTests
     }
 
     [Fact]
-    public async Task KeyAlreadyTaken_SavesTheRecord()
+    public async Task KeyAlreadyTaken_StagesTheRecord()
     {
         MapperAnswers(Result<object?>.Ok(null));
         _instanceRepository.AnyActiveByKeyAsync("taken", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
@@ -166,36 +168,6 @@ public class CreateTransitionRecordStepFailedHopTests
 
         result.IsSuccess.ShouldBeFalse();
         _inserted.ShouldBeEmpty();
-    }
-
-    [Fact]
-    public async Task RecordWriteFails_TheHopsOwnFailureStillTravelsOn()
-    {
-        MapperAnswers(Result<object?>.Fail(MappingFailed));
-        _transitionRepository
-            .InsertAsync(Arg.Any<InstanceTransition>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .ThrowsAsync(new TimeoutException("the database is gone"));
-
-        var result = await _step.ExecuteAsync(CreateContext(), CancellationToken.None);
-
-        result.IsSuccess.ShouldBeFalse();
-        result.Error.Code.ShouldBe(MappingFailed.Code);
-        // Left Added, the record would be inserted again by the unit of work's commit after the fault.
-        await _transitionRepository.Received(1).ForgetAsync(Arg.Is<InstanceTransition>(t => t.TransitionId == "approve"));
-    }
-
-    [Fact]
-    public async Task RecordWrite_RunsOnALiveTokenAfterTheCallerCancelled()
-    {
-        // The hop failed, often because the caller went away: the record is the fault path's own work.
-        MapperAnswers(Result<object?>.Fail(MappingFailed));
-        using var cts = new CancellationTokenSource();
-        await cts.CancelAsync();
-
-        await _step.ExecuteAsync(CreateContext(), cts.Token);
-
-        await _transitionRepository.Received(1).InsertAsync(
-            Arg.Any<InstanceTransition>(), true, Arg.Is<CancellationToken>(t => !t.IsCancellationRequested));
     }
 
     [Fact]

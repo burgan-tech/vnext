@@ -14,7 +14,7 @@ namespace BBT.Workflow.Domains.Instances;
 /// <summary>
 /// Integration tests for the data-function fingerprint projection
 /// (<see cref="EfCoreInstanceRepository.QueryDataFingerprintAsync"/>) against a real PostgreSQL:
-/// verifies the latest-data ETag subquery (IsLatest row only, index-backed), id-then-key
+/// verifies the data term (the instance row's DataSequence, no InstancesData read), id-then-key
 /// identifier resolution, and null semantics for data-less instances.
 /// </summary>
 public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
@@ -45,13 +45,13 @@ public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ById_ProjectsLatestDataEtagFlowVersionAndEffectiveState()
+    public async Task ById_ProjectsDataSequenceFlowVersionAndEffectiveState()
     {
         var instance = Instance.Create(Guid.NewGuid(), Flow, FlowVersion, "dfp-by-id");
         instance.SetEffectiveState("review");
         await SeedAsync(instance);
-        var latestEtag = await SeedDataRowAsync(instance.Id, version: "1.0.1", isLatest: true);
-        await SeedDataRowAsync(instance.Id, version: "1.0.0", isLatest: false);
+        await SeedDataRowAsync(instance.Id, version: "1.0.0", isLatest: false, sequence: 1);
+        await SeedDataRowAsync(instance.Id, version: "1.0.1", isLatest: true, sequence: 2);
 
         await using var ctx = CreateContext();
         var fingerprint = await QueryAsync(ctx, instance.Id.ToString());
@@ -59,7 +59,7 @@ public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
         fingerprint.ShouldNotBeNull();
         fingerprint!.Id.ShouldBe(instance.Id);
         fingerprint.Key.ShouldBe("dfp-by-id");
-        fingerprint.LatestDataEtag.ShouldBe(latestEtag);
+        fingerprint.DataSequence.ShouldBe(2);
         fingerprint.FlowVersion.ShouldBe(FlowVersion);
         fingerprint.EffectiveState.ShouldBe("review");
         fingerprint.HasActiveSubFlow.ShouldBeFalse();
@@ -92,22 +92,22 @@ public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
     {
         var older = Instance.Create(Guid.NewGuid(), Flow, FlowVersion, "dfp-dup-key");
         await SeedAsync(older, createdAt: new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
-        await SeedDataRowAsync(older.Id, version: "1.0.0", isLatest: true);
+        await SeedDataRowAsync(older.Id, version: "1.0.0", isLatest: true, sequence: 5);
 
         var newer = Instance.Create(Guid.NewGuid(), Flow, FlowVersion, "dfp-dup-key");
         await SeedAsync(newer, createdAt: new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc));
-        var newerEtag = await SeedDataRowAsync(newer.Id, version: "1.0.0", isLatest: true);
+        await SeedDataRowAsync(newer.Id, version: "1.0.0", isLatest: true, sequence: 3);
 
         await using var ctx = CreateContext();
         var fingerprint = await QueryAsync(ctx, "dfp-dup-key");
 
         fingerprint.ShouldNotBeNull();
         fingerprint!.Id.ShouldBe(newer.Id);
-        fingerprint.LatestDataEtag.ShouldBe(newerEtag);
+        fingerprint.DataSequence.ShouldBe(3);
     }
 
     [Fact]
-    public async Task WithoutDataRows_LatestDataEtagIsNull()
+    public async Task WithoutDataRows_DataSequenceIsNull()
     {
         var instance = Instance.Create(Guid.NewGuid(), Flow, FlowVersion, "dfp-no-data");
         await SeedAsync(instance);
@@ -116,7 +116,7 @@ public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
         var fingerprint = await QueryAsync(ctx, instance.Id.ToString());
 
         fingerprint.ShouldNotBeNull();
-        fingerprint!.LatestDataEtag.ShouldBeNull();
+        fingerprint!.DataSequence.ShouldBeNull();
     }
 
     [Fact]
@@ -152,10 +152,10 @@ public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
 
     /// <summary>
     /// Inserts an InstancesData row via raw SQL (bypasses the domain aggregate and the
-    /// production versioning trigger, which EnsureCreated does not install) so IsLatest can
-    /// be controlled explicitly per row. Returns the row's ETag.
+    /// write service) so IsLatest can be controlled explicitly per row; a latest row also sets the
+    /// instance row's DataSequence, as the write service does in the same statement.
     /// </summary>
-    private async Task<string> SeedDataRowAsync(Guid instanceId, string version, bool isLatest)
+    private async Task SeedDataRowAsync(Guid instanceId, string version, bool isLatest, long sequence)
     {
         var etag = Ulid.NewUlid().ToString();
         await using var ctx = CreateContext();
@@ -163,10 +163,14 @@ public sealed class InstanceDataFingerprintQueryTests : IAsyncLifetime
         // by the raw-SQL builder (see InstanceFilterQueryTests.SeedAsync).
         await ctx.Database.ExecuteSqlRawAsync(
             "INSERT INTO \"public\".\"InstancesData\" " +
-            "(\"Id\",\"InstanceId\",\"Version\",\"ETag\",\"DataHash\",\"Data\",\"EnteredAt\",\"VersionNo\",\"IsLatest\") " +
+            "(\"Id\",\"InstanceId\",\"Version\",\"ETag\",\"DataHash\",\"Data\",\"EnteredAt\",\"Sequence\",\"IsLatest\") " +
             "VALUES ({0},{1},{2},{3},'hash',{4}::jsonb,{5},{6},{7})",
-            Guid.NewGuid(), instanceId, version, etag, "{}", DateTime.UtcNow, isLatest ? 2 : 1, isLatest);
-        return etag;
+            Guid.NewGuid(), instanceId, version, etag, "{}", DateTime.UtcNow, sequence, isLatest);
+        if (isLatest)
+        {
+            await ctx.Database.ExecuteSqlRawAsync(
+                "UPDATE \"public\".\"Instances\" SET \"DataSequence\" = {0} WHERE \"Id\" = {1}", sequence, instanceId);
+        }
     }
 
     private WorkflowDbContext CreateContext()

@@ -373,7 +373,6 @@ public sealed class InstanceQueryAppServiceHistoryExposureTests : IDisposable
 
         // The test pins what is served, not how the instance is loaded: any finder answers.
         var identifier = instance.Id.ToString();
-        _instanceRepository.FindByIdentifierWithFullHistoryAsync(identifier, Arg.Any<CancellationToken>()).Returns(instance);
         _instanceRepository.FindByIdentifierAsReadOnlyAsync(identifier, Arg.Any<CancellationToken>()).Returns(instance);
         _instanceRepository.FindByIdentifierAsync(identifier, Arg.Any<CancellationToken>()).Returns(instance);
         _transitionRepository

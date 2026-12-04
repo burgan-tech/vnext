@@ -76,8 +76,9 @@ public sealed class TransitionContextFactory(
     /// The start hop of a request that has just created the instance takes that instance instead of
     /// reading the row back (<see cref="WorkflowExecutionContext.CreatedInstance"/>): it is attached
     /// Unchanged to this unit of work, then goes through the same post-load steps a loaded one does.
-    /// The carrier is cleared first, so it serves exactly one context; anything that keeps it from being
-    /// attached falls back to the load.
+    /// A transition request takes the instance its intake read the same way
+    /// (<see cref="WorkflowExecutionContext.IntakeInstance"/>). Each carrier is cleared first, so it serves exactly
+    /// one context; anything that keeps it from being attached falls back to the load.
     /// </summary>
     private async Task<Result<Instance>> UseCreatedOrLoadInstanceAsync(
         WorkflowExecutionContext input,
@@ -87,13 +88,27 @@ public sealed class TransitionContextFactory(
     {
         var created = input.CreatedInstance;
         input.CreatedInstance = null;
+        var intake = input.IntakeInstance;
+        input.IntakeInstance = null;
 
         if (created is not null
             && created.Id.ToString() == input.InstanceId
-            && await instanceRepository.TryAttachCreatedAsync(created, cancellationToken))
+            && await instanceRepository.TryAttachHandedOverAsync(created, cancellationToken))
         {
             activity?.SetTag("vnext.context.source", "created");
             return await CompleteLoadAsync(created, cancellationToken);
+        }
+
+        // The intake's read of a transition request. A terminal one (the reserved cancel of a Faulted instance) is
+        // loaded, so the load's own terminal admission decides it exactly as before.
+        if (created is null
+            && intake is not null
+            && !intake.IsCompleted
+            && intake.Id.ToString() == input.InstanceId
+            && await instanceRepository.TryAttachHandedOverAsync(intake, cancellationToken))
+        {
+            activity?.SetTag("vnext.context.source", "intake");
+            return await CompleteLoadAsync(intake, cancellationToken);
         }
 
         return await LoadInstanceAsync(input.InstanceId, AdmitsFaulted(workflow, input), cancellationToken);
@@ -199,9 +214,13 @@ public sealed class TransitionContextFactory(
     {
         var (traceId, spanId) = InitializeTelemetry();
 
-        // history: none (vnext#1006): data appends of this stage merge in memory and are written
-        // once at Finish, SubFlow handoff or fault. Idempotent, so an inline hop keeps the buffer.
-        if (data.Workflow.SuppressesHistory)
+        // A hop writes once, at its flush (IHopCommitter): its task journal rows are staged on the instance, and
+        // its data appends (body, task outputs) merge in memory into one version. updateData keeps the short
+        // funnel — it is not a hop of its own and its data is written at once — except in a history: none stage,
+        // whose data is written once per stage. Both idempotent, so an inline follow-up hop keeps them.
+        data.Instance.EnableTaskJournal();
+        var transitionKey = data.Transition?.Key ?? input.TransitionKey;
+        if (data.Workflow.SuppressesHistory || !data.Workflow.IsUpdateDataKey(transitionKey))
             data.Instance.EnableDataBuffering();
 
         var executionContext = new TransitionExecutionContext

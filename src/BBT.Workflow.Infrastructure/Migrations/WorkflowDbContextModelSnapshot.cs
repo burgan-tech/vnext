@@ -19,7 +19,7 @@ namespace BBT.Workflow.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.4")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -550,6 +550,18 @@ namespace BBT.Workflow.Migrations
                     b.Property<int?>("CurrentStateType")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("DataMajor")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("DataMinor")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("DataPatch")
+                        .HasColumnType("integer");
+
+                    b.Property<long?>("DataSequence")
+                        .HasColumnType("bigint");
+
                     b.Property<TimeSpan?>("Duration")
                         .HasColumnType("interval");
 
@@ -849,15 +861,24 @@ namespace BBT.Workflow.Migrations
                         .HasColumnType("boolean")
                         .HasDefaultValue(false);
 
+                    b.Property<int?>("Major")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("Minor")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("Patch")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("Sequence")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(0L);
+
                     b.Property<string>("Version")
                         .IsRequired()
                         .HasMaxLength(180)
                         .HasColumnType("character varying(180)");
-
-                    b.Property<long>("VersionNo")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("bigint")
-                        .HasDefaultValue(0L);
 
                     b.HasKey("Id");
 
@@ -866,11 +887,13 @@ namespace BBT.Workflow.Migrations
                         .HasDatabaseName("UX_InstancesData_Instance_IsLatest")
                         .HasFilter("\"IsLatest\" = true");
 
-                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("InstanceId"), new[] { "Version", "VersionNo", "ETag", "DataHash", "EnteredAt" });
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("InstanceId"), new[] { "Version", "Sequence", "ETag", "DataHash", "EnteredAt" });
 
-                    b.HasIndex("InstanceId", "Version", "VersionNo")
+                    b.HasIndex("InstanceId", "Sequence")
                         .IsUnique()
-                        .HasDatabaseName("UX_InstancesData_Instance_Version_VersionNo");
+                        .HasDatabaseName("UX_InstancesData_Instance_Sequence");
+
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("InstanceId", "Sequence"), new[] { "Major", "Minor", "Patch" });
 
                     b.ToTable("InstancesData", "public");
                 });

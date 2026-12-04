@@ -241,9 +241,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// <summary>
     /// True when the aggregate was materialized with only the IsLatest data row (latest-only
     /// loading). History-dependent members fail fast in this mode instead of silently returning
-    /// wrong answers; use the repository full-history APIs
-    /// (<c>FindByIdentifierWithFullHistoryAsync</c> / <c>FindByIdentifierWithFullDataAsync</c>)
-    /// for version-line reads and line-targeted appends. Not persisted.
+    /// wrong answers; use the repository APIs (<c>FindDataByVersionAsync</c> for one version's row,
+    /// <c>FindByIdentifierWithFullDataAsync</c> for the whole history) for version reads and
+    /// line-targeted appends. Not persisted.
     /// </summary>
     public bool IsDataPartiallyLoaded { get; private set; }
 
@@ -384,6 +384,31 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     public bool HasActiveIncident { get; private set; }
 
     /// <summary>
+    /// Numeric MAJOR of the head data row (the <c>IsLatest</c> row); null while the instance has no data row or the
+    /// head's version has no numeric triple (<see cref="InstanceDataVersionNumbers"/>).
+    /// </summary>
+    /// <remarks>
+    /// The four <c>Data*</c> columns describe the head and are written ONLY by the InstanceData write service, in the
+    /// same statement that inserts the row taking <c>IsLatest</c> (one transaction, every write path). EF never writes
+    /// them on an update (after-save behaviour Ignore), so a detached whole-row save cannot put an older head back.
+    /// A single-instance read trusts these columns; lists, filters and attribute indexes trust <c>IsLatest</c>.
+    /// </remarks>
+    public int? DataMajor { get; private set; }
+
+    /// <summary>Numeric MINOR of the head data row; see <see cref="DataMajor"/>.</summary>
+    public int? DataMinor { get; private set; }
+
+    /// <summary>Numeric PATCH of the head data row; see <see cref="DataMajor"/>.</summary>
+    public int? DataPatch { get; private set; }
+
+    /// <summary>
+    /// <see cref="InstanceData.Sequence"/> of the head data row; null while the instance has no data row. Changes on
+    /// every write that moves the head, so it is the data term of the state, data and schema function fingerprints
+    /// and of the instance GET ETag.
+    /// </summary>
+    public long? DataSequence { get; private set; }
+
+    /// <summary>
     /// True once the unresolved incidents have been materialized on this aggregate (or the flag says
     /// there are none). Runtime-only marker, never persisted; guards
     /// <see cref="ResolveOpenIncidents"/> against silently resolving nothing.
@@ -465,23 +490,55 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     public IReadOnlyCollection<InstanceData> DataList => _dataList.AsReadOnly();
 
     private int _dataMemoCount = -1;
+    private long? _dataMemoSequence;
     private InstanceData? _latestRowMemo;
 
-    // history: none (vnext#1006): the in-memory data line, outside the EF navigation. Shared by
-    // reference with every snapshot of this aggregate.
+    // A transition hop's in-memory data line and task journal, outside the EF model. Shared by
+    // reference with every snapshot of this aggregate, so parallel branches merge into one head.
     private InstanceDataBuffer? _dataBuffer;
+    private InstanceTaskJournal? _taskJournal;
 
     /// <summary>
-    /// The in-memory data buffer of a <c>history: none</c> instance; null when appends persist directly.
+    /// The in-memory data buffer of a transition hop: appends merge here and the hop's flush writes them as one
+    /// version. Null when appends persist directly (the short funnel: <c>updateData</c>, subflow output mapping,
+    /// publish, instance creation).
     /// </summary>
     public InstanceDataBuffer? DataBuffer => _dataBuffer;
 
-    /// <summary>True when data appends of this aggregate are buffered in memory (vnext#1006).</summary>
+    /// <summary>
+    /// True when data appends of this aggregate are buffered in memory for the hop's flush — every hop except
+    /// <c>updateData</c>. NOT the history mode: a <c>history: none</c> check reads <c>Workflow.SuppressesHistory</c>.
+    /// </summary>
     public bool IsDataBuffered => _dataBuffer is not null;
 
+    /// <summary>The task journal rows the running hop staged for its flush; null outside a hop.</summary>
+    public InstanceTaskJournal? TaskJournal => _taskJournal;
+
     /// <summary>
-    /// Switches this aggregate to buffered data appends (vnext#1006); idempotent. The current latest
-    /// row becomes the buffer's base.
+    /// The <c>CurrentState</c> the instance row held when this aggregate's latest direct data write took the row lock
+    /// — read in the lock statement itself, so it is the committed state at the moment of the write, not the state
+    /// this aggregate was loaded in. Null until such a write. Outside the EF model. An <c>updateData</c> compares it
+    /// with the state it evaluated its automatic transitions in: different means a chain moved the instance during
+    /// the updateData, and the gate of the state it is actually in has to be rechecked.
+    /// </summary>
+    public string? StateAtLastDataWrite => _dataWriteNote.State;
+
+    /// <summary>
+    /// Records <see cref="StateAtLastDataWrite"/>; called by the data writer under the row lock. Shared with every
+    /// snapshot, so a write a task branch makes on its snapshot is seen by the aggregate that runs the hop.
+    /// </summary>
+    public void NoteStateAtDataWrite(string? currentState) => _dataWriteNote.State = currentState;
+
+    private DataWriteNote _dataWriteNote = new();
+
+    private sealed class DataWriteNote
+    {
+        public volatile string? State;
+    }
+
+    /// <summary>
+    /// Switches this aggregate to buffered data appends; idempotent, so an inline follow-up hop keeps the buffer.
+    /// The current latest row becomes the buffer's base.
     /// </summary>
     public void EnableDataBuffering()
     {
@@ -489,6 +546,33 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         {
             _dataBuffer ??= new InstanceDataBuffer(LatestRowLocked());
         }
+    }
+
+    /// <summary>Gives this aggregate a task journal for the hop's flush; idempotent.</summary>
+    public void EnableTaskJournal()
+    {
+        lock (_dataListLock)
+        {
+            _taskJournal ??= new InstanceTaskJournal();
+        }
+    }
+
+    /// <summary>
+    /// Throws away what a failed hop left on this aggregate outside the EF model: its data appends (the buffer rolls
+    /// back to the last completed hop), its staged journal rows, the incidents it recorded and the events it raised.
+    /// The fault takes what it writes (journal rows, incidents) BEFORE this runs; the hop's tracked changes are
+    /// discarded by the hop committer.
+    /// </summary>
+    public void DiscardHop()
+    {
+        lock (_dataListLock)
+        {
+            _dataBuffer?.Rollback();
+            _taskJournal?.Discard();
+        }
+
+        _pendingIncidents.Clear();
+        ClearDomainEvents();
     }
 
     /// <summary>
@@ -574,19 +658,38 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     }
 
     /// <summary>
-    /// _dataList append-only'dir (Add yalnız ctor/CreateSnapshot/AcceptPersistedData'da; Remove yok —
-    /// keşifle doğrulandı), bu yüzden liste SAYISI değişmediyse latest satır da değişmemiştir:
-    /// sıralama+Attributes maliyeti erişim başına değil, append başına ödenir.
+    /// The head row: the <c>IsLatest</c> row with the highest <see cref="InstanceData.Sequence"/>. Memoized per list
+    /// count and <see cref="DataSequence"/>: rows are only ever added (never removed), and every change of the head
+    /// either adds a row or moves <see cref="DataSequence"/>.
     /// </summary>
+    /// <remarks>
+    /// Rows reach the list through <see cref="AcceptPersistedData"/> AND, on a tracked aggregate, through EF: relationship
+    /// fixup when the write service attaches a row written through another aggregate (a script snapshot) sharing the
+    /// DbContext, and identity resolution when a tracked query re-reads the instance with its data. Those paths add the
+    /// row and nothing else — the previous head keeps <c>IsLatest</c> in memory and <see cref="DataSequence"/> still
+    /// names it. The highest sequence among the <c>IsLatest</c> rows is the head regardless: every row that takes
+    /// <c>IsLatest</c> is inserted with the instance's highest sequence + 1 under the row lock, and a row written below
+    /// the head never carries <c>IsLatest</c>. The comparer decides only when no row has a sequence (an older cached
+    /// shape, a hand-built test row).
+    /// </remarks>
     private InstanceData? LatestRowLocked()
     {
         if (_dataBuffer?.PendingRow is { } pending)
             return pending;
 
-        if (_dataMemoCount != _dataList.Count)
+        if (_dataMemoCount != _dataList.Count || _dataMemoSequence != DataSequence)
         {
-            _latestRowMemo = _dataList.OrderByDescending(x => x, InstanceDataVersionComparer.Instance).FirstOrDefault();
+            InstanceData? head = null;
+            foreach (var row in _dataList)
+            {
+                if (row.IsLatest && row.Sequence > (head?.Sequence ?? 0))
+                    head = row;
+            }
+
+            _latestRowMemo = head
+                             ?? _dataList.OrderByDescending(x => x, InstanceDataVersionComparer.Instance).FirstOrDefault();
             _dataMemoCount = _dataList.Count;
+            _dataMemoSequence = DataSequence;
         }
         return _latestRowMemo;
     }
@@ -670,6 +773,10 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
             ModifiedByBehalfOf = ModifiedByBehalfOf,
             ExtraProperties = new ExtraPropertyDictionary(ExtraProperties),
             HasActiveIncident = HasActiveIncident,
+            DataMajor = DataMajor,
+            DataMinor = DataMinor,
+            DataPatch = DataPatch,
+            DataSequence = DataSequence,
             IncidentsLoaded = IncidentsLoaded
         };
 
@@ -701,8 +808,10 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         snapshot._decryptor = _decryptor;
         snapshot._decryptSchema = _decryptSchema;
 
-        // Shared by reference: every branch appends against one in-memory head (vnext#1006).
+        // Shared by reference: every branch appends against one in-memory head and stages into one journal.
         snapshot._dataBuffer = _dataBuffer;
+        snapshot._taskJournal = _taskJournal;
+        snapshot._dataWriteNote = _dataWriteNote;
 
         return snapshot;
     }
@@ -902,25 +1011,6 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         ResyncEffectiveStatus();
         ResolveOpenIncidents();
         return true;
-    }
-
-    /// <summary>
-    /// Copies a fault that another unit of work persisted onto this copy of the same instance, without
-    /// raising its events a second time. The pipeline faults a fresh reload in a unit of work of its own,
-    /// so the aggregate it ran on still says what it said before the failure — Busy, or Active for an
-    /// updateData or a cancel — and the sync response is built from that aggregate.
-    /// </summary>
-    /// <param name="persisted">The reloaded instance <see cref="Fault"/> was applied to and saved.</param>
-    public void MirrorPersistedFault(Instance persisted)
-    {
-        ArgumentNullException.ThrowIfNull(persisted);
-
-        Status = persisted.Status;
-        EffectiveStatus = persisted.EffectiveStatus;
-        CompletedAt = persisted.CompletedAt;
-        Duration = persisted.Duration;
-        ModifiedAt = persisted.ModifiedAt;
-        HasActiveIncident = persisted.HasActiveIncident;
     }
 
     /// <summary>
@@ -1478,18 +1568,14 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
     /// and stamps nothing; the caller decides which write of its hop carries that hop's stamp.
     /// </summary>
     /// <param name="state">The state entered; may be the current one (a <c>$self</c> transition).</param>
-    /// <param name="markModified">
-    /// <c>false</c> leaves the stamp to a later write of the same hop even when the state moves — a Finish
-    /// save deferred to the completion, which stamps it.
-    /// </param>
     /// <returns><c>true</c> when the state moved.</returns>
-    public bool ChangeState(State state, bool markModified = true)
+    public bool ChangeState(State state)
     {
         var previousState = GetCurrentState;
         var moved = !string.Equals(previousState, state.Key, StringComparison.Ordinal);
         SetState(state.Key);
 
-        if (markModified && moved)
+        if (moved)
             MarkModified();
 
         CurrentStateType = state.StateType;
@@ -1622,6 +1708,9 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
             if (_dataBuffer?.IsPendingRow(row.Id) == true)
                 return;
 
+            if (row.IsLatest)
+                AcceptPersistedHead(row);
+
             if (_dataList.Any(d => d.Id == row.Id))
             {
                 if (row.IsLatest)
@@ -1645,6 +1734,18 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
 
             _dataList.Add(row);
         }
+    }
+
+    /// <summary>
+    /// Mirrors the head columns the write service just persisted for <paramref name="row"/> (it took
+    /// <c>IsLatest</c>) onto this aggregate. Called only by that service, after the statement that wrote them.
+    /// </summary>
+    internal void AcceptPersistedHead(InstanceData row)
+    {
+        DataMajor = row.Major;
+        DataMinor = row.Minor;
+        DataPatch = row.Patch;
+        DataSequence = row.Sequence;
     }
 
     /// <summary>
@@ -1696,7 +1797,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
             }
 
             // Resolve the selected version back to InstanceData
-            // If multiple entries exist with the same version, return the highest by VersionNo
+            // If multiple entries exist with the same version, return the most recent write (highest Sequence)
             return _dataList
                 .Where(d => d.Version == bestVersion)
                 .OrderByDescending(d => d, InstanceDataVersionComparer.Instance)
@@ -1728,7 +1829,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
 
             return _dataList
                 .Where(d => d.Version == version)
-                .OrderBy(d => d.VersionNo)
+                .OrderBy(d => d.Sequence)
                 .ToList();
         }
     }
@@ -1742,7 +1843,7 @@ public sealed class Instance : AggregateRoot<Guid>, ICreationAuditedObject, IMod
         {
             return _dataList
                 .Where(d => d.Version == version)
-                .OrderByDescending(d => d.VersionNo)
+                .OrderByDescending(d => d.Sequence)
                 .FirstOrDefault();
         }
     }

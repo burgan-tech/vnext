@@ -31,7 +31,6 @@ public class HandleLongPollTerminationStepTests
     private const string Domain = "test-domain";
     private const string WorkflowKey = "test-workflow";
 
-    private readonly IInstanceRepository _instanceRepository = Substitute.For<IInstanceRepository>();
     private readonly IInstanceJobRepository _jobRepository = Substitute.For<IInstanceJobRepository>();
     private readonly IBackgroundJobService _jobService = Substitute.For<IBackgroundJobService>();
     private readonly IGuidGenerator _guidGenerator = Substitute.For<IGuidGenerator>();
@@ -50,7 +49,7 @@ public class HandleLongPollTerminationStepTests
             .Returns(Guid.NewGuid());
         _guidGenerator.Create().Returns(Guid.NewGuid());
         _step = new HandleLongPollTerminationStep(
-            _instanceRepository, _jobRepository, _jobService, _guidGenerator,
+            _jobRepository, _jobService, _guidGenerator,
             _authManager, new DefaultCallerRoleResolver(_currentUser),
             Substitute.For<ILogger<HandleLongPollTerminationStep>>());
     }
@@ -88,23 +87,31 @@ public class HandleLongPollTerminationStepTests
         result.IsSuccess.ShouldBeTrue();
         result.Value!.SkipToOrder.ShouldBe(LifecycleOrder.Finalize);
 
-        // Token armed in memory and persisted set-based (single-column write, not a full
-        // aggregate save); fallback job scheduled and tracked.
+        // Token armed on the hop's aggregate only (the hop's flush writes it); the fallback's row is staged unsaved and
+        // its scheduler enqueue waits for the flush.
         context.Instance.IsAwaitingLongPollAck.ShouldBeTrue();
-        await _instanceRepository.Received(1).ArmLongPollAckAsync(
-            context.InstanceId, Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+        await _jobRepository.Received(1).InsertAsync(Arg.Any<InstanceJob>(), false, Arg.Any<CancellationToken>());
+        await _jobRepository.DidNotReceive().InsertAsync(Arg.Any<InstanceJob>(), true, Arg.Any<CancellationToken>());
+        _jobService.ReceivedCalls().ShouldBeEmpty();
+
+        await RunDeferredArmsAsync(context);
         await _jobService.Received(1).EnqueueAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<LongPollAckTimeoutPayload>(),
             Arg.Any<string>(), Arg.Any<Dictionary<string, object>>(),
             Arg.Any<JobScheduleFailurePolicy?>(), directly: true,
             Arg.Any<Guid?>(), Arg.Any<JobKind?>(),
             cancellationToken: Arg.Any<CancellationToken>());
-        await _jobRepository.Received(1).InsertAsync(Arg.Any<InstanceJob>(), true, Arg.Any<CancellationToken>());
+    }
+
+    private static async Task RunDeferredArmsAsync(TransitionExecutionContext context)
+    {
+        foreach (var arm in context.Directives.ConsumeJobArms())
+            await arm(CancellationToken.None);
     }
 
     /// <summary>
-    /// The arm's set-based UPDATE stamps Instances.ModifiedAt, so a same-state hop's pending stamp is
-    /// closed here and the settlement sends no second UPDATE for it.
+    /// The marker changes the instance row, so the hop's flush stamps Instances.ModifiedAt for it: a same-state hop's
+    /// pending stamp is closed here and the settlement sends no second UPDATE for it.
     /// </summary>
     [Fact]
     public async Task ExecuteAsync_WhenItArms_ClosesAPendingModifiedAtStamp()
@@ -130,7 +137,8 @@ public class HandleLongPollTerminationStepTests
         var result = await _step.ExecuteAsync(context, CancellationToken.None);
         result.Value!.MutateDirectives?.Invoke(context.Directives);
 
-        await _instanceRepository.DidNotReceiveWithAnyArgs().ArmLongPollAckAsync(default, default, default);
+        context.Instance.IsAwaitingLongPollAck.ShouldBeFalse();
+        context.Directives.ConsumeJobArms().ShouldBeEmpty();
         context.Directives.ModifiedAtStampPending.ShouldBeTrue();
     }
 
@@ -203,6 +211,7 @@ public class HandleLongPollTerminationStepTests
         var before = DateTimeOffset.UtcNow;
 
         await _step.ExecuteAsync(context, CancellationToken.None);
+        await RunDeferredArmsAsync(context);
 
         var fireAt = DateTimeOffset.Parse(schedule!, System.Globalization.CultureInfo.InvariantCulture);
         (fireAt - before).TotalSeconds.ShouldBeInRange(175, 185);
@@ -233,6 +242,7 @@ public class HandleLongPollTerminationStepTests
         var before = DateTime.UtcNow;
 
         await _step.ExecuteAsync(context, CancellationToken.None);
+        await RunDeferredArmsAsync(context);
 
         inserted.ShouldNotBeNull();
         inserted!.ExecuteAt.ShouldNotBeNull();

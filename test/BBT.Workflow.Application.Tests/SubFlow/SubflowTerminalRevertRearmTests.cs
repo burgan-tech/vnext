@@ -48,6 +48,7 @@ public sealed class SubflowTerminalRevertRearmTests
     private readonly Mock<ISubItemTerminalGuard> _terminalGuard = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowCompletionService>> _logger = new();
+    private readonly Mock<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore> _pendingCorrelations = new();
     private readonly List<string> _order = new();
 
     public SubflowTerminalRevertRearmTests()
@@ -260,6 +261,7 @@ public sealed class SubflowTerminalRevertRearmTests
             _terminalGuard.Object,
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
+            _pendingCorrelations.Object,
             _logger.Object);
 
     private static Instance CreateParentInstance(out Guid subInstanceId)

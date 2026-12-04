@@ -16,13 +16,12 @@ namespace BBT.Workflow.Execution.Pipeline.Steps;
 /// These tasks run when entering the new state.
 /// Uses Result pattern for exception-free error handling.
 /// Integrates with Error Boundary for task-level error handling.
-/// Supports task bypass during retry to avoid duplicate execution.
+/// A retry of the faulted hop runs every task again (single-commit hop, decision D3).
 /// </summary>
 public sealed class RunOnEntryTasksStep(
     ITaskCoordinatorExtended taskCoordinator,
     IScriptContextFactory scriptContextFactory,
     IInstanceRepository instanceRepository,
-    IInstanceTaskRepository instanceTaskRepository,
     IRuntimeInfoProvider runtimeInfoProvider,
     ILogger<RunOnEntryTasksStep> logger,
     ICallerAccessorFactory? callerAccessorFactory = null) : ITransitionStep
@@ -48,14 +47,10 @@ public sealed class RunOnEntryTasksStep(
             return Result<StepOutcome>.Ok(StepOutcome.ContinueNoWork());
         }
 
-        // Railway chain: Build context -> Get successful tasks -> Execute remaining -> Apply changes -> Persist
+        // Railway chain: Build context -> Execute every task -> Apply changes (the hop flush persists)
         var scriptContext = await BuildScriptContextAsync(context, cancellationToken);
-        
-        // Get task IDs that completed with business success for bypass during retry
-        // Only bypass tasks that succeeded at business level (not just platform level)
-        var successfulTaskIds = await GetSuccessfulTaskIdsAsync(context, cancellationToken);
-        
-        var executeResult = await ExecuteTasksWithDetailsAsync(context, scriptContext, successfulTaskIds, cancellationToken);
+
+        var executeResult = await ExecuteTasksWithDetailsAsync(context, scriptContext, cancellationToken);
         if (!executeResult.IsSuccess)
         {
             return Result<StepOutcome>.Fail(executeResult.Error);
@@ -72,20 +67,13 @@ public sealed class RunOnEntryTasksStep(
             if (tasksResult.TaskError != null)
                 context.Items[TaskExecutionErrorKey] = tasksResult.TaskError;
 
-            // Task outputs are already persisted per record by the write service; only the
-            // aggregate's non-data changes (mutations, sync of the latest snapshot) remain.
+            // Task outputs are in the hop's in-memory data already; only the aggregate's non-data
+            // changes (mutations, sync of the latest snapshot) remain.
             context.ApplyScriptContextChanges(scriptContext);
 
-            // Record the incident BEFORE the save, so the save commits it together with the
-            // HasActiveIncident flag. Order matters: an abort returns Fail, and the pipeline's fault
-            // path then reloads the instance in its OWN unit of work and adds a fallback incident
-            // unless the committed flag already says one exists. Recording after the save left the
-            // flag false at that moment and produced two incidents for one failure — the boundary's
-            // verdict and a bare pipeline row, with the pipeline row the newer of the two.
-            var outcome = BoundaryOutcomeHandler.Handle(context, tasksResult, logger);
-            await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
-
-            return outcome;
+            // Only recorded on the aggregate: a continue-style or rerouting outcome commits the incident with the
+            // hop's flush; an abort fails the hop, which is discarded, and the fault writes the incident.
+            return BoundaryOutcomeHandler.Handle(context, tasksResult, logger);
         }
 
         // Unhandled failure - this will cause fault
@@ -96,28 +84,13 @@ public sealed class RunOnEntryTasksStep(
 
             BoundaryOutcomeHandler.RecordUnhandledIncident(context, tasksResult.TaskError, logger);
 
-            // Same reason as the boundary path above: the incident has to be committed here or the
-            // fault path records a duplicate. ApplyScriptContextChanges is deliberately NOT called —
-            // its only payload is a script's Stage mutation, and persisting that from a run which is
-            // about to fault would be an unrelated behaviour change.
-            //
-            // Best-effort: if the save fails, the transition still fails with its ORIGINAL task
-            // error rather than a DbUpdate error, and the fault path's fallback incident keeps the
-            // failure visible.
-            try
-            {
-                await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
-            }
-            catch (Exception exception)
-            {
-                logger.IncidentPersistFailed(exception, context.Instance.Id, context.TransitionKey);
-            }
-
+            // The hop fails and is discarded; the fault writes this incident (one failure, one incident).
+            // ApplyScriptContextChanges is deliberately NOT called: nothing of a failed hop is kept.
             return Result<StepOutcome>.Fail(tasksResult.TaskError.ToError());
         }
 
+        // The hop's flush writes the script's changes with the rest of the hop.
         context.ApplyScriptContextChanges(scriptContext);
-        await instanceRepository.UpdateAsync(context.Instance, true, cancellationToken);
         
         return Result<StepOutcome>.Ok(StepOutcome.Continue());
     }
@@ -141,38 +114,11 @@ public sealed class RunOnEntryTasksStep(
     }
 
     /// <summary>
-    /// Gets the IDs of tasks that have completed with business success for this transition.
-    /// These tasks will be bypassed during retry to avoid duplicate execution.
-    /// Only tasks with BusinessStatus.Success are bypassed; failed tasks will be retried.
-    /// </summary>
-    private async Task<IEnumerable<string>> GetSuccessfulTaskIdsAsync(
-        TransitionExecutionContext context,
-        CancellationToken cancellationToken)
-    {
-        // A transition record inserted by this pipeline run cannot have task journal rows yet.
-        // Keep the lookup only for retries, where the original transition record is reused.
-        if (IsFreshTransitionRecord(context))
-        {
-            return [];
-        }
-
-        var transitionId = GetTransitionRecordId(context);
-        if (!transitionId.HasValue)
-        {
-            return [];
-        }
-
-        return await instanceTaskRepository.GetSuccessfulTaskIdsAsync(transitionId.Value, cancellationToken);
-    }
-
-    /// <summary>
     /// Executes the OnEntry tasks with detailed results for Error Boundary.
-    /// Bypasses tasks that completed with business success.
     /// </summary>
     private async Task<Result<TasksExecutionResult>> ExecuteTasksWithDetailsAsync(
         TransitionExecutionContext context,
         ScriptContext scriptContext,
-        IEnumerable<string> successfulTaskIds,
         CancellationToken cancellationToken)
     {
         var instanceTransitionId = GetTransitionRecordId(context);
@@ -183,10 +129,6 @@ public sealed class RunOnEntryTasksStep(
             TaskTrigger.OnEntry,
             TaskExecutionOrigin.Flow,
             scriptContext,
-            successfulTaskIds,
-            // A freshly inserted transition record cannot have journal rows, so the engine skips
-            // its per-task idempotency probe; a retry (reused record) keeps it.
-            skipJournalProbe: IsFreshTransitionRecord(context),
             // The hop's caller reaches the declarative mappings' `user` variable (script mappings never see it).
             optionsRefiner: TaskMappingCaller.Refiner(callerAccessorFactory, context, context.Target!.OnEntries, cancellationToken),
             cancellationToken: cancellationToken);
@@ -222,12 +164,4 @@ public sealed class RunOnEntryTasksStep(
 
         return await builder.BuildAsync(cancellationToken);
     }
-
-    /// <summary>
-    /// True when CreateTransitionRecordStep INSERTED the record in this run (see
-    /// <see cref="CreateTransitionRecordStep.TransitionRecordFreshKey"/>); false on retries.
-    /// </summary>
-    private static bool IsFreshTransitionRecord(TransitionExecutionContext context)
-        => context.Items.TryGetValue(CreateTransitionRecordStep.TransitionRecordFreshKey, out var fresh)
-           && fresh is true;
 }

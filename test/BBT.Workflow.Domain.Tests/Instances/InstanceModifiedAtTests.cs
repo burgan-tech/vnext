@@ -51,21 +51,6 @@ public class InstanceModifiedAtTests
     }
 
     /// <summary>
-    /// A deferred Finish save passes <c>markModified: false</c>: the completion stamps instead.
-    /// </summary>
-    [Fact]
-    public void ChangeState_without_markModified_moves_but_leaves_ModifiedAt()
-    {
-        var instance = InstanceIn("draft");
-
-        var moved = instance.ChangeState(StateFactory.CreateDefault("review", StateType.Intermediate), markModified: false);
-
-        moved.ShouldBeTrue();
-        instance.GetCurrentState.ShouldBe("review");
-        instance.ModifiedAt.ShouldBe(LongAgo);
-    }
-
-    /// <summary>
     /// A stage, tags or key change is written to the instance row anyway, so it stamps ModifiedAt in the
     /// same UPDATE — and an updateData that changes only these writes no data row that could carry it.
     /// </summary>

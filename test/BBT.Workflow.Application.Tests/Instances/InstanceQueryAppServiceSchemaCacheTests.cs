@@ -394,7 +394,7 @@ public class InstanceQueryAppServiceSchemaCacheTests : IDisposable
         _instanceRepository
             .GetDataFingerprintAsync(instanceId.ToString(), Arg.Any<CancellationToken>())
             .Returns(new InstanceDataFingerprint(instanceId, "test-key",
-                "01JD2G4YV0EXAMPLEULID0000A", TestVersion, TestState, hasActiveSubFlow));
+                41L, TestVersion, TestState, hasActiveSubFlow));
 
     private static (Instance instance, Definitions.Workflow workflow) CreateInstanceWithTransitionSchema(
         bool withSchemaRef = true)

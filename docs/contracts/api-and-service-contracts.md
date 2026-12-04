@@ -389,6 +389,19 @@ that predates the field. Filterable and sortable as **`instanceType`**, not `typ
 [instance filtering](../runtime/instance-filtering-and-queries.md) for why. Not carried in the state
 function body, so `ResponseShapeVersion` is unaffected.
 
+### Instance GET: conditional read
+
+`GET …/instances/{instance}` (latest data) answers `If-None-Match` with `304` from one projection of the instance row,
+without loading the data row; a `?version=` read reads only the resolved version's row (narrowed in SQL by the stored
+`Major`/`Minor`/`Patch`, same resolution rules) and keeps the body-hash ETag. The latest-read ETag covers every
+instance column the body shows, the head data row's `sequence`, the caller's role scope, the requested extensions and
+the masking generation. A read that runs at least one extension (a core `Global` one, one the flow defines, or a
+requested one) is always a `200` with the data and the extension output: `If-None-Match` is not evaluated, even when
+the body is unchanged (before this release it was a `304` on a matching body hash). The response still carries the
+body-hash ETag. This holds for pinned `?version=` reads too. Latest-read ETags, and the state / data / schema / master function ETags, changed once with
+this release; clients simply receive one `200`. See
+[state function cache and ETag](../runtime/state-function-cache-and-etag.md#single-instance-get).
+
 ### State response: incident block
 
 The state body always carries an `incident` block so a client can explain a Faulted or waiting
@@ -463,10 +476,17 @@ instance — and nothing is capped inline any more, because no surface embeds th
   workaround.
 - Retry re-runs the instance's latest **unfinished transition record**. A hop that fails before its
   record is saved — its `mapping` throws, the merged data fails the master schema, the instance key is
-  taken — now saves that record unfinished first (best effort), so retry re-runs it (vnext#1252). Earlier builds
+  taken — still leaves that record unfinished (the fault writes it), so retry re-runs it (vnext#1252). Earlier builds
   saved nothing and retry answered `400` with `Instance:100028`. This covers the hops a caller asks
   for: manual transitions, `updateData` and the reserved `cancel`. An automatic, scheduled or event hop
   is still not re-run by retry (vnext#1338).
+- Retry re-runs **every task** of the faulted hop, from the instance's last committed state: a failed hop
+  writes nothing of its own work (no data, no state change), so nothing of it is skipped. Earlier builds
+  skipped the tasks that had succeeded before the failure and kept their data. The tasks' services see the
+  call again and own their idempotency. `functions/tasks` lists the faulted attempt's rows (the failing
+  task's included) until the retry's own rows replace them. The faulted instance rests at the source state of
+  the failed hop with its pre-hop data; before, an OnEntry failure left it in the target state. Consequences, each
+  with before/after: [What a fault leaves](../architecture/workflow-execution-pipeline.md#what-a-fault-leaves--observable-consequences).
 - The re-run hop gets the **retry's** body, never the failed request's: a mapping runs on what the
   retry sends. The failed request's body stays on its record (`GET …/transitions`) for a client that
   wants to send it again.
@@ -550,6 +570,10 @@ there is no in-process `queryRoles` gate — the gateway decides via `authorize?
 | --- | --- | --- |
 | GET | `.../instances/{instance}/data/history` | `200` page of data-history rows, one per data write, newest first (`page`, `pageSize` <= 100, `includeData`). |
 | GET | `.../instances/{instance}/data/history/{rowId}` | `200` one row with the same exposure; `404` (`Instance:100013`) when the row is unknown or belongs to another instance. |
+
+Each data-history item carries `sequence`, the row's per-instance write order (1, 2, 3 … across every version). It
+replaced `versionNo` (an ordinal within one version string) when the instance-data head moved onto the instance row —
+a breaking rename: order by `sequence`, not by `version`, to replay writes.
 
 The endpoint contract can represent both response modes. The transition proxy forwards in the parent's
 resolved mode (async stays async); only the legacy `ForwardToSubflowJobHandler` path always sets

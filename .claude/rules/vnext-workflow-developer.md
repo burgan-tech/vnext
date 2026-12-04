@@ -25,15 +25,15 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 |-------|------|----------------|
 | 5 | HandleCancelPreflightStep | Detect cancel/exit; short-circuit if instance already completed |
 | 10 | ForwardToActiveSubflowStep | Queue post-commit forward to active subflow (normally the transition proxy already did); skip epilogue. Does not forward `updateData` or an available parent shared transition. |
-| 19 | SetBusyStep | Set instance status to Busy and persist |
-| 20 | CreateTransitionRecordStep | Create transition record; duplicate key guard |
+| 19 | SetBusyStep | Mirror admission's Busy onto the run's copy; CAS Active→Busy only as a safety net |
+| 20 | CreateTransitionRecordStep | Stage the transition record (hop flush inserts it); duplicate key guard |
 | 21 | HandleUpdateDataDataOnlyStep | Parent with active SubFlow: persist update data and skip lifecycle/epilogue |
 | 25 | ResourceLockStep | Acquire/release/extend resource locks via script |
 | 30 | RunOnExecuteTasksStep | Run transition OnExecute tasks |
 | 38 | ApplyTimeoutStateStep | Apply timeout target into context before exit |
 | 39 | CancelScheduledJobsStep | Cancel scheduled jobs for current state |
 | 40 | RunOnExitTasksStep | Run leaving-state OnExit tasks |
-| 50 | ChangeStateStep | Persist state change |
+| 50 | ChangeStateStep | Change state in memory (hop flush writes it) |
 | 60 | RunOnEntryTasksStep | Run target-state OnEntry tasks |
 | 65 | RunAgentStep | AiAgent state: run the agent, leave its decision for step 80 (not on updateData) |
 | 70 | HandleSubFlowStep | Start subflow correlation; enqueue StartSubflowJob |
@@ -43,8 +43,20 @@ key symbols. The reasons, measurements and incident history behind each rule liv
 | 90 | ScheduleTransitionsStep | Schedule future transitions — skipped when auto selected a winner |
 | 100 | HandleFinishStep | Complete/cancel instance on finish states |
 | 109 | VersionRegistryInvalidationStep | `sys-version-registry` instance only: enqueue the target flow's cache-generation bump (post-commit) |
-| 110 | FinalizeTransitionStep | Complete transition record; dispose script cache |
+| 110 | FinalizeTransitionStep | Complete transition record in memory; dispose script cache |
 | 112 | ResolveAvailableStep | Resolve deferred Active status |
+
+**One flush per hop.** Steps mutate the tracked instance/record and never `UpdateAsync(…, true)` on the
+success path; task outputs merge into `Instance.DataBuffer` and journal rows stage on `Instance.TaskJournal`
+(shared by snapshots — a branch never touches the DbContext). `IHopCommitter` writes the hop in one
+transaction: ONE data version (head checked under the row lock, kept not overwritten), the journal, the
+instance and the record (rest point: the guarded Busy release runs first). `updateData` data keeps the short
+funnel. **A failed hop is discarded** (`IHopCommitter.DiscardAsync`: change tracker cleared, buffer rolled back,
+directives' events/post-commit jobs dropped); the fault writes Faulted + ONE incident + the unfinished record +
+the hop's journal rows in its own transaction (`CommitFaultAsync`). A task step never saves; retry re-runs every
+task (no skip, no journal probe). A job row is staged, its enqueue deferred past the flush
+(`DeferJobArmUntilFlushed`); a SubProcess correlation goes on `HopDataView.RunningHopOf`. Never `autoSave` mid-hop.
+Step 39 and the outbox gap: `docs/architecture/workflow-execution-pipeline.md` § Hop flush.
 
 **Epilogue order is Auto → Schedule.** When Auto picked a winner (`Directives.NextTransition` set),
 `ScheduleTransitionsStep` arms no timer. Do not reintroduce "arm, then cancel on the next hop".
@@ -95,7 +107,8 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
   `GetActiveAsync` → `GetResultAsync` → `FindByIdentifierAsync` → `EfCoreInstanceRepository.WithDetailsAsync()`
   (`DataList` or latest-only under `WorkflowExecution:LatestOnlyInstanceLoading`, plus
   `Include(ChildCorrelations.Where(!IsCompleted))`, split queries; under latest-only the tracked
-  finder joins the ≤1 latest row and loads open correlations explicitly — two commands, no jsonb repeat).
+  finder joins the ≤1 latest row plus an `EXISTS` for an open correlation, and loads the open correlations
+  explicitly only when there is one — one command, two with an open child, no jsonb repeat).
 - `GetResultAsync(includeDetails: false)` is lean; history paths use `AsNoTracking` + filtered includes.
 - Post-commit settlement (`FindForPostCommitSettlementAsync(id, includeLatestData)`) always loads open
   correlations; add a new `LatestData` reader to `PostCommitParentMutationService.NeedsLatestDataForSettle`,
@@ -103,24 +116,25 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - **Incidents are never included.** Guards read `Instance.HasActiveIncident`; readers call
   `IInstanceRepository.LoadActiveIncidentsAsync` first. Never attach read-back rows to the EF navigation
   (`Instance.AcceptLoadedIncidents` keeps them detached — attaching caused `23505 PK_InstanceIncidents`).
-- A task step records the incident BEFORE its own `UpdateAsync(instance, autoSave: true)`; nothing
-  records one after a save. Resolve is set-based (`Instance.ResolveOpenIncidents()`), never single-row.
+- A task step only records the incident on the aggregate; the hop's flush (continue/reroute) or the fault write
+  (abort/unhandled — it moves the failed hop's incident onto the reload) persists it. One failure, one incident.
+  Resolve is set-based (`Instance.ResolveOpenIncidents()`), never single-row.
 - A script's exception never goes into a new `Error` (`Detail` reaches HTTP bodies; SubFlow mapping errors are the
   old exception): task scripts report through `ScriptDiagnostics.TaskScriptError` (the engine takes the cause),
   pipeline failures set `TransitionExecutionContext.FailureCause`; the incident's `StackTrace` comes from there.
 - Retry loads no-tracking (`GetResultAsReadOnlyAsync`) and unfaults with the `TryUnfaultAsync` CAS,
   committed before `ExecuteRetryAsync`. Never mutate an ambient-tracked aggregate and leave the write
   to an inner `RequiresNew` scope (`Instance:100027`).
-- A status written in another unit of work is mirrored onto the run's copy and its baseline aligned
-  (`MirrorPersistedFault` / `AcceptPersistedStatusAsync`); a caller-requested hop failing in
-  `CreateTransitionRecordStep` saves its record unfinished first, so retry finds it.
+- A status written in another unit of work is aligned on the run's copy (`AcceptPersistedStatusAsync`); after a
+  fault the run's `context.Instance` IS the faulted reload. A caller-requested hop failing in
+  `CreateTransitionRecordStep` stages its record first, so the fault writes it unfinished and retry finds it.
 - Full guide: `docs/runtime/instance-incident-persistence.md`.
 
 ## Long-Polling / State Function
 
 - `FunctionTypeConst.Longpooling`: `GET /functions/state` → `200` | `304`; no server-side hold.
-  ETag: `LatestData?.ETag` (entity), `IRepresentationEtagService.Generate(output)` (representation).
-- Bump `StateFunctionCache.ResponseShapeVersion` (currently `v15`) in the same commit as any change to
+  ETag: fingerprint (head = `Instances.DataSequence`), entity `LatestData?.ETag`. Instance GET 304: `InstanceGetFingerprint`.
+- Bump `StateFunctionCache.ResponseShapeVersion` (currently `v16`) in the same commit as any change to
   what the state body carries — otherwise parked pollers keep getting 304.
 - Every built-in instance function descends an active subflow; `data` descends only for its ETag and
   `extensions` — its content stays the polled instance's.
@@ -257,9 +271,11 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 
 ## Locking — one lock, at the status change
 
-- **The Busy flag is the mutex.** Exactly one short lock per hop, on `ctx.LockKey`
+- **The Busy flag is the mutex.** Exactly one short lock per request, at admission, on `ctx.LockKey`
   (`vnext:{domain}:{flow}:{id}`): sync admission (`ReserveAsync` / `TakeOverAsync`) or async
-  `ITransitionAdmissionService.AcceptAsync`. Never hold it across the pipeline body.
+  `ITransitionAdmissionService.AcceptAsync`. An inline chain's later hops take no lock (Busy carries the
+  ownership); the release is a `WHERE Status = Busy` CAS inside the last hop's flush. Never hold the lock
+  across the pipeline body.
 - Order: fast-fail Busy check → validation → lock → flip → work → release.
 - Never call `ReserveAsync`/`TakeOverAsync`/`Release*` inside
   `AcceptAsync`'s callback — the lock is held and non-reentrant.
@@ -269,6 +285,10 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
 - An interaction wait (`State.IsInteractionWait`: Busy subtype + `interaction`) parks Busy with no owner:
   updateData's continuation and the state's firing timer take it over. An armed (not yet due) timer is
   never an owner (`InstanceJob.IsLiveTransitionOwner`). Full guide: `docs/domain/long-poll-termination.md`.
+- A parked gate (Busy at a state with unsatisfied autos) is rechecked after commit by whichever writer committed
+  second — the parking owner (one data-ETag read) or an updateData whose row-lock write saw another state
+  (`ParkedGateRecheck` → `TransitionRunner` → `IParkedGateRecheck`). Takeover only through the continuation
+  claim; never add a takeover path that skips it. Full guide: `docs/architecture/workflow-execution-pipeline.md#parked-gate-recheck`.
 - Full guide: `docs/runtime/status-locking.md`.
 
 ## Multi-domain hosting (`APP_DOMAINS`)
@@ -308,6 +328,13 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   DESC → definition order. Actions: `Abort`, `Retry`, `Rollback`, `Ignore`, `Notify`, `Log`.
 - `BoundaryOutcomeHandler`: `Log`/`Ignore` → `Continue()`; transition set →
   `RequestNextTransition(key, ErrorBoundary)` + `SkipToFinalize()`; abort without transition → Fail → fault.
+- A task-level `Retry` re-invokes the task inside the hop (engine retry policy); the instance-level
+  `POST …/retry` of a Faulted instance re-runs the WHOLE faulted hop, every task, from the last committed state.
+- Only `abort` and unhandled failures discard the hop; `ignore` / `log` / a successful task `retry` / a reroute
+  complete it. A faulted instance rests at the SOURCE state with the pre-hop data (an OnEntry failure no longer
+  leaves it in the target); reads are then authorized by the source state's `queryRoles`; a `history: none` start-hop
+  fault keeps no start body; a flow needing a failed task's output must handle the failure. Before/after for each:
+  `docs/architecture/workflow-execution-pipeline.md` § What a fault leaves.
 - Error-boundary transitions set `IsErrorBoundaryTransition = true`. Profile exclusions: see the table above.
 
 ## SubFlow Lifecycle
@@ -318,6 +345,11 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
   `HasActiveCorrelationForSameState` read `S` only — correct, not narrow; do not widen them to `P`.
 - `S`: completion → output mapping → `ResumePipelineAsync` from `ClearBusyOnResumeStep` (79).
   `P`: correlation complete, no parent resume. On resume failure the correlation is reverted in a new UoW.
+- `P` row missing + pending record (TTL-only, no cleanup) → 503 redelivery, else drop:
+  `docs/architecture/subflow-execution.md#subprocess-pending-correlation`. A same-process `P` child finishing inside
+  its start: the receiver stores the terminal on the running hop's record (`HopDataView.ExpectChild`, only children THIS
+  hop starts — a DB-loaded correlation always takes the DB path) and the hop creates the correlation closed. `P` never
+  publishes `sub:state-changed`. `docs/architecture/subflow-execution.md#subprocess-child-that-finishes-inside-its-start`.
 - Runtime child start and descended retry force `sync=true` (the proxy forward uses the parent's mode, § Sync vs Async); all set `SuppressResponseEnrichment` (identity-only answer) —
   never read attributes off a sub-start or forward response. A sync one still carries
   `currentState`/`effectiveState`, copied from the pipeline's instance — never a reload (`docs/runtime/execution-type.md`).
@@ -366,8 +398,12 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - Immutable, SemVer-versioned: task results → Patch, schema additions → Minor, breaking → Major.
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
-- `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; data is buffered
-  (`InstanceDataBuffer`, outside the EF navigation) and flushed at Finish, SubFlow handoff or fault; a
+- `Instances.Data{Major,Minor,Patch,Sequence}` = the `IsLatest` row, written only in the data INSERT's statement,
+  never by EF; fingerprints read them, never join `InstancesData`. `docs/domain/instance-data-merge-concept.md`.
+- One version per hop: a hop's appends merge in `InstanceDataBuffer` (outside the EF navigation) and its
+  flush writes one row (ONE bump of the head by the strongest strategy, no gaps). Visible to others only after commit.
+- `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; the buffer spans the
+  stage's inline hops and is written once at Finish, SubFlow handoff, rest or fault; a
   non-Finish rest faults (`Instance:100046`); a `none` parent needs `none` S children (`Instance:100044`);
   `/retry` → 409. Full guide: `docs/runtime/history-mode.md`.
 - `Instances.ModifiedAt`: never rely on Aether's audit interceptor (null-only), nor on `OwnsStatus`. Stamp on a write the
@@ -394,8 +430,9 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 
 - Built by `TransitionContextFactory` (workflow from `IComponentCacheStore`, instance from `GetActiveAsync`).
 - Inline hops reuse via `CreateFromPreloaded(previous.Workflow, previous.Instance)`; never carry a
-  tracked instance across post-commit, subflow callback or retry boundaries. Sole exception: a sync start
-  hop takes the instance its request just created, attached Unchanged (`TryAttachCreatedAsync`), never detached.
+  tracked instance across post-commit, subflow callback or retry boundaries. Exceptions (attached Unchanged,
+  `TryAttachHandedOverAsync`, used once): a start takes the instance it created (async accept: no job probe);
+  a transition's execution takes its intake's read (`IntakeInstance`; terminal → loaded).
 - `Cache` is cleared at Finalize; `Directives` accumulate mutations; payload overlays `input.Data?.Attributes`.
 - Full guide: `docs/architecture/inline-chain-context-reuse.md`.
 

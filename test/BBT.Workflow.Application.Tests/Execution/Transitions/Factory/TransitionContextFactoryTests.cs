@@ -92,6 +92,36 @@ public class TransitionContextFactoryTests
         return (factory, workflow, instance);
     }
 
+    // ---- Hop flush: what a hop stages for its single write ----
+
+    [Fact]
+    public void A_hop_buffers_its_data_and_journals_its_tasks_for_the_flush()
+    {
+        var (factory, workflow, instance) = HopFixture();
+
+        var context = factory.CreateFromPreloaded(HopRequest(workflow, instance, "start"), workflow, instance).Value!;
+
+        context.Instance.IsDataBuffered.ShouldBeTrue();
+        context.Instance.TaskJournal.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public void UpdateData_keeps_the_short_data_funnel_but_journals_its_tasks()
+    {
+        var (factory, workflow, instance) = HopFixture();
+        var context = factory.CreateFromPreloaded(HopRequest(workflow, instance, "sync-data"), workflow, instance).Value!;
+
+        context.Instance.IsDataBuffered.ShouldBeFalse();
+        context.Instance.TaskJournal.ShouldNotBeNull();
+    }
+
+    private static WorkflowExecutionContext HopRequest(Definitions.Workflow workflow, Instance instance, string transitionKey) => new()
+    {
+        Domain = workflow.Domain, WorkflowKey = workflow.Key, WorkflowVersion = workflow.Version,
+        InstanceId = instance.Id.ToString(), TransitionKey = transitionKey, Mode = ExecMode.Sync,
+        TriggerType = TriggerType.Manual
+    };
+
     [Fact]
     public void HopInput_IsTheRequestAttributes_AndSurvivesDataRebase()
     {
@@ -410,7 +440,8 @@ public class TransitionContextFactoryTests
             ],
             "sharedTransitions": [],
             "extensions": [],
-            "startTransition": {"key": "start", "from": null, "target": "state1", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null}
+            "startTransition": {"key": "start", "from": null, "target": "state1", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null},
+            "updateData": {"key": "sync-data", "target": "$self", "triggerType": "Manual", "versionStrategy": "Patch", "labels": []}
         }
         """;
 

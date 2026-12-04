@@ -41,7 +41,7 @@ public sealed class ValueSlotExpressionTests
     {
         var instance = Instance.Create(Guid.NewGuid(), "test-flow", "1.0.0", "ctx-key");
         var row = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0", new JsonData(json), true);
-        typeof(InstanceData).GetProperty(nameof(InstanceData.VersionNo))!.SetValue(row, 1L);
+        typeof(InstanceData).GetProperty(nameof(InstanceData.Sequence))!.SetValue(row, 1L);
         instance.AcceptPersistedData(row);
         return instance;
     }

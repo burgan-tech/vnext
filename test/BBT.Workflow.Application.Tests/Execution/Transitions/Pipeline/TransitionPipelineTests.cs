@@ -26,6 +26,7 @@ using Microsoft.Extensions.Options;
 using BBT.Workflow.Logging;
 using BBT.Workflow.Shared;
 using Microsoft.Extensions.Logging;
+using BBT.Workflow.Execution.Persistence;
 using NSubstitute;
 using Shouldly;
 using Xunit;
@@ -53,6 +54,7 @@ public class TransitionPipelineTests
     private readonly IFileAdmission _fileAdmission = FileTestDoubles.PassThroughAdmission();
     private static readonly DateTime Now = new(2026, 10, 20, 7, 29, 9, DateTimeKind.Utc);
     private readonly IClock _clock = Substitute.For<IClock>();
+    private readonly IHopCommitter _hopCommitter = HopCommitterTestDoubles.RunningRestWrites();
     private readonly TransitionPipeline _pipeline;
 
     public TransitionPipelineTests()
@@ -145,6 +147,7 @@ public class TransitionPipelineTests
             _mockAdmissionService,
             _mockStatusLock,
             _fileAdmission,
+            _hopCommitter,
             _clock,
             _mockLogger);
     }
@@ -876,11 +879,9 @@ public class TransitionPipelineTests
         result.Error.Code.ShouldBe(WorkflowErrorCodes.ResourceLockRejected);
         await _mockAdmissionService.DidNotReceive()
             .ReleaseReservationAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>());
-        await _mockInstanceRepository.Received(1)
-            .UpdateAsync(
-                Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)),
-                true,
-                Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -1126,6 +1127,189 @@ public class TransitionPipelineTests
         contextCallCount().ShouldBe(1); // the chained transition never ran here
         await _mockInstanceRepository.DidNotReceive()
             .ReleaseContinuationClaimAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_UpdateData_WhoseDataWriteFoundTheInstanceInAnotherState_AsksToRecheckThatStatesGate()
+    {
+        // ContractSigning, 2026-12-03: the last render callback (updateData) loaded the instance in invoke-loop,
+        // evaluated invoke-loop's automatic transitions, and its claim on invoke-loop failed because the chain had
+        // moved the instance to awaiting-renders meanwhile — it dropped, and nobody evaluated awaiting-renders' gate
+        // with the data it just wrote. Its data write saw the new state under the row lock; that asks for a recheck.
+        var context = CreateGateContext("update-parent-data", currentState: "loop");
+        context.Instance.NoteStateAtDataWrite("gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupAutoStepRequestingNextTransition("to-gate");
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Unconditional);
+        _mockAdmissionService
+            .ReserveAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result.Fail(WorkflowErrors.InstanceBusy(context.InstanceId, context.TransitionKey)));
+        _mockInstanceRepository
+            .TryClaimContinuationAsync(context.InstanceId, "loop", Arg.Any<DateTime>(), Arg.Any<TimeSpan>(),
+                Arg.Any<CancellationToken>())
+            .Returns(false);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.OwnsStatus.ShouldBeFalse(); // the stale decision (to-gate from loop) is still dropped
+        context.GateRecheck.ShouldBe(new ParkedGateRecheck("gate", null, DataMoved: true, "update-parent-data"));
+    }
+
+    [Fact]
+    public async Task RunAsync_UpdateData_WhoseDataWriteSawTheStateItEvaluated_AsksForNoRecheck()
+    {
+        var context = CreateGateContext("update-parent-data", currentState: "gate");
+        context.Instance.NoteStateAtDataWrite("gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Unconditional);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.GateRecheck.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task RunAsync_OwnerParkingInAGate_AsksToRecheckAgainstTheDataItsGateSaw()
+    {
+        // The chain parks Busy in a gate whose rule was not satisfied. An updateData may commit data the rule never
+        // saw before the recheck reads the head: the recheck compares the head with what the gate saw.
+        var context = CreateGateContext("to-gate", currentState: "gate");
+        context.Instance.Busy();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.GateRecheck.ShouldBe(new ParkedGateRecheck(
+            "gate", context.Instance.DataSequence, DataMoved: false, RequestingTransitionKey: null));
+    }
+
+    [Fact]
+    public async Task RunAsync_OwnerParkingInAGate_WhoseFlushMergedOntoAMovedHead_AsksToRecheckWithoutComparing()
+    {
+        var context = CreateGateContext("to-gate", currentState: "gate");
+        context.Instance.Busy();
+        context.Instance.EnableDataBuffering();
+        context.Instance.DataBuffer!.RecordFlushHead(true);
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.GateRecheck.ShouldBe(new ParkedGateRecheck("gate", null, DataMoved: true, RequestingTransitionKey: null));
+    }
+
+    [Fact]
+    public async Task RunAsync_OwnerRestingActive_OrInAStateWithoutAGate_AsksForNoRecheck()
+    {
+        var released = CreateGateContext("to-gate", currentState: "gate"); // not Busy: the rest released it
+        var noGate = CreateGateContext("to-loop", currentState: "done");
+        noGate.Instance.Busy();
+
+        foreach (var context in new[] { released, noGate })
+        {
+            SetupContextFactory(context);
+            SetupStepsToContinue();
+            _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+
+            var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+            result.IsSuccess.ShouldBeTrue();
+            context.GateRecheck.ShouldBeNull();
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_AGateWinnerHandedOverByTheRecheck_ReleasesTheClaimItArrivedWith()
+    {
+        var context = CreateGateContext("go", currentState: "gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        workflowContext.IsPreReserved = true;
+        workflowContext.HoldsContinuationClaim = true;
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.OwnerReentry);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        await _mockInstanceRepository.Received(1)
+            .ReleaseContinuationClaimAsync(context.InstanceId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RunAsync_AHopThatFailsWhileParkedInAGate_IsDiscarded_AndAsksForNoRecheck()
+    {
+        // A discarded hop never reaches its rest point: no recheck, and a moved-head verdict from an earlier flush is
+        // reset by the discard, so nothing of the failed hop reaches TransitionRunner's recheck.
+        var context = CreateGateContext("to-gate", currentState: "gate");
+        context.Instance.Busy();
+        context.Instance.EnableDataBuffering();
+        context.Instance.DataBuffer!.RecordFlushHead(true);
+        var buffer = context.Instance.DataBuffer;
+        var workflowContext = CreateWorkflowExecutionContext(context);
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.Normal);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Auto)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("rule.failed", "the gate's rule threw")));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        context.GateRecheck.ShouldBeNull();
+        buffer.FlushedOntoMovedHead.ShouldBeFalse();
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default, default!, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_AGateWinnerThatFaults_GoesThroughTheFaultWrite_ThenReleasesTheClaim()
+    {
+        // The recheck's takeover stage is a hop like any other: its failure is discarded and written by the fault, and
+        // the claim it arrived with is released after that write (the fault reload neither reads nor writes the claim).
+        var context = CreateGateContext("go", currentState: "gate");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        workflowContext.IsPreReserved = true;
+        workflowContext.HoldsContinuationClaim = true;
+
+        SetupContextFactory(context);
+        SetupStepsToContinue();
+        _mockAdmissionService.Classify(Arg.Any<TransitionExecutionContext>()).Returns(AdmissionKind.OwnerReentry);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnEntry)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom")));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        context.GateRecheck.ShouldBeNull();
+        Received.InOrder(() =>
+        {
+            _hopCommitter.CommitFaultAsync(
+                Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+                Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
+            _mockInstanceRepository.ReleaseContinuationClaimAsync(context.InstanceId, Arg.Any<CancellationToken>());
+        });
     }
 
     [Fact]
@@ -1676,24 +1860,6 @@ public class TransitionPipelineTests
 
     #region History None Tests (vnext#1006)
 
-    private TransitionPipeline CreatePipelineWithWriter(IInstanceDataWriteService writer) => new(
-        new TransitionExecutor(_mockSteps, Substitute.For<ILogger<TransitionExecutor>>()),
-        new ContinuationDispatcher(new IContinuationStrategy[] { new InlineContinuationStrategy() }),
-        _mockBusyMarker,
-        _mockContextFactory,
-        _mockInstanceRepository,
-        _mockInstanceJobRepository,
-        _mockUowManager,
-        _mockValidationService,
-        new PipelineProfileResolver(),
-        _mockStateNotificationScheduler,
-        _mockAdmissionService,
-        _mockStatusLock,
-        _fileAdmission,
-        _clock,
-        _mockLogger,
-        instanceDataWriteService: writer);
-
     private TransitionExecutionContext CreateHistoryNoneContext()
     {
         var context = CreateTransitionExecutionContext();
@@ -1702,37 +1868,123 @@ public class TransitionPipelineTests
         return context;
     }
 
+    /// <summary>
+    /// While a hop's steps run, a reader that reaches the instance by id (a script's GetFileAsync) sees the hop's
+    /// pending data through <see cref="HopDataView"/>; after the run it reads the database again.
+    /// </summary>
     [Fact]
-    public async Task HistoryNone_StageRestingAtNonFinishState_IsFaulted_AndTheBufferIsWritten()
+    public async Task RunAsync_ExposesTheHopsPendingDataToReadersOfItsOwnInstance_OnlyWhileTheHopRuns()
     {
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        var pipeline = CreatePipelineWithWriter(writer);
+        var context = CreateTransitionExecutionContext();
+        context.Instance.EnableDataBuffering();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        InstanceData? seenInsideTheHop = null;
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnEntry)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                var instance = call.ArgAt<TransitionExecutionContext>(0).Instance;
+                var delta = new JsonData("""{"passport":"moved"}""");
+                instance.DataBuffer!.Accept(instance.Id, delta, InstanceData.ComputeDataHash(delta), "1.0.1", delta, VersionStrategy.IncreasePatch);
+                seenInsideTheHop = HopDataView.PendingLatestOf(instance.Id);
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        seenInsideTheHop.ShouldNotBeNull();
+        HopDataView.PendingLatestOf(context.Instance.Id).ShouldBeNull();
+    }
+
+    /// <summary>
+    /// Every hop buffers its data (the hop flush writes it), so "buffered" no longer means <c>history: none</c>.
+    /// A full-history flow — buffered as the context factory now builds it — that rests at a non-Finish state
+    /// settles normally: no <c>Instance:100046</c>, no fault, one rest flush.
+    /// </summary>
+    [Fact]
+    public async Task FullHistory_BufferedHopRestingAtNonFinishState_SettlesWithoutFaulting()
+    {
+        var context = CreateTransitionExecutionContext();
+        context.Instance.EnableDataBuffering();
+        context.Instance.EnableTaskJournal();
+        context.Workflow.SuppressesHistory.ShouldBeFalse();
+        context.Instance.Busy();
+        context.Directives.SetResolvedStatus(InstanceStatus.Active);
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockInstanceRepository.TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>()).Returns(true);
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldNotBe(InstanceStatus.Faulted);
+        context.Instance.GetPendingIncidents().ShouldBeEmpty();
+        await _hopCommitter.Received(1).CommitAtRestAsync(
+            context.Instance, context.Workflow, Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceive().UpdateAsync(
+            Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// A full-history chain that cannot build its next hop returns the failure as before; only a
+    /// <c>history: none</c> stage is faulted there. Buffering must not turn it into a fault.
+    /// </summary>
+    [Fact]
+    public async Task FullHistory_BufferedChainThatCannotContinue_ReturnsTheFailureWithoutFaulting()
+    {
+        var context = CreateTransitionExecutionContext();
+        context.Instance.EnableDataBuffering();
+        SetupContextFactory(context);
+        _mockContextFactory.CreateFromPreloaded(Arg.Any<WorkflowExecutionContext>(),
+                Arg.Any<Definitions.Workflow>(), Arg.Any<Instance>())
+            .Returns(Result<TransitionExecutionContext>.Fail(Error.Failure("next.hop", "cannot build")));
+        SetupStepsToSucceed();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Auto)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.ArgAt<TransitionExecutionContext>(0).Directives.RequestNextTransition(
+                    new NextTransitionRequest("auto-transition", "auto"));
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe("next.hop");
+        context.Instance.Status.ShouldNotBe(InstanceStatus.Faulted);
+    }
+
+    [Fact]
+    public async Task HistoryNone_StageRestingAtNonFinishState_IsWrittenThenFaulted()
+    {
+        // The hop that rests at a non-Finish state completed: it is written (its state and the stage's single data
+        // write: a full flush, not an inline one), and only then is the instance faulted.
         var context = CreateHistoryNoneContext();
         SetupContextFactory(context);
         SetupStepsToSucceed();
+        var hopInstance = context.Instance;
 
-        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        await _mockInstanceRepository.Received(1).UpdateAsync(
-            Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)
-                                  && x.GetLoadedIncidents().Any(i => i.ErrorCode == WorkflowErrorCodes.HistoryNoneNotTerminal)),
-            true,
-            Arg.Any<CancellationToken>());
-        // Through a snapshot, never the tracked aggregate: the fault-path write runs on another
-        // DbContext, and the stage's own commit would otherwise insert the row again (23505).
-        await writer.Received(1).FlushAsync(
-            Arg.Is<Instance>(i => i.Id == context.Instance.Id && !ReferenceEquals(i, context.Instance)),
-            context.Workflow, null, Arg.Any<CancellationToken>());
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        context.Instance.GetPendingIncidents()
+            .ShouldContain(i => i.ErrorCode == WorkflowErrorCodes.HistoryNoneNotTerminal);
+        Received.InOrder(() =>
+        {
+            _hopCommitter.CommitAsync(hopInstance, context.Workflow, false, Arg.Any<CancellationToken>());
+            _hopCommitter.DiscardAsync(hopInstance, Arg.Any<InstanceTransition?>(), Arg.Any<CancellationToken>());
+        });
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default, default!, default);
         await _mockStateNotificationScheduler.DidNotReceiveWithAnyArgs()
             .ScheduleAsync(default!, default);
     }
 
     [Fact]
-    public async Task HistoryNone_StageThatCompleted_IsNotFaulted()
+    public async Task HistoryNone_StageThatCompleted_IsNotFaulted_AndRestsWithItsData()
     {
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        var pipeline = CreatePipelineWithWriter(writer);
         var context = CreateHistoryNoneContext();
         SetupContextFactory(context);
         SetupStepsToSucceed();
@@ -1744,37 +1996,129 @@ public class TransitionPipelineTests
                 return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
             });
 
-        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
         context.Instance.Status.ShouldBe(InstanceStatus.Completed);
         await _mockInstanceRepository.DidNotReceive().UpdateAsync(
             Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitAtRestAsync(
+            context.Instance, context.Workflow, Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task HistoryNone_StepFailure_WritesTheBufferBeforeFaulting_EvenWhenTheWriteFails()
+    public async Task HistoryNone_StepFailure_DiscardsTheHop_AndTheFaultWritesTheStage()
     {
-        var writer = Substitute.For<IInstanceDataWriteService>();
-        writer.FlushAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow?>(), Arg.Any<Func<CancellationToken, Task>?>(), Arg.Any<CancellationToken>())
-            .Returns<Task<InstanceData?>>(_ => throw new InvalidOperationException("flush failed"));
-        var pipeline = CreatePipelineWithWriter(writer);
+        // history: none: the failed hop writes nothing of its own; the fault writes the stage's data (what its completed
+        // hops buffered) together with the Faulted instance, and no record, since the flow keeps none.
         var context = CreateHistoryNoneContext();
+        context.Items[WellKnownItems.InstanceTransition] = InstanceTransition.Create(
+            Guid.NewGuid(), context.InstanceId, context.TransitionKey, "state1", TriggerType.Manual,
+            new JsonData("{}"), new JsonData("{}"));
         SetupContextFactory(context);
         SetupStepsToSucceed();
         _mockSteps[0].ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom"))));
 
-        var result = await pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        // Through a snapshot, never the tracked aggregate: the fault-path write runs on another
-        // DbContext, and the stage's own commit would otherwise insert the row again (23505).
-        await writer.Received(1).FlushAsync(
-            Arg.Is<Instance>(i => i.Id == context.Instance.Id && !ReferenceEquals(i, context.Instance)),
-            context.Workflow, null, Arg.Any<CancellationToken>());
-        await _mockInstanceRepository.Received(1).UpdateAsync(
-            Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)), true, Arg.Any<CancellationToken>());
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default!, default, default);
+        await _hopCommitter.Received(1).DiscardAsync(Arg.Any<Instance>(), null, Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task AJobArmedByTheHop_IsEnqueuedOnlyAfterTheHopsFlushCommitted()
+    {
+        // Phase 4: the job row joins the flush; the scheduler is reached only once that flush committed.
+        var context = CreateTransitionExecutionContext();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        var order = new List<string>();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Schedule)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().Directives.DeferJobArmUntilFlushed(_ =>
+                {
+                    order.Add("arm");
+                    return Task.CompletedTask;
+                });
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+        _hopCommitter
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(),
+                Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                order.Add("flush");
+                return call.Arg<Func<CancellationToken, Task>>()(call.Arg<CancellationToken>());
+            });
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        order.ShouldBe(["flush", "arm"]);
+        context.Directives.ConsumeJobArms().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AJobArmedByAHopThatFailsLater_IsNeverEnqueued()
+    {
+        // Phase 4: a discarded hop leaves no job — neither its row (cleared with the hop's change set) nor a scheduler
+        // entry (its deferred enqueue is dropped with the hop).
+        var context = CreateTransitionExecutionContext();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        var armed = false;
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Schedule)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().Directives.DeferJobArmUntilFlushed(_ =>
+                {
+                    armed = true;
+                    return Task.CompletedTask;
+                });
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Finalize)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom"))));
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        armed.ShouldBeFalse();
+        await _hopCommitter.Received(1).DiscardAsync(Arg.Any<Instance>(), Arg.Any<InstanceTransition?>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default, default!, default);
+    }
+
+    [Fact]
+    public async Task AJobEnqueueThatFailsAfterTheFlush_DoesNotFaultTheWrittenHop()
+    {
+        var context = CreateTransitionExecutionContext();
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Schedule)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.Arg<TransitionExecutionContext>().Directives.DeferJobArmUntilFlushed(
+                    _ => throw new InvalidOperationException("scheduler down"));
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        var result = await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldNotBe(InstanceStatus.Faulted);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().DiscardAsync(default!, default, default);
     }
 
     #endregion
@@ -1792,7 +2136,7 @@ public class TransitionPipelineTests
             _mockBusyMarker, _mockContextFactory, _mockInstanceRepository, _mockInstanceJobRepository,
             _mockUowManager, _mockValidationService, new PipelineProfileResolver(),
             _mockStateNotificationScheduler, _mockAdmissionService, _mockStatusLock, _fileAdmission,
-            _clock, _mockLogger, carriedHeaderPolicy: policy);
+            _hopCommitter, _clock, _mockLogger, carriedHeaderPolicy: policy);
         var context = CreateTransitionExecutionContext(headers: new Dictionary<string, string?>
         {
             ["sub"] = "u1", ["Authorization"] = "Bearer x", ["X-Custom"] = "v"
@@ -1967,24 +2311,21 @@ public class TransitionPipelineTests
         // Assert
         result.IsSuccess.ShouldBeTrue();
         executionCount.ShouldBe(3);
-        await _mockInstanceRepository.Received(1)
-            .UpdateAsync(
-                Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)),
-                true,
-                Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task RunAsync_WhenAHopFaults_TheRunsOwnInstanceSaysFaulted_AndItsCommitWritesNoStatus()
+    public async Task RunAsync_WhenAHopFaults_TheRunCarriesTheFaultedReload()
     {
-        // vnext#1252: the fault is written on a reload in a unit of work of its own. The aggregate the run
-        // returns — the sync response is built from it — said Active for an updateData or a cancel, and its
-        // own commit could write that stale status over the fault. The persisted fault is mirrored onto it
-        // and its change-tracker baseline aligned.
+        // vnext#1252 / single-commit hop: the fault is written on a reload in a unit of work of its own. The aggregate the
+        // run held carries the failed hop's in-memory work and is discarded, so the run — the sync response is built from
+        // it — carries the faulted reload, as written. The discarded aggregate keeps none of the failed hop's events.
         var context = CreateTransitionExecutionContext();
         var workflowContext = CreateWorkflowExecutionContext(context);
+        var hopInstance = context.Instance;
         var reloaded = Instance.Create(context.InstanceId, context.WorkflowKey, "1.0.0");
-        var eventsBefore = context.Instance.GetDomainEvents().Count;
         SetupContextFactory(context);
         _mockInstanceRepository
             .FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>())
@@ -1995,16 +2336,68 @@ public class TransitionPipelineTests
         var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
 
         result.IsSuccess.ShouldBeTrue();
-        result.Value!.Instance.ShouldBeSameAs(context.Instance);
-        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
-        context.Instance.CompletedAt.ShouldBe(reloaded.CompletedAt);
-        context.Instance.HasActiveIncident.ShouldBeTrue();
-        context.Instance.GetDomainEvents().Count.ShouldBe(eventsBefore, "the fault's events belong to the reload alone");
-        Received.InOrder(() =>
-        {
-            _mockInstanceRepository.UpdateAsync(reloaded, true, Arg.Any<CancellationToken>());
-            _mockInstanceRepository.AcceptPersistedStatusAsync(context.Instance, Arg.Any<CancellationToken>());
-        });
+        result.Value!.Instance.ShouldBeSameAs(reloaded);
+        reloaded.Status.ShouldBe(InstanceStatus.Faulted);
+        reloaded.HasActiveIncident.ShouldBeTrue();
+        hopInstance.GetDomainEvents().ShouldBeEmpty();
+        await _hopCommitter.Received(1).DiscardAsync(hopInstance, Arg.Any<InstanceTransition?>(), Arg.Any<CancellationToken>());
+        await _mockInstanceRepository.DidNotReceiveWithAnyArgs().AcceptPersistedStatusAsync(default!, default);
+    }
+
+    /// <summary>
+    /// One failure, one incident: the incident a task step recorded on the failed hop (a boundary's verdict, an
+    /// unhandled task failure) is moved onto the reload the fault writes, and the fault adds no fallback of its own.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenTheFailedHopRecordedItsIncident_TheFaultWritesExactlyThatOne()
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        var reloaded = Instance.Create(context.InstanceId, context.WorkflowKey, "1.0.0");
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockInstanceRepository
+            .FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnExecute)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                call.ArgAt<TransitionExecutionContext>(0).Instance.AddIncident(InstanceIncidentFactory.Create(
+                    "state1", context.TransitionKey, "failing-task", "downstream refused", "500", "Task"));
+                return Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("500", "downstream refused")));
+            });
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        reloaded.Status.ShouldBe(InstanceStatus.Faulted);
+        reloaded.GetPendingIncidents().ShouldHaveSingleItem().Task.ShouldBe("failing-task");
+    }
+
+    /// <summary>
+    /// A failure that recorded nothing (a pipeline error with no task error behind it) gets the fallback pipeline
+    /// incident — exactly one.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenTheFailedHopRecordedNoIncident_TheFaultWritesOneFallback()
+    {
+        var context = CreateTransitionExecutionContext();
+        var reloaded = Instance.Create(context.InstanceId, context.WorkflowKey, "1.0.0");
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockInstanceRepository
+            .FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>())
+            .Returns(reloaded);
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnExecute)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Result<StepOutcome>.Fail(Error.Failure("pipeline.failed", "no task behind it")));
+
+        await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        var incident = reloaded.GetPendingIncidents().ShouldHaveSingleItem();
+        incident.ErrorCode.ShouldBe("pipeline.failed");
+        incident.ErrorLayer.ShouldBe("Pipeline");
     }
 
     private TransitionPipeline CreatePipelineWithCleanupDecider(ITerminalCleanupDecider decider) =>
@@ -2022,6 +2415,7 @@ public class TransitionPipelineTests
             _mockAdmissionService,
             _mockStatusLock,
             _fileAdmission,
+            _hopCommitter,
             _clock,
             _mockLogger,
             cleanupDecider: decider);
@@ -2146,10 +2540,9 @@ public class TransitionPipelineTests
 
         await _pipeline.RunAsync(workflowContext, cts.Token);
 
-        await _mockInstanceRepository.Received(1).UpdateAsync(
-            Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)),
-            true,
-            Arg.Is<CancellationToken>(t => !t.IsCancellationRequested));
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Is<CancellationToken>(t => !t.IsCancellationRequested));
     }
 
     [Fact]
@@ -2175,11 +2568,9 @@ public class TransitionPipelineTests
         var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
 
         // Assert: instance still faulted...
-        await _mockInstanceRepository.Received(1)
-            .UpdateAsync(
-                Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)),
-                true,
-                Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
         // ...but the failure is propagated to the caller (→ 409), not swallowed into a success.
         result.IsSuccess.ShouldBeFalse();
         result.Error.Code.ShouldBe(WorkflowErrorCodes.ResourceLockConflict);
@@ -2333,11 +2724,9 @@ public class TransitionPipelineTests
         // Assert
         result.IsSuccess.ShouldBeFalse();
         result.Error.Code.ShouldBe(WorkflowErrorCodes.ResourceLockConflict);
-        await _mockInstanceRepository.Received(1)
-            .UpdateAsync(
-                Arg.Is<Instance>(x => x.Status.Equals(InstanceStatus.Faulted)),
-                true,
-                Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
     }
 
     /// <summary>
@@ -2420,6 +2809,7 @@ public class TransitionPipelineTests
             _mockAdmissionService,
             _mockStatusLock,
             _fileAdmission,
+            _hopCommitter,
             _clock,
             _mockLogger,
             errorBoundaryResolver: new ErrorBoundaryResolver(Substitute.For<ILogger<ErrorBoundaryResolver>>()));
@@ -2535,6 +2925,245 @@ public class TransitionPipelineTests
 
     #endregion
 
+    #region Hop flush (single-commit hop)
+
+    /// <summary>
+    /// A hop is written by ONE flush. When it ends at a rest point, the guarded Busy→Active release runs
+    /// inside that flush (same transaction as the state), and the notification job — an external call — is
+    /// armed only after it committed.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_ASingleHop_IsWrittenByOneFlushThatCarriesTheBusyRelease()
+    {
+        var context = CreateTransitionExecutionContext();
+        context.Target = CreateStateWithNotification("approved");
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        context.Instance.Busy();
+        context.Directives.SetResolvedStatus(InstanceStatus.Active);
+
+        var insideFlush = false;
+        bool? releasedInsideFlush = null;
+        _hopCommitter
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .Returns(async call =>
+            {
+                insideFlush = true;
+                await call.Arg<Func<CancellationToken, Task>>()(CancellationToken.None);
+                insideFlush = false;
+            });
+        _mockInstanceRepository.TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                releasedInsideFlush = insideFlush;
+                return true;
+            });
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        await _hopCommitter.Received(1).CommitAtRestAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default!, default, default);
+        releasedInsideFlush.ShouldBe(true);
+        Received.InOrder(() =>
+        {
+            _hopCommitter.CommitAtRestAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+            _mockStateNotificationScheduler.ScheduleAsync(context, Arg.Any<CancellationToken>());
+        });
+    }
+
+    /// <summary>
+    /// The guard on the folded release: when the row is no longer Busy the CAS loses, the run's copy keeps
+    /// its status (so the flush has no status to write over the winner's) and no activation is claimed.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenTheFoldedBusyReleaseLosesItsGuard_TheFlushWritesNoStatusAndClaimsNoActivation()
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        context.Instance.Busy();
+        context.Directives.SetResolvedStatus(InstanceStatus.Active);
+        _mockInstanceRepository.TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>())
+            .Returns(false);
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        await _mockInstanceRepository.Received(1).TryReleaseBusyAsync(context.Instance, Arg.Any<CancellationToken>());
+        context.Instance.Status.ShouldBe(InstanceStatus.Busy);
+        context.Directives.Activation.ShouldBeNull();
+        await _hopCommitter.Received(1).CommitAtRestAsync(context.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// An inline automatic chain: every hop gets exactly one flush — the first before the next hop's context
+    /// is built on the same in-memory instance, the last at the rest point.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WithAutoChain_FlushesEveryHopOnceBeforeTheNextHopStarts()
+    {
+        var context1 = CreateTransitionExecutionContext();
+        var context2 = CreateTransitionExecutionContext("auto-transition");
+        context2.Instance = context1.Instance;
+        var workflowContext = CreateWorkflowExecutionContext(context1);
+        SetupContextFactory(context1);
+        _mockContextFactory.CreateFromPreloaded(Arg.Any<WorkflowExecutionContext>(),
+                Arg.Any<Definitions.Workflow>(), Arg.Any<Instance>())
+            .Returns(Result<TransitionExecutionContext>.Ok(context2));
+        SetupStepsToSucceed();
+        var autoCalls = 0;
+        _mockSteps.Single(s => s.Order == LifecycleOrder.Auto)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                if (++autoCalls == 1)
+                    call.ArgAt<TransitionExecutionContext>(0).Directives.RequestNextTransition(
+                        new NextTransitionRequest("auto-transition", "auto"));
+                return Task.FromResult(Result<StepOutcome>.Ok(StepOutcome.Continue()));
+            });
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        // The inline hop's flush says it continues inline: a history: none stage keeps its buffer there.
+        await _hopCommitter.Received(1).CommitAsync(
+            context1.Instance, context1.Workflow, true, Arg.Any<CancellationToken>());
+        await _hopCommitter.Received(1).CommitAtRestAsync(context1.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        Received.InOrder(() =>
+        {
+            _hopCommitter.CommitAsync(context1.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+            _mockContextFactory.CreateFromPreloaded(
+                Arg.Any<WorkflowExecutionContext>(), Arg.Any<Definitions.Workflow>(), context1.Instance);
+            _hopCommitter.CommitAtRestAsync(context1.Instance, Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        });
+    }
+
+    /// <summary>
+    /// Single-commit hop: a hop that fails is DISCARDED — nothing of it is flushed, its deferred events and the work it
+    /// queued for after the commit are dropped — and the fault reloads the instance at its last committed state.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenAStepFails_TheHopIsDiscardedBeforeTheFaultReloadsTheInstance()
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        var hopInstance = context.Instance;
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnEntry)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                var hop = call.ArgAt<TransitionExecutionContext>(0);
+                hop.Directives.DeferEvent(new BBT.Aether.Events.DomainEventEnvelope(
+                    Substitute.For<BBT.Aether.Events.IDistributedEvent>(), new BBT.Aether.Events.EventMetadata(typeof(object), "test.event", 1, "pubsub", "topic", "source")));
+                hop.Directives.EnqueuePostCommit(Substitute.For<IPostCommitJob>());
+                hop.Directives.RequestNextTransition(new NextTransitionRequest("next", "auto"));
+                return Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom")));
+            });
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default!, default, default);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default, default!, default);
+        context.Directives.HasDeferredEvents.ShouldBeFalse();
+        context.Directives.ConsumePostCommitJobs().ShouldBeEmpty();
+        context.Directives.NextTransition.ShouldBeNull();
+        Received.InOrder(() =>
+        {
+            _hopCommitter.DiscardAsync(hopInstance, Arg.Any<InstanceTransition?>(), Arg.Any<CancellationToken>());
+            _mockInstanceRepository.FindWithAllCorrelationsAndDataAsync(context.InstanceId, Arg.Any<CancellationToken>());
+        });
+    }
+
+    /// <summary>
+    /// The failed hop's record is handed to the discard, which gives it to the fault to write unfinished — the shape
+    /// retry looks for.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenAStepFails_TheFailedHopsRecordGoesToTheFault()
+    {
+        var context = CreateTransitionExecutionContext();
+        var record = InstanceTransition.Create(
+            Guid.NewGuid(), context.InstanceId, context.TransitionKey, "state1", TriggerType.Manual,
+            new JsonData("{}"), new JsonData("{}"));
+        context.Items[WellKnownItems.InstanceTransition] = record;
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockSteps.Single(s => s.Order == LifecycleOrder.OnEntry)
+            .ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(Result<StepOutcome>.Fail(Error.Failure("step.failed", "boom"))));
+
+        await _pipeline.RunAsync(CreateWorkflowExecutionContext(context), CancellationToken.None);
+
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Is<DiscardedHop>(d => ReferenceEquals(d.Record, record)), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// A flush that throws is a hop failure like a step that throws: the instance is faulted (never left
+    /// Busy with nothing written) and the settlement verdict that never committed is dropped.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenTheHopFlushFails_TheInstanceIsFaultedInsteadOfLeftBusy()
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        context.Instance.Busy();
+        context.Directives.SetResolvedStatus(InstanceStatus.Active);
+        _mockInstanceRepository.TryReleaseBusyAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        _hopCommitter
+            .CommitAtRestAsync(Arg.Any<Instance>(), Arg.Any<Definitions.Workflow>(), Arg.Any<BusyRelease?>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>())
+            .Returns(async call =>
+            {
+                await call.Arg<Func<CancellationToken, Task>>()(CancellationToken.None);
+                throw new InvalidOperationException("flush exploded");
+            });
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeTrue();
+        context.Instance.Status.ShouldBe(InstanceStatus.Faulted);
+        context.Directives.Activation.ShouldBeNull();
+        await _hopCommitter.Received(1).CommitFaultAsync(
+            Arg.Any<Instance>(), Arg.Any<DiscardedHop>(), Arg.Any<Definitions.Workflow>(),
+            Arg.Any<Func<CancellationToken, Task<Instance>>>(), Arg.Any<CancellationToken>());
+        await _mockStateNotificationScheduler.DidNotReceiveWithAnyArgs().ScheduleAsync(default!, default);
+    }
+
+    /// <summary>
+    /// A rejected hop (onConflict: reject) leaves the instance as it was: its change set is discarded, not
+    /// flushed.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_WhenTheHopIsRejected_NothingIsFlushed()
+    {
+        var context = CreateTransitionExecutionContext();
+        var workflowContext = CreateWorkflowExecutionContext(context);
+        SetupContextFactory(context);
+        SetupStepsToSucceed();
+        _mockSteps[0].ExecuteAsync(Arg.Any<TransitionExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(Result<StepOutcome>.Fail(
+                Error.Conflict(WorkflowErrorCodes.ResourceLockRejected, "Resource is already locked"))));
+
+        var result = await _pipeline.RunAsync(workflowContext, CancellationToken.None);
+
+        result.IsSuccess.ShouldBeFalse();
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAsync(default!, default!, default, default);
+        await _hopCommitter.DidNotReceiveWithAnyArgs().CommitAtRestAsync(default!, default!, default, default!, default);
+    }
+
+    #endregion
+
     #region Helper Methods
 
     private TransitionPipeline CreatePipelineWithContinuationStrategies(
@@ -2559,6 +3188,7 @@ public class TransitionPipelineTests
             _mockAdmissionService,
             _mockStatusLock,
             _fileAdmission,
+            _hopCommitter,
             _clock,
             _mockLogger);
     }
@@ -2864,6 +3494,65 @@ public class TransitionPipelineTests
             Transition = workflow.StartTransition,
             Instance = instance,
             Data = null,
+            TraceId = Guid.NewGuid().ToString("N"),
+            SpanId = Guid.NewGuid().ToString("N")[..16]
+        };
+    }
+
+    /// <summary>
+    /// A flow with a fan-in gate: <c>loop</c> (automatic <c>to-gate</c>), <c>gate</c> (automatic <c>go</c> → done),
+    /// <c>done</c> (no automatic transitions). The instance rests in <paramref name="currentState"/>.
+    /// </summary>
+    private TransitionExecutionContext CreateGateContext(string transitionKey, string currentState)
+    {
+        var json = """
+        {
+            "type": "F",
+            "labels": [],
+            "functions": [],
+            "features": [],
+            "states": [
+                { "key": "loop", "stateType": "Intermediate", "transitions": [
+                    { "key": "to-gate", "target": "gate", "triggerType": "Automatic", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [] } ] },
+                { "key": "gate", "stateType": "Intermediate", "transitions": [
+                    { "key": "go", "target": "done", "triggerType": "Automatic", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [] } ] },
+                { "key": "done", "stateType": "Intermediate", "transitions": [] }
+            ],
+            "sharedTransitions": [],
+            "extensions": [],
+            "startTransition": {"key": "start", "from": null, "target": "loop", "triggerType": "Manual", "versionStrategy": "Patch", "labels": [], "onExecutionTasks": [], "view": null}
+        }
+        """;
+        var options = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+        var workflow = System.Text.Json.JsonSerializer.Deserialize<Definitions.Workflow>(json, options)!;
+        workflow.SetReference(new Reference("gate-flow", "test-domain", "sys-flows", "1.0.0"));
+
+        var instanceId = Guid.NewGuid();
+        var instance = Instance.Create(instanceId, "gate-flow", "1.0.0");
+        var state = workflow.GetState(currentState).Value!;
+        instance.ChangeState(state);
+
+        return new TransitionExecutionContext
+        {
+            InstanceId = instanceId,
+            Domain = "test-domain",
+            WorkflowKey = "gate-flow",
+            TransitionKey = transitionKey,
+            Trigger = TriggerType.Manual,
+            Actor = ExecutionActor.User,
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            ExecutionChainId = Guid.NewGuid().ToString("N"),
+            RequestedAt = DateTimeOffset.UtcNow,
+            Workflow = workflow,
+            Current = state,
+            Transition = Transition.Create(transitionKey, currentState, WellKnownStateKeys.Self, TriggerType.Manual, "Patch"),
+            Instance = instance,
+            Data = null,
+            Headers = new Dictionary<string, string?>(),
             TraceId = Guid.NewGuid().ToString("N"),
             SpanId = Guid.NewGuid().ToString("N")[..16]
         };

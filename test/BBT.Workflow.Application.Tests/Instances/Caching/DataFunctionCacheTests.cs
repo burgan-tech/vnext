@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -56,7 +58,7 @@ public class DataFunctionCacheTests
 
     private static InstanceDataFingerprint CreateFingerprint() =>
         new(Guid.Parse("22222222-2222-2222-2222-222222222222"), "test-key",
-            "01JD2G4YV0EXAMPLEULID0000A", "1.0.0", "review", HasActiveSubFlow: false);
+            41L, "1.0.0", "review", HasActiveSubFlow: false);
 
     [Fact]
     public void Options_Defaults_AreEnabledWith60SecondDefaultTtl()
@@ -99,14 +101,14 @@ public class DataFunctionCacheTests
         var baseline = sut.ComputeEtag(input, fingerprint);
 
         sut.ComputeEtag(input, fingerprint with { Id = Guid.NewGuid() }).ShouldNotBe(baseline);
-        sut.ComputeEtag(input, fingerprint with { LatestDataEtag = "01JD2G4YV0OTHERULID000000" }).ShouldNotBe(baseline);
+        sut.ComputeEtag(input, fingerprint with { DataSequence = 42L }).ShouldNotBe(baseline);
         sut.ComputeEtag(input, fingerprint with { FlowVersion = "2.0.0" }).ShouldNotBe(baseline);
         sut.ComputeEtag(input, fingerprint with { EffectiveState = "approved" }).ShouldNotBe(baseline);
     }
 
     /// <summary>
     /// The case the state component exists for: a transition that writes no instance data. The data
-    /// row is untouched, so <c>LatestDataEtag</c> is identical and every other component is equal —
+    /// row is untouched, so <c>DataSequence</c> is identical and every other component is equal —
     /// only the state moved. Without it in the material the two reads share an ETag and the second
     /// is answered 304, handing the caller the previous state's enrichment (observed in the field as
     /// a client replaying the previous state's nextTransition and being rejected).
@@ -120,7 +122,7 @@ public class DataFunctionCacheTests
         var afterHop = beforeHop with { EffectiveState = "approved" };
 
         // Same instance, same data row, same flow version, same caller — only the state differs.
-        afterHop.LatestDataEtag.ShouldBe(beforeHop.LatestDataEtag);
+        afterHop.DataSequence.ShouldBe(beforeHop.DataSequence);
 
         sut.ComputeEtag(input, afterHop).ShouldNotBe(sut.ComputeEtag(input, beforeHop));
     }
@@ -155,7 +157,7 @@ public class DataFunctionCacheTests
         var baseline = sut.ComputeDataEtag(input, fingerprint);
 
         sut.ComputeDataEtag(input, fingerprint with { Id = Guid.NewGuid() }).ShouldNotBe(baseline);
-        sut.ComputeDataEtag(input, fingerprint with { LatestDataEtag = "01JD2G4YV0OTHERULID000000" }).ShouldNotBe(baseline);
+        sut.ComputeDataEtag(input, fingerprint with { DataSequence = 42L }).ShouldNotBe(baseline);
         sut.ComputeDataEtag(input, fingerprint with { FlowVersion = "2.0.0" }).ShouldNotBe(baseline);
         sut.ComputeDataEtag(CreateInput(roles: ["admin"]), fingerprint).ShouldNotBe(baseline);
     }
@@ -333,7 +335,7 @@ public class DataFunctionCacheTests
         var fingerprint = CreateFingerprint();
         var v2 = sut.ComputeEtag(input, fingerprint);
         var callerHash = sut.BuildKey(input).Split(':')[^1];
-        var v1Material = string.Join('|', fingerprint.Id, fingerprint.LatestDataEtag, fingerprint.FlowVersion, callerHash);
+        var v1Material = string.Join('|', fingerprint.Id, fingerprint.DataSequence, fingerprint.FlowVersion, callerHash);
         var v1 = Convert.ToHexStringLower(
             System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(v1Material)))[..32];
 
@@ -351,5 +353,184 @@ public class DataFunctionCacheTests
         off.BuildKey(input).ShouldNotBe(on.BuildKey(input));
         off.ComputeEtag(input, fingerprint).ShouldNotBe(on.ComputeEtag(input, fingerprint));
         off.BuildKey(input).ShouldStartWith("data-fn:v4-nomask:");
+    }
+
+    // ── Instance GET ETag ────────────────────────────────────────────────────
+
+    private static GetInstanceInput CreateGetInput(string[]? extensions = null, string? language = null) => new()
+    {
+        Domain = TestDomain,
+        Workflow = TestWorkflow,
+        Instance = TestInstance,
+        Extensions = extensions,
+        Headers = language is null ? null : new Dictionary<string, string?> { ["Accept-Language"] = language }
+    };
+
+    private static InstanceGetFingerprint CreateGetFingerprint()
+    {
+        var instance = Instance.Create(Guid.Parse("8e5c3b02-4c1e-4a55-9e0b-0b8b3b1f6a11"), TestWorkflow, "1.0.0", "key-1");
+        instance.CreatedAt = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        return InstanceGetFingerprint.FromInstance(instance) with { DataSequence = 7 };
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_IsDeterministic_AndRolesOrderInsensitive()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+
+        var etag = sut.ComputeInstanceEtag(CreateGetInput(), ["b", "a"], fingerprint);
+
+        etag.Length.ShouldBe(32);
+        sut.ComputeInstanceEtag(CreateGetInput(), ["a", "b"], fingerprint with { Tags = [.. fingerprint.Tags] }).ShouldBe(etag);
+    }
+
+    /// <summary>
+    /// Where each field of the instance GET body comes from, as far as its 304 is concerned: the
+    /// <see cref="InstanceGetFingerprint"/> members whose change moves the latest-read ETag, or the reason the field needs
+    /// none. A body field added without an entry here fails
+    /// <see cref="InstanceGet_EveryBodyField_IsCoveredByAnEtagTerm_OrANamedExemption"/>: the 304 fast path never builds the
+    /// body, so a field the ETag does not cover would be served stale behind it.
+    /// </summary>
+    private static readonly Dictionary<string, (string[] Members, string? Exemption)> InstanceGetBodySources = new()
+    {
+        ["Id"] = (["Id"], null),
+        ["Key"] = (["Key"], null),
+        ["Flow"] = (["Flow"], null),
+        ["Domain"] = ([], "the request's domain, itself in the ETag material"),
+        ["FlowVersion"] = (["FlowVersion"], null),
+        ["ETag"] = ([], "the ETag itself"),
+        ["EntityEtag"] = (["DataSequence"], null), // the head row's ETag: a new head row moves DataSequence
+        ["Tags"] = (["Tags"], null),
+        // The head row's data, exposed for the flow version's schema; roles and the masking switch are in the material.
+        ["Attributes"] = (["DataSequence", "FlowVersion"], null),
+        ["Extensions"] = ([], "accepted staleness: extension output is not tracked, only the requested list (caller scope)"),
+        ["Metadata.CurrentState"] = (["CurrentState"], null),
+        ["Metadata.EffectiveState"] = (["EffectiveState"], null),
+        ["Metadata.Status"] = (["Status"], null),
+        ["Metadata.EffectiveStatus"] = (["Status", "EffectiveStatus"], null), // Instance.GetEffectiveStatus
+        ["Metadata.Type"] = (["Type"], null),
+        ["Metadata.EffectiveStateType"] = (["EffectiveStateType"], null),
+        ["Metadata.EffectiveStateSubType"] = (["EffectiveStateSubType"], null),
+        ["Metadata.CurrentStateType"] = (["CurrentStateType"], null),
+        ["Metadata.CurrentStateSubType"] = (["CurrentStateSubType"], null),
+        ["Metadata.Stage"] = (["Stage"], null),
+        ["Metadata.CompletedAt"] = (["CompletedAt"], null),
+        ["Metadata.Duration"] = (["Duration"], null),
+        ["Metadata.CreatedAt"] = (["CreatedAt"], null),
+        ["Metadata.ModifiedAt"] = (["ModifiedAt"], null),
+        ["Metadata.CreatedBy"] = (["CreatedBy"], null),
+        ["Metadata.CreatedByBehalfOf"] = (["CreatedByBehalfOf"], null),
+        ["Metadata.ModifiedBy"] = (["ModifiedBy"], null),
+        ["Metadata.ModifiedByBehalfOf"] = (["ModifiedByBehalfOf"], null),
+        ["Metadata.Incident.HasActiveIncident"] = (["HasActiveIncident"], null),
+        ["Metadata.Incident.Active.Href"] = (["HasActiveIncident", "Id"], null), // plus the route's domain and workflow
+        ["Metadata.Incident.History.Href"] = (["Id"], null)
+    };
+
+    [Fact]
+    public void InstanceGet_EveryBodyField_IsCoveredByAnEtagTerm_OrANamedExemption()
+    {
+        var bodyFields = new List<string>();
+        CollectLeafFields(typeof(GetInstanceOutput), prefix: null, bodyFields);
+
+        bodyFields.ShouldBe(InstanceGetBodySources.Keys, ignoreOrder: true,
+            "every GetInstanceOutput field needs an InstanceGetBodySources entry (an ETag term or a named exemption)");
+
+        var fingerprintMembers = typeof(InstanceGetFingerprint).GetProperties().Select(p => p.Name)
+            .Where(name => name != "EqualityContract").ToHashSet();
+        var referenced = InstanceGetBodySources.Values.SelectMany(source => source.Members).ToHashSet();
+        referenced.ShouldBeSubsetOf(fingerprintMembers);
+        fingerprintMembers.ShouldBeSubsetOf(referenced, "a fingerprint member no body field reads is dead material");
+        InstanceGetBodySources.Values.ShouldAllBe(source => source.Members.Length > 0 || source.Exemption != null);
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_ChangesWithEveryFingerprintMember()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+        var input = CreateGetInput();
+        var baseline = sut.ComputeInstanceEtag(input, ["maker"], fingerprint);
+        var constructor = typeof(InstanceGetFingerprint).GetConstructors().MaxBy(c => c.GetParameters().Length)!;
+        var parameters = constructor.GetParameters();
+
+        foreach (var changed in parameters)
+        {
+            var arguments = parameters
+                .Select(p => typeof(InstanceGetFingerprint).GetProperty(p.Name!)!.GetValue(fingerprint))
+                .ToArray();
+            arguments[changed.Position] = Different(changed.ParameterType, arguments[changed.Position]);
+            var variant = (InstanceGetFingerprint)constructor.Invoke(arguments);
+
+            sut.ComputeInstanceEtag(input, ["maker"], variant).ShouldNotBe(baseline, changed.Name);
+        }
+
+        sut.ComputeInstanceEtag(input, ["maker"], fingerprint with { DataSequence = null }).ShouldNotBe(baseline);
+    }
+
+    private static void CollectLeafFields(Type type, string? prefix, List<string> fields)
+    {
+        foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            var path = prefix is null ? property.Name : $"{prefix}.{property.Name}";
+            var propertyType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+            var isComposite = propertyType.IsClass
+                && propertyType != typeof(string)
+                && propertyType != typeof(InstanceStatus)
+                && propertyType != typeof(InstanceType)
+                && !typeof(System.Collections.IEnumerable).IsAssignableFrom(propertyType)
+                && propertyType.Namespace?.StartsWith("BBT.Workflow", StringComparison.Ordinal) == true;
+
+            if (isComposite)
+                CollectLeafFields(propertyType, path, fields);
+            else
+                fields.Add(path);
+        }
+    }
+
+    /// <summary>A value of <paramref name="type"/> unequal to <paramref name="value"/>; a new member type must be added.</summary>
+    private static object? Different(Type type, object? value)
+    {
+        var underlying = Nullable.GetUnderlyingType(type) ?? type;
+        return underlying switch
+        {
+            _ when underlying == typeof(string) => (value as string ?? string.Empty) + "x",
+            _ when underlying == typeof(Guid) => Guid.NewGuid(),
+            _ when underlying == typeof(bool) => !(bool)value!,
+            _ when underlying == typeof(long) => ((long?)value ?? 0) + 1,
+            _ when underlying == typeof(DateTime) => ((DateTime?)value ?? new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)).AddTicks(1),
+            _ when underlying == typeof(TimeSpan) => ((TimeSpan?)value ?? TimeSpan.Zero) + TimeSpan.FromTicks(1),
+            _ when underlying == typeof(IReadOnlyList<string>) => new List<string>((IReadOnlyList<string>)value!) { "x" },
+            _ when underlying == typeof(InstanceStatus) => Equals(value, InstanceStatus.Busy) ? InstanceStatus.Active : InstanceStatus.Busy,
+            _ when underlying == typeof(InstanceType) => Equals(value, InstanceType.Root) ? InstanceType.SubFlow : InstanceType.Root,
+            _ when underlying.IsEnum => Enum.GetValues(underlying).Cast<object>().First(candidate => !candidate.Equals(value)),
+            _ => throw new NotSupportedException($"Add a different value for fingerprint member type {type}.")
+        };
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_ChangesWithTheCallerScope_AndTheMaskingSwitch()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+        var baseline = sut.ComputeInstanceEtag(CreateGetInput(), ["maker"], fingerprint);
+
+        sut.ComputeInstanceEtag(CreateGetInput(), ["checker"], fingerprint).ShouldNotBe(baseline);
+        sut.ComputeInstanceEtag(CreateGetInput(extensions: ["ext-a"]), ["maker"], fingerprint).ShouldNotBe(baseline);
+        sut.ComputeInstanceEtag(CreateGetInput(language: "tr-TR"), ["maker"], fingerprint).ShouldNotBe(baseline);
+        CreateSut(maskingEnabled: false).ComputeInstanceEtag(CreateGetInput(), ["maker"], fingerprint).ShouldNotBe(baseline);
+    }
+
+    [Fact]
+    public void ComputeInstanceEtag_DoesNotLetAFreeTextTermShiftIntoTheNext()
+    {
+        var sut = CreateSut();
+        var fingerprint = CreateGetFingerprint();
+
+        sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { CreatedBy = "a|b", CreatedByBehalfOf = "c" })
+            .ShouldNotBe(sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { CreatedBy = "a", CreatedByBehalfOf = "b|c" }));
+        sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { Tags = ["a,b"] })
+            .ShouldNotBe(sut.ComputeInstanceEtag(CreateGetInput(), null, fingerprint with { Tags = ["a", "b"] }));
     }
 }

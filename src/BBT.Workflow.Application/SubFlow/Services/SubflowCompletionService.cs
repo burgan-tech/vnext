@@ -17,6 +17,8 @@ using BBT.Workflow.Execution.Services;
 using BBT.Workflow.Shared;
 using BBT.Workflow.SubFlow.Headers;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowCompletionService" />
@@ -33,6 +35,7 @@ public sealed class SubflowCompletionService(
     ISubItemTerminalGuard terminalGuard,
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowCompletionService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null,
@@ -113,6 +116,22 @@ public sealed class SubflowCompletionService(
                 // design (DurablePostCommit hook + Inbox worker), so the common case is a duplicate
                 // whose work is already persisted. Answering it from a read-only snapshot keeps it
                 // off the distributed lock entirely; only genuinely-open deliveries contend.
+                // A SubProcess child the parent's running hop is starting in this process: the hop has no correlation
+                // row yet, so the terminal is stored for it and the hop's flush writes the correlation closed.
+                if (await RunningHopChildTerminal.TryStoreAsync(
+                        logger,
+                        completedInput.InstanceId,
+                        completedInput.SubInstanceId,
+                        new HopChildTerminal(
+                            SubItemTerminalOutcome.Completed, completedInput.CompletedState, completedInput.CompletedAt),
+                        cancellationToken))
+                {
+                    activity?.SetTag("vnext.subflow.type", "subprocess");
+                    activity?.SetTag("vnext.subflow.result", "stored_in_running_hop");
+                    SubFlowActivityHelper.SetSuccess(activity);
+                    return;
+                }
+
                 var probeResult = await terminalGuard.ProbeWithSnapshotAsync(
                     completedInput.InstanceId,
                     completedInput.SubInstanceId,
@@ -220,6 +239,8 @@ public sealed class SubflowCompletionService(
                     var correlation = parentInstance.FindCorrelationBySubInstanceId(completedInput.SubInstanceId);
                     if (correlation == null)
                     {
+                        await pendingCorrelations.ThrowIfPendingAsync(
+                            logger, completedInput.InstanceId, completedInput.SubInstanceId, "completed", cancellationToken);
                         logger.SubFlowCorrelationNotFound(completedInput.SubInstanceId);
                         activity?.SetTag("vnext.subflow.result", "correlation_not_found");
                         await correlationUow.CommitAsync(cancellationToken);

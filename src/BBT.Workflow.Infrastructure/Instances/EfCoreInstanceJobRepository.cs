@@ -54,7 +54,16 @@ public sealed class EfCoreInstanceJobRepository(
     public async Task<bool> AnyActiveExceptAsync(Guid instanceId, string? exceptJobName,
         CancellationToken cancellationToken = default)
     {
-        var query = (await GetDbSetAsync())
+        var dbSet = await GetDbSetAsync();
+
+        // A job the running hop armed is staged on its change set and written by the hop's flush: a decision taken
+        // inside that hop (a Finish state that armed a timer) must count it although the database has no row yet.
+        if (dbSet.Local.Any(p => p.InstanceId == instanceId && p.IsActive && p.JobName != exceptJobName))
+        {
+            return true;
+        }
+
+        var query = dbSet
             .AsNoTracking()
             .Where(p => p.InstanceId == instanceId && p.IsActive == true);
 

@@ -133,6 +133,7 @@ public sealed class TaskInvocationDiRegistrationTests
         services.AddScoped<IInstanceIdResolver, BBT.Workflow.Gateway.LocalInstanceIdResolver>();
         services.AddSingleton(Substitute.For<IGuidGenerator>());
         services.AddScoped(_ => Substitute.For<IDomainDiscoveryResolver>());
+        services.AddScoped(_ => Substitute.For<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore>());
         // Aether multi-schema scope, read by CacheKeyEvaluator (registered by AddTaskHandlers).
         services.AddScoped(_ => Substitute.For<ICurrentSchema>());
 

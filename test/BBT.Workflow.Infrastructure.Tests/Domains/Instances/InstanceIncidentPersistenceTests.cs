@@ -397,9 +397,9 @@ public sealed class InstanceIncidentPersistenceTests : IAsyncLifetime
     [Fact]
     public async Task AStaleCopyOfAFaultedInstance_WritesItsOldStatusOverTheFault()
     {
-        // The hazard the next test removes (vnext#1252): the pipeline's copy carries a status change the
-        // fault did not see; the fault is written on a reload in another unit of work; the copy's own
-        // commit then writes its status back over the fault.
+        // The hazard the hop discard removes (vnext#1252; HopCommitterTests.A_discarded_hop_leaves_its_unit_of_work_nothing_to_write):
+        // the pipeline's copy carries a status change the fault did not see; the fault is written on a reload in another
+        // unit of work; the copy's own commit then writes its status back over the fault.
         var instance = await SeedActiveAsync("stale-copy-control");
         await using var pipeline = CreateContext();
         var copy = await pipeline.Instances.FirstAsync(i => i.Id == instance.Id);
@@ -409,28 +409,6 @@ public sealed class InstanceIncidentPersistenceTests : IAsyncLifetime
         await pipeline.SaveChangesAsync();
 
         (await ReadAsync(instance.Id)).Status.ShouldBe(InstanceStatus.Busy);
-    }
-
-    [Fact]
-    public async Task MirroringThePersistedFault_LeavesTheCopyNothingToWrite()
-    {
-        var instance = await SeedActiveAsync("stale-copy-mirrored");
-        await using var pipeline = CreateContext();
-        var copy = await pipeline.Instances.FirstAsync(i => i.Id == instance.Id);
-        copy.Busy();
-
-        var faulted = await FaultInAnotherUnitOfWorkAsync(instance.Id);
-        copy.MirrorPersistedFault(faulted);
-        await CreateRepository(pipeline).AcceptPersistedStatusAsync(copy);
-
-        copy.Status.ShouldBe(InstanceStatus.Faulted);
-        copy.HasActiveIncident.ShouldBeTrue();
-        pipeline.Entry(copy).State.ShouldBe(EntityState.Unchanged);
-        await pipeline.SaveChangesAsync();
-        var row = await ReadAsync(instance.Id);
-        row.Status.ShouldBe(InstanceStatus.Faulted);
-        row.CompletedAt.ShouldNotBeNull();
-        row.HasActiveIncident.ShouldBeTrue();
     }
 
     [Fact]

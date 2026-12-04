@@ -46,6 +46,7 @@ public sealed class SubflowFaultServiceTests
     private readonly Mock<ITransitionLockScope> _lockScope = new();
     private readonly Mock<IDistributedEventBus> _eventBus = new();
     private readonly Mock<ILogger<SubflowFaultService>> _logger = new();
+    private readonly Mock<BBT.Workflow.SubFlow.PendingCorrelation.IPendingSubItemCorrelationStore> _pendingCorrelations = new();
 
     public SubflowFaultServiceTests()
     {
@@ -107,6 +108,34 @@ public sealed class SubflowFaultServiceTests
             It.IsAny<LockAcquireWait>(),
             It.IsAny<CancellationToken>()), Times.Once);
         _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FaultAsync_WhenTheCorrelationIsMissing_RedeliversOnlyWhileThePendingRecordExists(bool pending)
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0", "parent-key");
+        var input = CreateInput(parent.Id, Guid.NewGuid(), CreateJsonElement("{}"));
+        _instanceRepository
+            .Setup(x => x.FindWithAllCorrelationsAndDataAsync(parent.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(parent);
+        _pendingCorrelations
+            .Setup(x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(pending);
+
+        if (pending)
+        {
+            (await Should.ThrowAsync<SubItemCorrelationPendingException>(() => CreateService().FaultAsync(input)))
+                .Code.ShouldBe(WorkflowErrorCodes.SubItemCorrelationPending);
+        }
+        else
+        {
+            await CreateService().FaultAsync(input);
+        }
+
+        _pendingCorrelations.Verify(
+            x => x.IsPendingAsync(parent.Id, input.SubInstanceId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -915,6 +944,46 @@ public sealed class SubflowFaultServiceTests
         await decider.DidNotReceiveWithAnyArgs().DecideAsync(default!, default!, default, default);
     }
 
+    [Fact]
+    public async Task FaultAsync_ChildTheRunningHopIsStarting_IsStoredOnTheHop_AndTouchesNoDatabase()
+    {
+        var parent = Instance.Create(Guid.NewGuid(), "parent-flow", "1.0.0", "parent-key");
+        var subInstanceId = Guid.NewGuid();
+        var input = CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}"));
+
+        using (HopDataView.Enter(parent))
+        {
+            HopDataView.ExpectChild(parent.Id, subInstanceId).ShouldBeTrue();
+
+            await CreateService().FaultAsync(input);
+
+            HopDataView.TakeExpectedChild(parent.Id, subInstanceId)
+                .ShouldBe(new HopChildTerminal(SubItemTerminalOutcome.Faulted, "child-task", input.FaultedAt));
+        }
+
+        _terminalGuard.VerifyNoOtherCalls();
+        _lockScopeFactory.VerifyNoOtherCalls();
+        _instanceRepository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task FaultAsync_ParentMidAnotherHop_WithTheCorrelationLoadedFromTheDatabase_TakesTheDatabasePath()
+    {
+        var parent = CreateParentInstance(out var subInstanceId, SubFlowType.SubProcess);
+        _terminalGuard
+            .Setup(x => x.ProbeAsync(parent.Id, subInstanceId, SubItemTerminalOutcome.Faulted, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SubItemTerminalProbe.AlreadySettled);
+
+        using (HopDataView.Enter(parent))
+        {
+            await CreateService().FaultAsync(CreateInput(parent.Id, subInstanceId, CreateJsonElement("{}")));
+        }
+
+        _terminalGuard.Verify(x => x.ProbeAsync(
+            parent.Id, subInstanceId, SubItemTerminalOutcome.Faulted, It.IsAny<CancellationToken>()), Times.Once);
+        parent.FindCorrelationBySubInstanceId(subInstanceId)!.IsCompleted.ShouldBeFalse();
+    }
+
     private SubflowFaultService CreateService(
         ICarriedHeaderPolicy? policy = null, ITerminalCleanupDecider? cleanupDecider = null)
     {
@@ -933,6 +1002,7 @@ public sealed class SubflowFaultServiceTests
             _terminalGuard.Object,
             _eventBus.Object,
             Options.Create(new WorkflowExecutionOptions()),
+            _pendingCorrelations.Object,
             _logger.Object,
             carriedHeaderPolicy: policy,
             cleanupDecider: cleanupDecider);

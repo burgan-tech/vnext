@@ -48,7 +48,7 @@ public sealed class SubflowStarterDeclarativeInputTests
         _parent = Instance.Create(Guid.NewGuid(), _workflow.Key, _workflow.Version, "parent-key");
         var row = new InstanceData(Guid.NewGuid(), _parent.Id, "1.0.0",
             new JsonData("""{"customer":{"id":7},"labels":["vip","tr"]}"""), true);
-        typeof(InstanceData).GetProperty(nameof(InstanceData.VersionNo))!.SetValue(row, 1L);
+        typeof(InstanceData).GetProperty(nameof(InstanceData.Sequence))!.SetValue(row, 1L);
         _parent.AcceptPersistedData(row);
 
         _gateway.StartSubAsync(Arg.Do<StartInstanceInput>(i => _captured = i), Arg.Any<CancellationToken>())

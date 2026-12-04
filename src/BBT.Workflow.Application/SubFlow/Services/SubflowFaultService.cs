@@ -17,6 +17,8 @@ using BBT.Workflow.SubFlow.Headers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowFaultService" />
@@ -33,6 +35,7 @@ public sealed class SubflowFaultService(
     ISubItemTerminalGuard terminalGuard,
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowFaultService> logger,
     ISubItemEventDataResolver? subItemDataResolver = null,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null,
@@ -99,6 +102,19 @@ public sealed class SubflowFaultService(
                 // Sync/async safe: distinct from every instance-status lock key (no self-deadlock).
                 var lockKey = $"vnext:{input.Domain}:{input.Flow}:{input.InstanceId}:sub:{input.SubInstanceId:N}";
 
+                // A SubProcess child the parent's running hop is starting in this process — see SubflowCompletionService.
+                if (await RunningHopChildTerminal.TryStoreAsync(
+                        logger,
+                        input.InstanceId,
+                        input.SubInstanceId,
+                        new HopChildTerminal(SubItemTerminalOutcome.Faulted, input.FaultedState, input.FaultedAt),
+                        cancellationToken))
+                {
+                    activity?.SetTag("vnext.subflow.result", "stored_in_running_hop");
+                    SubFlowActivityHelper.SetSuccess(activity);
+                    return;
+                }
+
                 // Lock-free duplicate short-circuit — see SubflowCompletionService for the rationale.
                 var probe = await terminalGuard.ProbeAsync(
                     input.InstanceId,
@@ -164,6 +180,8 @@ public sealed class SubflowFaultService(
                     correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
                     if (correlation == null)
                     {
+                        await pendingCorrelations.ThrowIfPendingAsync(
+                            logger, input.InstanceId, input.SubInstanceId, "faulted", cancellationToken);
                         logger.SubFlowCorrelationNotFound(input.SubInstanceId);
                         activity?.SetTag("vnext.subflow.result", "correlation_not_found");
                         await uow.CommitAsync(cancellationToken);

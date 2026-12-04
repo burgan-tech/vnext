@@ -34,20 +34,13 @@ public interface ITaskCoordinatorExtended : ITaskCoordinator
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Coordinates a collection of tasks with bypass support for retry scenarios.
-    /// Skips tasks that have already completed successfully during a previous attempt.
+    /// Coordinates a collection of tasks like the overload above, with a per-task options override.
     /// </summary>
     /// <param name="onExecuteTasks">Collection of tasks to be coordinated.</param>
     /// <param name="instanceTransitionId">The instance transition context. Can be null for extension tasks.</param>
     /// <param name="taskTrigger">The trigger type that initiated the task execution.</param>
+    /// <param name="origin">The component that initiated task execution.</param>
     /// <param name="context">The script execution context containing instance data and task responses.</param>
-    /// <param name="completedTaskIds">Collection of task IDs to skip (already completed).</param>
-    /// <param name="skipJournalProbe">
-    /// True when the transition record was freshly inserted by this pipeline run
-    /// (<c>CreateTransitionRecordStep</c>'s <c>TransitionRecordCreatedFresh</c> item): no
-    /// <c>InstanceTask</c> journal row can exist for its id, so the engine skips the per-task
-    /// idempotency probe. MUST stay false on retries, where the probe reuses previous rows.
-    /// </param>
     /// <param name="optionsRefiner">
     /// Optional per-task override applied AFTER the built-in duplicate-task-key
     /// <see cref="TaskEngineExecutionOptions.JournalTaskKey"/> disambiguation, so the two compose
@@ -55,7 +48,7 @@ public interface ITaskCoordinatorExtended : ITaskCoordinator
     /// <see cref="TaskEngineExecutionOptions.ResponseVariableKey"/> — or any other option — on top
     /// of what this call would otherwise resolve, without having to duplicate the grouping/ordering
     /// logic itself. Receives the task definition and the options resolved for it so far, and
-    /// returns the options to actually use for that task.
+    /// returns the options to actually use for that task. Null applies no override.
     /// </param>
     /// <param name="cancellationToken">Cancellation token for async operation control.</param>
     /// <returns>A Result containing detailed execution information including task errors.</returns>
@@ -65,8 +58,6 @@ public interface ITaskCoordinatorExtended : ITaskCoordinator
         TaskTrigger taskTrigger,
         TaskExecutionOrigin origin,
         ScriptContext context,
-        IEnumerable<string> completedTaskIds,
-        bool skipJournalProbe = false,
-        Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>? optionsRefiner = null,
+        Func<OnExecuteTask, TaskEngineExecutionOptions, TaskEngineExecutionOptions>? optionsRefiner,
         CancellationToken cancellationToken = default);
 }

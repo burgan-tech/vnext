@@ -48,9 +48,17 @@ Busy at the accept, and why `updateData` takes no lock at all.
   concurrency 10). Before the takeover, `TransitionPipeline` now runs one set-based UPDATE on
   `Instances.ContinuationClaimedAt` (`Status='B' AND CurrentState=@state AND` no claim younger than
   `InstanceContinuationClaim.DefaultTtl`, 60 s). The winner runs the chain and clears the claim in a
-  `finally` when the chain ends; a loser drops its continuation and logs `10182`. `ChangeStateStep`
-  persists the new state at once, so a continuation that arrives after the chain moved on fails the
-  `CurrentState` check instead of waiting out the TTL. A crashed owner's claim simply expires. A reserve
+  `finally` when the chain ends; a loser drops its continuation and logs `10182`. A continuation that
+  arrives after the chain's hop flushed its new state fails the `CurrentState` check instead of waiting out
+  the TTL. When it failed because the chain moved the instance into ANOTHER gate, that gate is rechecked after
+  the commit — see the next bullet.
+- **A parked gate is rechecked after the commit that may have missed it.** The chain that parks a gate
+  evaluated its rule on the data it held; an updateData evaluated the state it loaded. Whichever of the two
+  commits second asks `TransitionRunner` for a recheck (`ParkedGateRecheck`): one data-ETag read for the
+  parking chain, nothing extra for the updateData (its row-lock statement already returns the committed
+  `CurrentState`). A satisfied gate is claimed with the same `ContinuationClaimedAt` claim and taken over, and
+  runs as the next runner stage holding the claim. Full mechanism:
+  [pipeline § Parked gate recheck](../architecture/workflow-execution-pipeline.md#parked-gate-recheck). A crashed owner's claim simply expires. A reserve
   from Active needs no claim (`ReserveAsync` already serializes it), and the claim deliberately does not
   stamp `ModifiedAt` — it is bookkeeping, the chain's own writes stamp it.
 - There is **no duplicate transition-record guard** downstream. Duplicate *requests* are stopped

@@ -83,10 +83,11 @@ public sealed class WorkflowExecutionContext
     public bool InitialDataPersisted { get; set; }
 
     /// <summary>
-    /// The instance this request has just created and committed, handed to its own sync start hop so
-    /// the hop does not read the row back. The context factory attaches it Unchanged to the hop's unit
-    /// of work (<c>IInstanceRepository.TryAttachCreatedAsync</c>) and clears this field, so it is used
-    /// once; when it cannot be attached the hop loads the row as before.
+    /// The instance this request has just created and committed, handed to its own start — the sync start
+    /// hop, or the async start's accept — so it does not read the row back. The context factory attaches it
+    /// Unchanged to the unit of work (<c>IInstanceRepository.TryAttachHandedOverAsync</c>) and clears this field,
+    /// so it is used once; when it cannot be attached the row is loaded as before. An async accept that
+    /// receives it also skips the duplicate-job probe: no job can exist for an instance this request created.
     /// <para>
     /// Set only by the start path, and only where nothing outside the mapped columns differs between
     /// the created and a loaded instance: not for a <c>history: none</c> flow (its creation leaves the
@@ -97,6 +98,18 @@ public sealed class WorkflowExecutionContext
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public Instances.Instance? CreatedInstance { get; set; }
+
+    /// <summary>
+    /// The instance a transition request's intake read no-tracking (<c>IInstanceRepository.LoadForIntakeAsync</c>),
+    /// handed to the execution entry — the sync pipeline's context, or the async accept's — so it does not read the
+    /// row a second time. The context factory attaches it Unchanged (<c>IInstanceRepository.TryAttachHandedOverAsync</c>)
+    /// and clears this field, so it is used once; a terminal instance, or one that cannot be attached, is loaded as
+    /// before. Unlike <see cref="CreatedInstance"/> it does not prove that no job exists: the async accept keeps its
+    /// duplicate-job probe. Transport-only like <see cref="CreatedInstance"/>: never serialized, never mapped into
+    /// <c>TransitionJobPayload</c>, never copied onto a continuation hop.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Instances.Instance? IntakeInstance { get; set; }
 
     /// <summary>
     /// The payload was produced by the runtime itself (subflow input mapping, trigger task), not by a
@@ -220,6 +233,12 @@ public sealed class WorkflowExecutionContext
     /// Busy. Propagated across inline continuation hops.
     /// </summary>
     public bool OwnsStatus { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether this execution starts holding the instance's continuation claim (set by
+    /// <c>IParkedGateRecheck</c> for the gate winner it hands over). Server-only.
+    /// </summary>
+    public bool HoldsContinuationClaim { get; set; }
 
     /// <summary>Gets or sets typed terminal-cascade context for this execution.</summary>
     public TerminationContext? Termination { get; set; }

@@ -41,7 +41,7 @@ public sealed class TransitionContextFactoryCreatedInstanceTests
     [Fact]
     public async Task The_created_instance_is_attached_and_the_row_is_not_read()
     {
-        _repository.TryAttachCreatedAsync(_created, Arg.Any<CancellationToken>()).Returns(true);
+        _repository.TryAttachHandedOverAsync(_created, Arg.Any<CancellationToken>()).Returns(true);
         var input = Input(_created.Id, created: _created);
 
         var context = (await _factory.CreateAsync(input, CancellationToken.None)).Value!;
@@ -55,21 +55,21 @@ public sealed class TransitionContextFactoryCreatedInstanceTests
     [Fact]
     public async Task The_carrier_is_used_once()
     {
-        _repository.TryAttachCreatedAsync(_created, Arg.Any<CancellationToken>()).Returns(true);
+        _repository.TryAttachHandedOverAsync(_created, Arg.Any<CancellationToken>()).Returns(true);
         var input = Input(_created.Id, created: _created);
 
         await _factory.CreateAsync(input, CancellationToken.None);
         input.CreatedInstance.ShouldBeNull();
         await _factory.CreateAsync(input, CancellationToken.None);
 
-        await _repository.Received(1).TryAttachCreatedAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>());
+        await _repository.Received(1).TryAttachHandedOverAsync(Arg.Any<Instance>(), Arg.Any<CancellationToken>());
         await _repository.Received(1).GetActiveAsync(_created.Id.ToString(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task An_instance_the_unit_of_work_cannot_attach_is_loaded_as_before()
     {
-        _repository.TryAttachCreatedAsync(_created, Arg.Any<CancellationToken>()).Returns(false);
+        _repository.TryAttachHandedOverAsync(_created, Arg.Any<CancellationToken>()).Returns(false);
 
         var context = (await _factory.CreateAsync(Input(_created.Id, created: _created), CancellationToken.None)).Value!;
 
@@ -84,7 +84,7 @@ public sealed class TransitionContextFactoryCreatedInstanceTests
 
         await _factory.CreateAsync(Input(other, created: _created), CancellationToken.None);
 
-        await _repository.DidNotReceiveWithAnyArgs().TryAttachCreatedAsync(default!, default);
+        await _repository.DidNotReceiveWithAnyArgs().TryAttachHandedOverAsync(default!, default);
         await _repository.Received(1).GetActiveAsync(other.ToString(), Arg.Any<CancellationToken>());
     }
 
@@ -93,16 +93,59 @@ public sealed class TransitionContextFactoryCreatedInstanceTests
     {
         await _factory.CreateAsync(Input(_created.Id, created: null), CancellationToken.None);
 
-        await _repository.DidNotReceiveWithAnyArgs().TryAttachCreatedAsync(default!, default);
+        await _repository.DidNotReceiveWithAnyArgs().TryAttachHandedOverAsync(default!, default);
         await _repository.Received(1).GetActiveAsync(_created.Id.ToString(), Arg.Any<CancellationToken>());
     }
 
-    private WorkflowExecutionContext Input(Guid instanceId, Instance? created) => new()
+    [Fact]
+    public async Task The_instance_the_intake_read_is_attached_once_and_the_row_is_not_read()
+    {
+        _repository.TryAttachHandedOverAsync(_created, Arg.Any<CancellationToken>()).Returns(true);
+        var input = Input(_created.Id, created: null, intake: _created);
+
+        var context = (await _factory.CreateAsync(input, CancellationToken.None)).Value!;
+
+        context.Instance.ShouldBeSameAs(_created);
+        input.IntakeInstance.ShouldBeNull();
+        await _repository.DidNotReceiveWithAnyArgs().GetActiveAsync(default!, default);
+        await _repository.Received(1).LoadActiveIncidentsAsync(_created, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task An_intake_instance_the_unit_of_work_cannot_attach_is_loaded_as_before()
+    {
+        _repository.TryAttachHandedOverAsync(_created, Arg.Any<CancellationToken>()).Returns(false);
+
+        await _factory.CreateAsync(Input(_created.Id, created: null, intake: _created), CancellationToken.None);
+
+        await _repository.Received(1).GetActiveAsync(_created.Id.ToString(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// The reserved cancel of a Faulted instance reaches the factory with the intake's read too: it is loaded, so
+    /// the load's terminal admission (cancel inline only) decides it as before.
+    /// </summary>
+    [Fact]
+    public async Task A_terminal_intake_instance_is_loaded_instead()
+    {
+        var faulted = Instance.Create(Guid.NewGuid(), _workflow.Key, _workflow.Version);
+        faulted.ChangeState(_workflow.GetState("state1").Value!);
+        faulted.Fault(_workflow.Domain);
+        faulted.IsCompleted.ShouldBeTrue();
+
+        await _factory.CreateAsync(Input(faulted.Id, created: null, intake: faulted), CancellationToken.None);
+
+        await _repository.DidNotReceiveWithAnyArgs().TryAttachHandedOverAsync(default!, default);
+        await _repository.Received(1).GetActiveAsync(faulted.Id.ToString(), Arg.Any<CancellationToken>());
+    }
+
+    private WorkflowExecutionContext Input(Guid instanceId, Instance? created, Instance? intake = null) => new()
     {
         Domain = _workflow.Domain, WorkflowKey = _workflow.Key, WorkflowVersion = _workflow.Version,
         InstanceId = instanceId.ToString(), TransitionKey = "start", Mode = ExecMode.Sync,
         ResolvedWorkflow = _workflow,
-        CreatedInstance = created
+        CreatedInstance = created,
+        IntakeInstance = intake
     };
 
     private static Definitions.Workflow CreateWorkflow()

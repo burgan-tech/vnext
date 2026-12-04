@@ -19,36 +19,6 @@ public class EfCoreInstanceTaskRepository(
     : EfCoreRepository<WorkflowDbContext, InstanceTask, Guid>(dbContext, serviceProvider),
         IInstanceTaskRepository
 {
-    /// <inheritdoc />
-    public async Task<InstanceTask?> FindByTransitionAndTaskAsync(
-        Guid transitionId,
-        string taskId,
-        TaskTrigger taskTrigger,
-        int order,
-        CancellationToken cancellationToken = default)
-    {
-        var dbSet = await GetDbSetAsync();
-        var executionKey = InstanceTask.CreateExecutionKey(transitionId, taskId, taskTrigger, order);
-
-        // ExecutionKey is the deterministic hash of (TransitionId, TaskId, TaskTrigger, Order) —
-        // i.e. one OCCURRENCE, since the same task key can legitimately appear more than once in a
-        // transition (same or different hook, same or different order). Any row matching the
-        // occurrence either carries exactly this key or a NULL key (legacy row created before the
-        // ExecutionKey migration — those rows predate the trigger/order fold too, so they can only
-        // be matched by the pre-existing (TransitionId, TaskId) shape below). Filtering on the key
-        // lets the planner resolve the common case through UX_InstanceTasks_ExecutionKey as a
-        // point lookup; the OR arm keeps legacy rows reachable via the (TransitionId, ...) prefix
-        // of the covering index. Keep this legacy NULL fallback as-is.
-        return await dbSet
-            .Where(task => task.ExecutionKey == executionKey ||
-                           (task.TransitionId == transitionId &&
-                            task.TaskId == taskId &&
-                            task.ExecutionKey == null))
-            .OrderByDescending(task => task.ExecutionKey == executionKey)
-            .ThenByDescending(task => task.StartedAt)
-            .FirstOrDefaultAsync(cancellationToken);
-    }
-
     /// <summary>
     /// Inserts a new instance task and transfers to data sinks
     /// </summary>
@@ -105,64 +75,6 @@ public class EfCoreInstanceTaskRepository(
     }
 
     /// <inheritdoc />
-    public async Task MarkCompletedAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default)
-    {
-        // The JsonData members are OwnsOne-mapped, and SetProperty cannot target an owned
-        // navigation — it must target the owned type's scalar (t.X.Json), which maps to the
-        // single jsonb column each owned instance occupies.
-        await (await GetDbSetAsync())
-            .Where(t => t.Id == instanceTask.Id)
-            .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(t => t.Status, instanceTask.Status)
-                    .SetProperty(t => t.BusinessStatus, instanceTask.BusinessStatus)
-                    .SetProperty(t => t.Response.Json, instanceTask.Response.Json)
-                    .SetProperty(t => t.Request.Json, instanceTask.Request.Json)
-                    .SetProperty(t => t.InvocationResult.Json, instanceTask.InvocationResult.Json)
-                    .SetProperty(t => t.FinishedAt, instanceTask.FinishedAt)
-                    .SetProperty(t => t.Duration, instanceTask.Duration),
-                cancellationToken);
-    }
-
-    /// <inheritdoc />
-    public async Task InsertCompletedAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default)
-    {
-        var context = await GetDbContextAsync();
-        var schema = (context.CurrentSchemaName ?? "public").Replace("\"", "\"\"", StringComparison.Ordinal);
-
-        // The column list EF Core generates for this entity (see InstanceTaskJournalInsertParityTests,
-        // which pins this statement against an EF insert column by column). ExecuteSqlRaw runs on the
-        // context's connection and enlists in its current transaction without touching the tracker.
-        await context.Database.ExecuteSqlRawAsync(
-            $"INSERT INTO \"{schema}\".\"InstanceTasks\" " +
-            "(\"Id\", \"BusinessStatus\", \"CreatedAt\", \"Duration\", \"ExecutionKey\", \"FaultedTaskId\", \"FinishedAt\", " +
-            "\"Order\", \"StartedAt\", \"Status\", \"TaskId\", \"TaskTrigger\", \"TransitionId\", " +
-            "\"InvocationResult\", \"Request\", \"Response\") " +
-            "VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}, {12}, " +
-            "CAST({13} AS jsonb), CAST({14} AS jsonb), CAST({15} AS jsonb))",
-            [
-                Parameter(instanceTask.Id),
-                Parameter((int)instanceTask.BusinessStatus),
-                Parameter(instanceTask.CreatedAt),
-                Parameter(instanceTask.Duration),
-                Parameter(instanceTask.ExecutionKey),
-                Parameter(instanceTask.FaultedTaskId),
-                Parameter(instanceTask.FinishedAt),
-                Parameter(instanceTask.Order),
-                Parameter(instanceTask.StartedAt),
-                Parameter((int)instanceTask.Status),
-                Parameter(instanceTask.TaskId),
-                Parameter<int?>(instanceTask.TaskTrigger is { } trigger ? (int)trigger : null),
-                Parameter(instanceTask.TransitionId),
-                Parameter(instanceTask.InvocationResult.Json),
-                Parameter(instanceTask.Request.Json),
-                Parameter(instanceTask.Response.Json)
-            ],
-            cancellationToken);
-    }
-
-    private static Npgsql.NpgsqlParameter Parameter<T>(T value) => new() { Value = (object?)value ?? DBNull.Value };
-
-    /// <inheritdoc />
     public async Task<List<InstanceTask>> GetByTransitionIdsAsync(
         IReadOnlyCollection<Guid> transitionIds,
         CancellationToken cancellationToken = default)
@@ -192,42 +104,13 @@ public class EfCoreInstanceTaskRepository(
     }
 
     /// <inheritdoc />
-    public async Task<List<string>> GetCompletedTaskIdsAsync(
+    public async Task DeleteByTransitionIdAsync(
         Guid transitionId,
         CancellationToken cancellationToken = default)
     {
-        var dbSet = await GetDbSetAsync();
-        return await dbSet
-            .Where(t => t.TransitionId == transitionId && t.Status == WorkflowTaskStatus.Completed)
-            .Select(t => t.TaskId)
-            .ToListAsync(cancellationToken);
-    }
-
-    /// <inheritdoc />
-    public async Task<List<string>> GetTaskIdsByStatusAsync(
-        Guid transitionId,
-        Definitions.TaskStatus status,
-        CancellationToken cancellationToken = default)
-    {
-        var dbSet = await GetDbSetAsync();
-        return await dbSet
-            .Where(t => t.TransitionId == transitionId && t.Status == status)
-            .Select(t => t.TaskId)
-            .ToListAsync(cancellationToken);
-    }
-
-    /// <inheritdoc />
-    public async Task<List<string>> GetSuccessfulTaskIdsAsync(
-        Guid transitionId,
-        CancellationToken cancellationToken = default)
-    {
-        var dbSet = await GetDbSetAsync();
-        return await dbSet
-            .Where(t => t.TransitionId == transitionId &&
-                        t.Status == WorkflowTaskStatus.Completed &&
-                        t.BusinessStatus == BusinessStatus.Success)
-            .Select(t => t.TaskId)
-            .ToListAsync(cancellationToken);
+        await (await GetDbSetAsync())
+            .Where(t => t.TransitionId == transitionId)
+            .ExecuteDeleteAsync(cancellationToken);
     }
 
     /// <inheritdoc />

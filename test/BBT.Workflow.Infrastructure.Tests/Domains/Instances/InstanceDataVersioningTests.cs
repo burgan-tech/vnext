@@ -22,7 +22,7 @@ namespace BBT.Workflow.Domains.Instances;
 /// <summary>
 /// Integration tests for <see cref="InstanceDataWriteService"/> against a real PostgreSQL:
 /// the per-instance <c>FOR UPDATE</c> row lock serializes concurrent writers, and the row's
-/// whole identity (VersionNo, Version, dedup) is computed under that lock from the
+/// whole identity (Sequence, Version, dedup) is computed under that lock from the
 /// authoritative head. These replace the old trigger-based versioning tests — the trigger was
 /// dropped when identity assignment moved into the application.
 /// </summary>
@@ -115,9 +115,9 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
             // a) Every append produced a row (distinct payloads — no dedup)
             list.Count.ShouldBe(count);
 
-            // b) Each Patch append started a NEW version line — line-scoped VersionNo is 1
-            //    on every row, and the version strings are all distinct (no duplicate SemVer).
-            list.ShouldAllBe(x => x.VersionNo == 1);
+            // b) The writes serialized on the row lock: Sequence is the gap-free write order 1..n,
+            //    and the version strings are all distinct (no duplicate SemVer).
+            list.Select(x => x.Sequence).Order().ShouldBe(Enumerable.Range(1, count).Select(n => (long)n));
             list.Select(x => x.Version).Distinct().Count().ShouldBe(count);
 
             // c) Exactly one latest
@@ -132,12 +132,10 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task SameVersion_Appends_Should_Grow_Their_Own_Line_Ordinal()
+    public async Task Appends_Number_The_Instance_Write_Order_Across_Versions()
     {
-        // The review-mandated semantics: VersionNo is an ordinal WITHIN one semantic Version
-        // string — None-strategy appends continue their line (1, 2, 3...) and a strategy bump
-        // starts a fresh line back at 1:
-        //   1.0.0|1, 1.0.0|2, 1.0.0|3, 1.1.0|1
+        // Sequence is the instance's write order, whatever the version string:
+        //   1.0.0|1, 1.0.0|2, 1.0.0|3, 1.1.0|4
         var seeded = await CreateInstanceAsync();
 
         await using var ctx = CreateContext();
@@ -149,10 +147,10 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
         var r3 = await service.AppendAsync(instance, new JsonData("{\"a\":3}"), null, CancellationToken.None);
         var r4 = await service.AppendAsync(instance, new JsonData("{\"b\":1}"), VersionStrategy.IncreaseMinor, CancellationToken.None);
 
-        (r1!.Version, r1.VersionNo).ShouldBe(("1.0.0", 1L));
-        (r2!.Version, r2.VersionNo).ShouldBe(("1.0.0", 2L));
-        (r3!.Version, r3.VersionNo).ShouldBe(("1.0.0", 3L));
-        (r4!.Version, r4.VersionNo).ShouldBe(("1.1.0", 1L));
+        (r1!.Version, r1.Sequence).ShouldBe(("1.0.0", 1L));
+        (r2!.Version, r2.Sequence).ShouldBe(("1.0.0", 2L));
+        (r3!.Version, r3.Sequence).ShouldBe(("1.0.0", 3L));
+        (r4!.Version, r4.Sequence).ShouldBe(("1.1.0", 4L));
 
         await using var verifyCtx = CreateContext();
         var list = await verifyCtx.InstancesData
@@ -203,13 +201,13 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
         var v3 = await service.AppendAsync(instance, new JsonData("{\"c\":3}"), VersionStrategy.IncreaseMinor, CancellationToken.None);
 
         // Assert — first row starts the chain, each next version derives from the DB head;
-        // every strategy bump opens a new line, so each row's line-scoped VersionNo is 1.
+        // Sequence is the write order.
         v1!.Version.ShouldBe("1.0.0");
         v2!.Version.ShouldBe("1.0.1");
         v3!.Version.ShouldBe("1.1.0");
-        v1.VersionNo.ShouldBe(1);
-        v2.VersionNo.ShouldBe(1);
-        v3.VersionNo.ShouldBe(1);
+        v1.Sequence.ShouldBe(1);
+        v2.Sequence.ShouldBe(2);
+        v3.Sequence.ShouldBe(3);
 
         // Aggregate snapshot follows the persisted head
         instance.LatestData!.Id.ShouldBe(v3.Id);
@@ -249,9 +247,9 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
     public async Task Appends_After_An_Explicit_OlderLine_Row_Should_Not_Collide()
     {
         // Production regression (publish path): after 1.0.0 -> 1.1.0 -> 1.0.1 every further
-        // publish or strategy append used to die on the VersionNo unique index because the
-        // next number was derived from the wrong row. Line-scoped numbering makes this
-        // structurally impossible — each distinct version string is its own line at 1.
+        // publish or strategy append used to die on the unique index because the next number
+        // was derived from the wrong row. The next Sequence is the instance's max + 1, taken under
+        // the row lock, so a lower row that did not take the head cannot collide with a later write.
         var seeded = await CreateInstanceAsync();
 
         await using var ctx = CreateContext();
@@ -261,30 +259,32 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
         await service.AppendExplicitAsync(instance, Guid.NewGuid(), "1.0.0", new JsonData("{\"v\":1}"), CancellationToken.None);
         await service.AppendExplicitAsync(instance, Guid.NewGuid(), "1.1.0", new JsonData("{\"v\":2}"), CancellationToken.None);
         var olderLine = await service.AppendExplicitAsync(instance, Guid.NewGuid(), "1.0.1", new JsonData("{\"v\":3}"), CancellationToken.None);
-        olderLine.VersionNo.ShouldBe(1);
+        olderLine.Sequence.ShouldBe(3);
         olderLine.IsLatest.ShouldBeFalse();
+        (await HeadColumnsAsync(seeded.Id)).ShouldBe((1, 1, 0, 2L)); // the head stays on 1.1.0
 
         // Both directions must keep working: a higher explicit line, a lower explicit line,
         // and a strategy append bumping from the semantic head. Latest-flag asserts run at
         // the moment each row is the head — later appends legitimately demote earlier ones.
-        // Every distinct version string is its own line, so each row's VersionNo is 1.
+        // The head's Sequence is not the max once a lower row was written: the next one still is.
         var higher = await service.AppendExplicitAsync(instance, Guid.NewGuid(), "1.2.0", new JsonData("{\"v\":4}"), CancellationToken.None);
-        higher.VersionNo.ShouldBe(1);
+        higher.Sequence.ShouldBe(4);
         higher.IsLatest.ShouldBeTrue();
 
         var lower = await service.AppendExplicitAsync(instance, Guid.NewGuid(), "1.0.2", new JsonData("{\"v\":5}"), CancellationToken.None);
-        lower.VersionNo.ShouldBe(1);
+        lower.Sequence.ShouldBe(5);
         lower.IsLatest.ShouldBeFalse();
 
         var strategy = await service.AppendAsync(instance, new JsonData("{\"w\":1}"), VersionStrategy.IncreasePatch, CancellationToken.None);
-        strategy!.VersionNo.ShouldBe(1);
+        strategy!.Sequence.ShouldBe(6);
         strategy.Version.ShouldBe("1.2.1");
+        (await HeadColumnsAsync(seeded.Id)).ShouldBe((1, 2, 1, 6L));
 
         await using var verifyCtx = CreateContext();
         var list = await verifyCtx.InstancesData
             .Where(x => x.InstanceId == seeded.Id).ToListAsync();
         list.Count.ShouldBe(6);
-        list.ShouldAllBe(x => x.VersionNo == 1);
+        list.Select(x => x.Sequence).Order().ShouldBe([1L, 2L, 3L, 4L, 5L, 6L]);
         list.Single(x => x.IsLatest).Version.ShouldBe("1.2.1");
     }
 
@@ -322,8 +322,8 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
             .Where(x => x.InstanceId == seeded.Id)
             .ToListAsync();
         list.Count.ShouldBe(count);
-        // Each Patch append opened a fresh version line: line-scoped VersionNo is 1 everywhere.
-        list.ShouldAllBe(x => x.VersionNo == 1);
+        // The context gate serialized the writes: Sequence is the gap-free write order.
+        list.Select(x => x.Sequence).Order().ShouldBe(Enumerable.Range(1, count).Select(n => (long)n));
         list.Select(x => x.Version).Distinct().Count().ShouldBe(count);
         var latest = list.Single(x => x.IsLatest);
         for (var i = 0; i < count; i++)
@@ -333,10 +333,10 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Different_Instances_Should_Have_Independent_Version_Lines()
+    public async Task Different_Instances_Should_Have_Independent_Sequences()
     {
-        // Arrange — same version string ("1.0.0" line) growing on two different instances:
-        // the line ordinal is scoped per (InstanceId, Version), never shared across instances.
+        // Arrange — the same version string written on two different instances: the write order
+        // is scoped per instance, never shared across instances.
         var seeded1 = await CreateInstanceAsync("test-flow-1");
         var seeded2 = await CreateInstanceAsync("test-flow-2");
 
@@ -352,11 +352,20 @@ public sealed class InstanceDataVersioningTests : IAsyncLifetime
         for (var i = 0; i < 2; i++)
             await service.AppendAsync(instance2, new JsonData($"{{\"b\":{i}}}"), null, CancellationToken.None);
 
-        // Assert — line ordinals are per instance
-        (await ctx.InstancesData.Where(x => x.InstanceId == seeded1.Id).OrderBy(x => x.VersionNo)
-            .Select(x => x.VersionNo).ToListAsync()).ShouldBe([1L, 2L, 3L]);
-        (await ctx.InstancesData.Where(x => x.InstanceId == seeded2.Id).OrderBy(x => x.VersionNo)
-            .Select(x => x.VersionNo).ToListAsync()).ShouldBe([1L, 2L]);
+        // Assert — sequences are per instance
+        (await ctx.InstancesData.Where(x => x.InstanceId == seeded1.Id).OrderBy(x => x.Sequence)
+            .Select(x => x.Sequence).ToListAsync()).ShouldBe([1L, 2L, 3L]);
+        (await ctx.InstancesData.Where(x => x.InstanceId == seeded2.Id).OrderBy(x => x.Sequence)
+            .Select(x => x.Sequence).ToListAsync()).ShouldBe([1L, 2L]);
+    }
+
+    /// <summary>The instance row's head columns, as the write service sets them in the data INSERT statement.</summary>
+    private async Task<(int?, int?, int?, long?)> HeadColumnsAsync(Guid instanceId)
+    {
+        await using var ctx = CreateContext();
+        var head = await ctx.Instances.AsNoTracking().Where(i => i.Id == instanceId)
+            .Select(i => new { i.DataMajor, i.DataMinor, i.DataPatch, i.DataSequence }).SingleAsync();
+        return (head.DataMajor, head.DataMinor, head.DataPatch, head.DataSequence);
     }
 
     private sealed class FixedDbContextProvider(WorkflowDbContext context)

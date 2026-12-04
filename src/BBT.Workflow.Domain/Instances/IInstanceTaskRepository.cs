@@ -9,20 +9,6 @@ namespace BBT.Workflow.Instances;
 public interface IInstanceTaskRepository : IRepository<InstanceTask, Guid>
 {
     /// <summary>
-    /// Finds the durable journal row for a task OCCURRENCE within a transition — identified by
-    /// (transitionId, taskId, taskTrigger, order), not just (transitionId, taskId). A task key can
-    /// legitimately appear more than once in the same hook (parallel/sequential re-use) and across
-    /// different hooks (onExecute/onEntry/onExit) of the same transition; each occurrence needs its
-    /// own probe. The returned entity is tracked so the caller can update the same row on retry.
-    /// </summary>
-    Task<InstanceTask?> FindByTransitionAndTaskAsync(
-        Guid transitionId,
-        string taskId,
-        TaskTrigger taskTrigger,
-        int order,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
     /// Gets all instance tasks for a specific transition.
     /// </summary>
     /// <param name="transitionId">The transition ID.</param>
@@ -45,31 +31,6 @@ public interface IInstanceTaskRepository : IRepository<InstanceTask, Guid>
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Persists a task's completion (or fault) as ONE set-based UPDATE of exactly the columns the
-    /// completion path mutates — <c>Status</c>, <c>BusinessStatus</c>, <c>Response</c>,
-    /// <c>Request</c>, <c>InvocationResult</c>, <c>FinishedAt</c>, <c>Duration</c> — taken from the
-    /// (detached) entity's current values. Replaces attaching the entity and full-row-updating
-    /// every column including the jsonb payloads. Bypasses the repository's UpdateAsync override,
-    /// so no data-sink fan-out fires (no sink is registered today; wire sinks here if that changes).
-    /// </summary>
-    /// <param name="instanceTask">The mutated task whose values are written.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    Task MarkCompletedAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Inserts a completed task's journal row as ONE statement on the ambient unit of work's
-    /// connection, inside whatever transaction that context has open — never through
-    /// <c>SaveChanges</c>, which would also flush every other pending change tracked by the shared
-    /// context. Used to commit the row together with the task's data output (the InstanceData
-    /// append's row-lock transaction), so the task costs one commit instead of two. The entity is not
-    /// tracked. Like <see cref="MarkCompletedAsync"/>, no data-sink fan-out fires (no sink is
-    /// registered today; wire sinks here if that changes).
-    /// </summary>
-    /// <param name="instanceTask">The completed task whose values are written.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    Task InsertCompletedAsync(InstanceTask instanceTask, CancellationToken cancellationToken = default);
-
-    /// <summary>
     /// Gets a single instance task by its unique identifier.
     /// Non-tracking (AsNoTracking) — intended for read-only monitoring queries only.
     /// </summary>
@@ -81,36 +42,13 @@ public interface IInstanceTaskRepository : IRepository<InstanceTask, Guid>
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Gets the IDs of completed tasks for a specific transition.
-    /// Used for retry bypass logic to skip already completed tasks.
+    /// Deletes, set-based and at once (no change tracker), every journal row of <paramref name="transitionId"/>: the rows
+    /// an earlier attempt of a retried hop left. A transition record's journal is the rows of its latest attempt, so the
+    /// retry's write calls this inside its own transaction before it inserts its rows.
     /// </summary>
-    /// <param name="transitionId">The transition ID.</param>
+    /// <param name="transitionId">The transition record whose rows are replaced.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>List of completed task IDs (TaskId property).</returns>
-    Task<List<string>> GetCompletedTaskIdsAsync(
-        Guid transitionId,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Gets the IDs of tasks with a specific status for a transition.
-    /// </summary>
-    /// <param name="transitionId">The transition ID.</param>
-    /// <param name="status">The task status to filter by.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>List of task IDs with the specified status.</returns>
-    Task<List<string>> GetTaskIdsByStatusAsync(
-        Guid transitionId,
-        Definitions.TaskStatus status,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Gets the IDs of tasks that completed with business success.
-    /// Used for retry bypass logic to skip tasks that already succeeded at business level.
-    /// </summary>
-    /// <param name="transitionId">The transition ID.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>List of task IDs with BusinessStatus.Success.</returns>
-    Task<List<string>> GetSuccessfulTaskIdsAsync(
+    Task DeleteByTransitionIdAsync(
         Guid transitionId,
         CancellationToken cancellationToken = default);
 

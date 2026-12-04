@@ -309,7 +309,7 @@ public class TerminalCleanupDeciderTests
     private static async Task<List<object>> RunFinishAsync(Instance instance, ITerminalCleanupDecider? decider)
     {
         var step = new HandleFinishStep(
-            Substitute.For<IInstanceRepository>(), Substitute.For<ILogger<HandleFinishStep>>(),
+            Substitute.For<ILogger<HandleFinishStep>>(),
             cleanupDecider: decider);
         var context = FinishContext(instance);
 

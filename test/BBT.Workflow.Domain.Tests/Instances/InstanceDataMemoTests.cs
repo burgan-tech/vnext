@@ -54,7 +54,7 @@ public class InstanceDataMemoTests
     public void CreateSnapshot_SharesJsonDataReference()
     {
         // Task 4 wrapper-snapshot: JsonData immutable — satır başına yeniden parse/normalize yerine
-        // referans paylaşılır; skaler alanlar (IsLatest/VersionNo/ETag/DataHash) kopyalanır.
+        // referans paylaşılır; skaler alanlar (IsLatest/Sequence/ETag/DataHash) kopyalanır.
         var instance = InstanceFactory.CreateDefault();
         var row = instance.SeedData(Guid.NewGuid(), JsonData.CreateFrom("""{"x":1}"""));
 
@@ -62,7 +62,7 @@ public class InstanceDataMemoTests
 
         Assert.Same(row.Data, snapshot.Data);
         Assert.Equal(row.Version, snapshot.Version);
-        Assert.Equal(row.VersionNo, snapshot.VersionNo);
+        Assert.Equal(row.Sequence, snapshot.Sequence);
         Assert.Equal(row.IsLatest, snapshot.IsLatest);
         Assert.Equal(row.ETag, snapshot.ETag);
         Assert.Equal(row.DataHash, snapshot.DataHash);

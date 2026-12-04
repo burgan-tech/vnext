@@ -335,6 +335,62 @@ public class InstanceExtensionServiceTests
     /// through the state object every <c>LoggerMessage</c>-generated entry exposes (same approach as
     /// <c>TaskCoordinatorDuplicateTaskKeyTests.LoggedFields</c>).
     /// </summary>
+    /// <summary>
+    /// The instance GET's 304 fast path asks these two predicates; they must select exactly what
+    /// <see cref="InstanceExtensionService.ProcessExtensionsAsync"/> would run (vnext#1400 committee decision).
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1, null, true)]        // Global, GetInstance scope
+    [InlineData(1, 3, null, true)]        // Global, Everywhere
+    [InlineData(1, 2, null, false)]       // Global, list scope only
+    [InlineData(2, 1, "core-ext", false)] // GlobalAndRequested: the core pass runs it with no request set
+    public async Task HasApplicableCoreExtensions_mirrors_the_core_pass(int type, int scope, string? requested, bool expected)
+    {
+        var extension = CreateExtension("core-ext", "t", order: 1, mappingMarker: "m", type: type, scope: scope);
+        var service = CreateService(CreateComponentCacheStore(extension), Substitute.For<ITaskCoordinatorExtended>());
+
+        var applies = await service.HasApplicableCoreExtensionsAsync(
+            requested is null ? null : [requested], ExtensionScope.GetInstance);
+
+        applies.ShouldBe(expected);
+    }
+
+    [Theory]
+    [InlineData(3, null, true)]             // DefinedFlows, nothing requested
+    [InlineData(3, "other", false)]         // DefinedFlows, another extension named
+    [InlineData(4, null, false)]            // DefinedFlowAndRequested, not named
+    [InlineData(4, "flow-ext", true)]       // DefinedFlowAndRequested, named
+    [InlineData(4, "FLOW-EXT", true)]       // the request match is case-insensitive, as in the full path
+    public async Task HasApplicableWorkflowExtensions_mirrors_the_workflow_pass(int type, string? requested, bool expected)
+    {
+        var extension = CreateExtension("flow-ext", "t", order: 1, mappingMarker: "m", type: type, scope: 1);
+        var reference = new Reference("flow-ext", "bank", "sys-extensions", "1.0.0");
+        var store = CreateComponentCacheStore();
+        store.GetExtensionAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Result<Extension>.Ok(extension));
+        var workflow = WorkflowFactory.CreateDefault();
+        workflow.AddExtension(reference);
+        var service = CreateService(store, Substitute.For<ITaskCoordinatorExtended>());
+
+        var applies = await service.HasApplicableWorkflowExtensionsAsync(
+            requested is null ? null : [requested], workflow, ExtensionScope.GetInstance);
+
+        applies.ShouldBe(expected);
+    }
+
+    [Fact]
+    public async Task HasApplicableWorkflowExtensions_ignores_a_reference_that_does_not_resolve()
+    {
+        var store = CreateComponentCacheStore();
+        store.GetExtensionAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Result<Extension>.Fail(Error.NotFound("missing", "missing")));
+        var workflow = WorkflowFactory.CreateDefault();
+        workflow.AddExtension(new Reference("missing", "bank", "sys-extensions", "1.0.0"));
+        var service = CreateService(store, Substitute.For<ITaskCoordinatorExtended>());
+
+        (await service.HasApplicableWorkflowExtensionsAsync(null, workflow, ExtensionScope.GetInstance)).ShouldBeFalse();
+    }
+
     private static IReadOnlyDictionary<string, object?> LoggedFields(ILogger logger, int eventId)
     {
         var matches = logger.ReceivedCalls()
@@ -461,12 +517,14 @@ public class InstanceExtensionServiceTests
         int order,
         string mappingMarker,
         string taskDomain = "bank",
-        string taskVersion = "1.0.0")
+        string taskVersion = "1.0.0",
+        int type = 1,
+        int scope = 3)
     {
         var json = $$"""
         {
-            "type": 1,
-            "scope": 3,
+            "type": {{type}},
+            "scope": {{scope}},
             "task": {
                 "order": {{order}},
                 "task": {

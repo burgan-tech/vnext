@@ -1,7 +1,6 @@
 using BBT.Aether.Guids;
 using BBT.Workflow.Execution.Transitions.Services;
 using BBT.Workflow.Definitions;
-using BBT.Workflow.Execution.Cancellation;
 using BBT.Workflow.ExceptionHandling;
 using BBT.Workflow.Files;
 using BBT.Workflow.Instances;
@@ -13,8 +12,9 @@ using Microsoft.Extensions.Logging;
 namespace BBT.Workflow.Execution.Pipeline.Steps;
 
 /// <summary>
-/// Pipeline step that creates and persists the transition record.
-/// This step tracks the transition attempt and provides audit trail.
+/// Pipeline step that creates the transition record and stages it on the hop's change set.
+/// This step tracks the transition attempt and provides audit trail; the hop's flush writes the record
+/// once, complete (<see cref="Persistence.IHopCommitter"/>).
 /// </summary>
 public sealed class CreateTransitionRecordStep(
     IInstanceTransitionRepository instanceTransitionRepository,
@@ -24,7 +24,6 @@ public sealed class CreateTransitionRecordStep(
     ITransitionDataMapper transitionDataMapper,
     IFileOffloadService fileOffloadService,
     ILogger<CreateTransitionRecordStep> logger,
-    Persistence.IBookkeepingWriter? bookkeepingWriter = null,
     Headers.IHeaderExposureDenyList? headerExposureDenyList = null) : ITransitionStep
 {
     /// <inheritdoc />
@@ -44,11 +43,10 @@ public sealed class CreateTransitionRecordStep(
         var transitionKey = GetTransitionKey(context);
         var (instanceTransition, transition) = CreateInstanceTransition(context, transitionKey);
 
-        // Retry re-entry: reuse the ORIGINAL transition record instead of inserting a fresh one,
-        // so the task journal (InstanceTask rows keyed by transition record id) lines up and
-        // already-completed tasks are bypassed rather than re-running their side effects. When
-        // the original record cannot be found, fall back to normal creation — a retry must not
-        // fail on a missing audit row.
+        // Retry re-entry: reuse the ORIGINAL transition record instead of inserting a fresh one, so the faulted hop
+        // keeps one record. Every task of the hop runs again (single-commit hop, D3) and the hop's write replaces the
+        // journal rows the faulted attempt left on that record. When the original record cannot be found, fall back
+        // to normal creation — a retry must not fail on a missing audit row.
         var isReusedRecord = false;
         var suppressesHistory = context.Workflow.SuppressesHistory;
         if (context.RetryOfTransitionRecordId is { } retriedRecordId && !suppressesHistory)
@@ -59,19 +57,20 @@ public sealed class CreateTransitionRecordStep(
             {
                 instanceTransition = original;
                 isReusedRecord = true;
+                context.Instance.TaskJournal?.ReplaceRowsOf(original.Id);
                 logger.TransitionRecordReusedForRetry(context.InstanceId, retriedRecordId, transitionKey);
             }
         }
 
         // Railway chain: Map data -> Validate key uniqueness -> Persist data (immediately,
         // through the write service — row identity computed under the per-instance row lock)
-        // -> Persist the record. Non-data field changes (tags/stage/key) ride the same
-        // SaveChanges the write service (or the record persist) performs.
+        // -> Stage the record. The record and the non-data field changes (tags/stage/key) are
+        // written by the hop's flush.
         var recordsFailure = !isReusedRecord && !suppressesHistory && IsRetryableHop(context);
         return await MapAndAppendAsync(context, transition, instanceTransition, recordsFailure, cancellationToken)
-            .TapAsync(_ => PersistTransitionRecordAsync(
-                context.Instance, instanceTransition, isReusedRecord, suppressesHistory, cancellationToken))
-            .Tap(_ => UpdateContextItems(context, instanceTransition, isReusedRecord))
+            .TapAsync(_ => StageTransitionRecordAsync(
+                instanceTransition, isReusedRecord, suppressesHistory, cancellationToken))
+            .Tap(_ => UpdateContextItems(context, instanceTransition))
             .Map(_ => StepOutcome.Continue());
     }
 
@@ -89,12 +88,12 @@ public sealed class CreateTransitionRecordStep(
         => context.Trigger == TriggerType.Manual && !context.IsErrorBoundaryTransition;
 
     /// <summary>
-    /// Maps the data, claims the instance key and writes the data: the part of the hop that runs before its
-    /// record is saved. A failure here — the mapping throws, the merged data fails the master schema, the key
-    /// is taken — faults the instance with no record of the hop, and retry, which re-runs the latest open
+    /// Maps the data, claims the instance key and appends the data: the part of the hop that runs before its
+    /// record is staged. A failure here — the mapping throws, the merged data fails the master schema, the key
+    /// is taken — faulted the instance with no record of the hop, and retry, which re-runs the latest open
     /// record, then found nothing to re-run (<c>Instance:100028</c>, vnext#1252). So when
-    /// <paramref name="recordsFailure"/> is set, the record is saved unfinished before the failure travels on,
-    /// a thrown exception included.
+    /// <paramref name="recordsFailure"/> is set, the record is staged before the failure travels on, a thrown
+    /// exception included, and the fault writes it unfinished (<see cref="Persistence.IHopCommitter.DiscardAsync"/>).
     /// </summary>
     private async Task<Result<object?>> MapAndAppendAsync(
         TransitionExecutionContext context,
@@ -110,13 +109,13 @@ public sealed class CreateTransitionRecordStep(
         {
             var result = await MapAndAppendCoreAsync(context, transition, instanceTransition, cancellationToken);
             if (!result.IsSuccess)
-                await RecordFailedHopAsync(context, instanceTransition);
+                await StageFailedHopRecordAsync(context, instanceTransition);
 
             return result;
         }
         catch
         {
-            await RecordFailedHopAsync(context, instanceTransition);
+            await StageFailedHopRecordAsync(context, instanceTransition);
             throw;
         }
     }
@@ -133,69 +132,33 @@ public sealed class CreateTransitionRecordStep(
                 context, mappedData, transition, instanceTransition, cancellationToken));
 
     /// <summary>
-    /// Saves the record of a hop that failed before its own save, unfinished — the shape retry looks for. It
-    /// holds what the hop was asked to do (key, source state, request body and headers); the incident the fault
-    /// writes next says why it failed. Best effort, on a bounded token of its own: the hop has already failed,
-    /// often because the caller's token was cancelled, and the fault that follows must happen whether or not
-    /// this write does.
+    /// Stages the record of a hop that failed before its record was staged — what the hop was asked to do (key,
+    /// source state, request body and headers); the incident the fault writes says why it failed. The hop is then
+    /// discarded and the fault writes the record unfinished, the shape retry looks for.
     /// </summary>
-    /// <remarks>
-    /// Saved on the hop's own unit of work. Nothing a failure here leaves behind can poison that save: the data
-    /// write goes through its own Npgsql batch (<c>InstanceDataWriteService</c>), not the change tracker, and the
-    /// key check only reads. The one thing the save also flushes is the instance's key/tags/stage, which this
-    /// unit of work's commit wrote after the fault anyway. A save that fails is forgotten, not left Added.
-    /// </remarks>
-    private async Task RecordFailedHopAsync(TransitionExecutionContext context, InstanceTransition instanceTransition)
+    private async Task StageFailedHopRecordAsync(TransitionExecutionContext context, InstanceTransition instanceTransition)
     {
-        using var compensation = CompensationCancellation.Create();
-        try
-        {
-            await instanceTransitionRepository.InsertAsync(instanceTransition, true, compensation.Token);
-            logger.FailedTransitionRecorded(context.InstanceId, instanceTransition.TransitionId, instanceTransition.Id);
-        }
-        catch (Exception exception)
-        {
-            // A failed save leaves the record Added on this unit of work; its commit, after the fault, would replay
-            // the INSERT and fail again — or collide with a row that did reach the database before a timeout.
-            await instanceTransitionRepository.ForgetAsync(instanceTransition);
-            logger.FailedTransitionRecordNotSaved(context.InstanceId, instanceTransition.TransitionId, exception);
-        }
+        await instanceTransitionRepository.InsertAsync(instanceTransition, saveChanges: false);
+        UpdateContextItems(context, instanceTransition);
+        logger.FailedTransitionRecorded(context.InstanceId, instanceTransition.TransitionId, instanceTransition.Id);
     }
 
     /// <summary>
-    /// Covers EF change detection and SaveChanges preparation as well as the command spans emitted
-    /// by the provider. Without this parent, the CPU before the transition INSERT appears as a gap.
+    /// Puts a fresh record on the hop's change set; the hop's flush inserts it once, already completed by
+    /// <see cref="FinalizeTransitionStep"/>. A record reused by a retry is already tracked, and
+    /// <c>history: none</c> (vnext#1006) keeps the record in memory only (scripts still read
+    /// <c>CurrentTransition</c>).
     /// </summary>
-    private async Task PersistTransitionRecordAsync(
-        Instance instance,
+    private async Task StageTransitionRecordAsync(
         InstanceTransition instanceTransition,
         bool isReusedRecord,
         bool suppressesHistory,
         CancellationToken cancellationToken)
     {
-        using var activity = PipelineStepActivityHelper.StartTransitionActivity(
-            "TransitionRecord.Persist", instanceTransition.TransitionId);
-
-        // history: none (vnext#1006): the record stays in memory (scripts still read
-        // CurrentTransition); only the instance's own field changes (key, tags, stage) are saved.
-        if (suppressesHistory)
-        {
-            await instanceRepository.UpdateAsync(instance, true, cancellationToken);
+        if (isReusedRecord || suppressesHistory)
             return;
-        }
 
-        await instanceRepository.UpdateAsync(instance, false, cancellationToken);
-
-        // Bookkeeping: the record (and the instance field changes riding the same save) may commit
-        // asynchronously under WorkflowExecution:Bookkeeping — see BookkeepingWriteOptions.
-        Func<CancellationToken, Task> write = isReusedRecord
-            ? ct => instanceTransitionRepository.UpdateAsync(instanceTransition, true, ct)
-            : ct => instanceTransitionRepository.InsertAsync(instanceTransition, saveChanges: true, ct);
-
-        if (bookkeepingWriter is null)
-            await write(cancellationToken);
-        else
-            await bookkeepingWriter.RunAsync(write, cancellationToken);
+        await instanceTransitionRepository.InsertAsync(instanceTransition, saveChanges: false, cancellationToken);
     }
 
     /// <summary>
@@ -420,21 +383,10 @@ public sealed class CreateTransitionRecordStep(
     /// </summary>
     private static void UpdateContextItems(
         TransitionExecutionContext context,
-        InstanceTransition instanceTransition,
-        bool isReusedRecord)
+        InstanceTransition instanceTransition)
     {
         context.Items[WellKnownItems.TransitionRecordId] = instanceTransition.Id;
         context.Items[WellKnownItems.InstanceTransition] = instanceTransition;
-        // A FRESH record id cannot have InstanceTask journal rows yet, so the task engine may skip
-        // its per-task idempotency probe; a reused (retry) record keeps the probe, which is what
-        // lets already-persisted task rows be found and reused instead of duplicated.
-        context.Items[TransitionRecordFreshKey] = !isReusedRecord;
         context.Items.Remove("NextTransitionKey");
     }
-
-    /// <summary>
-    /// Context item: true when this pipeline run INSERTED the transition record (no task journal
-    /// rows can exist for its id), false when a retry reused the original record.
-    /// </summary>
-    public const string TransitionRecordFreshKey = "TransitionRecordCreatedFresh";
 }

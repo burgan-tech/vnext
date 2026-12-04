@@ -87,9 +87,9 @@ public sealed class InstanceListRowSecurityIntegrationTests(AttributeIndexPostgr
             db.Instances.Add(instance);
             var historyBranch = row == 5 ? "BR-003" : branch;
             var history = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0",
-                new JsonData("{\"branchCode\":\"" + historyBranch + "\"}"), false) { VersionNo = 1 };
+                new JsonData("{\"branchCode\":\"" + historyBranch + "\"}"), false) { Sequence = 1 };
             var latest = new InstanceData(Guid.NewGuid(), instance.Id, "1.0.1",
-                new JsonData("{\"branchCode\":\"" + branch + "\"," + extra.Trim() + "}"), true) { VersionNo = 1 };
+                new JsonData("{\"branchCode\":\"" + branch + "\"," + extra.Trim() + "}"), true) { Sequence = 2 };
             instance.AcceptPersistedData(history);
             instance.AcceptPersistedData(latest);
         }

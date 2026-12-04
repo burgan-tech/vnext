@@ -69,26 +69,43 @@ public class InstanceDataBufferTests
     }
 
     [Fact]
-    public void ResolveVersion_OnEmptyHead_StartsAtDefault_AndSkipsTheFirstStrategy()
+    public void ResolveVersion_OnEmptyHead_StartsAtDefault_WithoutABump()
     {
         var instance = InstanceFactory.CreateDefault();
         instance.EnableDataBuffering();
         Accept(instance, """{"a":1}""", WorkflowConstants.DefaultVersion, VersionStrategy.IncreaseMajor);
         Accept(instance, """{"a":2}""", "x", VersionStrategy.IncreaseMinor);
 
-        instance.DataBuffer!.ResolveVersion(null)
-            .ShouldBe(InstanceData.IncrementVersion(WorkflowConstants.DefaultVersion, VersionStrategy.IncreaseMinor));
+        instance.DataBuffer!.ResolveVersion(null).ShouldBe(WorkflowConstants.DefaultVersion);
     }
 
-    [Fact]
-    public void ResolveVersion_OnPersistedHead_FoldsEveryStrategy()
+    /// <summary>D2: one version bump per write, by the strongest strategy accepted — no gaps.</summary>
+    [Theory]
+    [InlineData("Patch", "Patch", "Patch", "1.0.1")]
+    [InlineData("Patch", "Minor", "Patch", "1.1.0")]
+    [InlineData("Minor", "Major", "None", "2.0.0")]
+    [InlineData("None", "None", "None", "1.0.0")]
+    public void ResolveVersion_OnPersistedHead_BumpsOnceByTheStrongestStrategy(string first, string second, string third, string expected)
     {
         var instance = InstanceFactory.CreateDefault();
         instance.EnableDataBuffering();
-        Accept(instance, """{"a":1}""", "x", VersionStrategy.IncreaseMinor);
-        Accept(instance, """{"a":2}""", "y", VersionStrategy.IncreaseMinor);
+        Accept(instance, """{"a":1}""", "x", VersionStrategy.FromCode(first));
+        Accept(instance, """{"a":2}""", "y", VersionStrategy.FromCode(second));
+        Accept(instance, """{"a":3}""", "z", VersionStrategy.FromCode(third));
 
-        instance.DataBuffer!.ResolveVersion("1.0.0").ShouldBe("1.2.0");
+        instance.DataBuffer!.ResolveVersion("1.0.0").ShouldBe(expected);
+    }
+
+    [Fact]
+    public void PreviewVersion_ShowsTheVersionTheFlushWillWrite()
+    {
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        instance.DataBuffer!.MarkFlushed(new InstanceData(Guid.NewGuid(), instance.Id, "1.0.0", new JsonData("{}"), "h", isLatest: true));
+        Accept(instance, """{"a":1}""", "x", VersionStrategy.IncreasePatch);
+
+        instance.DataBuffer.PreviewVersion(VersionStrategy.IncreasePatch).ShouldBe("1.0.1");
+        instance.DataBuffer.PreviewVersion(VersionStrategy.IncreaseMinor).ShouldBe("1.1.0");
     }
 
     [Fact]
@@ -122,6 +139,67 @@ public class InstanceDataBufferTests
             [DomainConsts.MetaDataKeys.FlowType] = System.Text.Json.JsonDocument.Parse("\"S\"").RootElement
         };
         remote.RequiresHistoryNoneChild().ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Rollback_WithoutACheckpoint_DropsEverythingTheFailedHopAppended()
+    {
+        // Single-commit hop: a failed hop is discarded — its appends never reach a write.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        Accept(instance, """{"a":1}""", "1.0.0", VersionStrategy.IncreasePatch);
+
+        instance.DataBuffer!.Rollback();
+
+        instance.DataBuffer.HasPendingChanges.ShouldBeFalse();
+        instance.DataBuffer.PendingRow.ShouldBeNull();
+        instance.DataBuffer.ResolveVersion("1.0.0").ShouldBe("1.0.0");
+    }
+
+    [Fact]
+    public void Rollback_KeepsTheCompletedHopsOfAHistoryNoneStage()
+    {
+        // A history: none stage checkpoints at the end of each inline hop: a later hop that fails loses only its own
+        // appends, and the fault still writes the data of the hops that completed.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        var completed = Accept(instance, """{"a":1}""", "1.0.0", VersionStrategy.IncreaseMinor);
+        instance.DataBuffer!.Checkpoint();
+        Accept(instance, """{"a":1,"b":2}""", "1.1.0", VersionStrategy.IncreaseMajor);
+
+        instance.DataBuffer.Rollback();
+
+        instance.DataBuffer.PendingRow.ShouldBeSameAs(completed);
+        instance.DataBuffer.AccumulatedDelta!.Json.ShouldBe(completed.Data.Json);
+        instance.DataBuffer.ResolveVersion("1.0.0").ShouldBe("1.1.0");
+    }
+
+    [Fact]
+    public void Rollback_ResetsTheMovedHeadVerdict_AsAFlushDoes()
+    {
+        // A parked-gate recheck reads FlushedOntoMovedHead; a discarded hop wrote nothing, so it must not inherit an
+        // earlier hop's verdict.
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        instance.DataBuffer!.RecordFlushHead(true);
+
+        instance.DataBuffer.Rollback();
+
+        instance.DataBuffer.FlushedOntoMovedHead.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void MarkFlushed_ClearsTheCheckpoint()
+    {
+        var instance = InstanceFactory.CreateDefault();
+        instance.EnableDataBuffering();
+        Accept(instance, """{"a":1}""", "1.0.0");
+        instance.DataBuffer!.Checkpoint();
+
+        instance.DataBuffer.MarkFlushed(null);
+        instance.DataBuffer.Rollback();
+
+        instance.DataBuffer.HasPendingChanges.ShouldBeFalse();
     }
 
     private static ExtraPropertyDictionary Stamp(string? history, string flowType)

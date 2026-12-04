@@ -16,6 +16,8 @@ using BBT.Workflow.SubFlow.Headers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
+using BBT.Workflow.SubFlow.PendingCorrelation;
+
 namespace BBT.Workflow.SubFlow;
 
 /// <inheritdoc cref="ISubflowCancellationService" />
@@ -29,6 +31,7 @@ public sealed class SubflowCancellationService(
     ISubItemTerminalGuard terminalGuard,
     IDistributedEventBus eventBus,
     IOptions<WorkflowExecutionOptions> executionOptions,
+    IPendingSubItemCorrelationStore pendingCorrelations,
     ILogger<SubflowCancellationService> logger,
     ICarriedHeaderPolicy? carriedHeaderPolicy = null)
     : ISubflowCancellationService
@@ -106,6 +109,19 @@ public sealed class SubflowCancellationService(
         // Sync/async safe: distinct from every instance-status lock key (no self-deadlock).
         var lockKey = $"vnext:{input.Domain}:{input.Flow}:{input.InstanceId}:sub:{input.SubInstanceId:N}";
 
+        // A SubProcess child the parent's running hop is starting in this process — see SubflowCompletionService.
+        if (await RunningHopChildTerminal.TryStoreAsync(
+                logger,
+                input.InstanceId,
+                input.SubInstanceId,
+                new HopChildTerminal(SubItemTerminalOutcome.Canceled, input.CanceledState, input.CanceledAt),
+                cancellationToken))
+        {
+            activity?.SetTag("vnext.subflow.result", "stored_in_running_hop");
+            SubFlowActivityHelper.SetSuccess(activity);
+            return;
+        }
+
         // Lock-free duplicate short-circuit — see SubflowCompletionService for the rationale.
         var probe = await terminalGuard.ProbeAsync(
             input.InstanceId,
@@ -169,6 +185,8 @@ public sealed class SubflowCancellationService(
             var correlation = parentInstance.FindCorrelationBySubInstanceId(input.SubInstanceId);
             if (correlation == null)
             {
+                await pendingCorrelations.ThrowIfPendingAsync(
+                    logger, input.InstanceId, input.SubInstanceId, "canceled", cancellationToken);
                 logger.SubFlowCorrelationNotFound(input.SubInstanceId);
                 await uow.CommitAsync(cancellationToken);
                 return;

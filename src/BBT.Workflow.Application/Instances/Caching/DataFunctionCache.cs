@@ -84,7 +84,7 @@ public sealed class DataFunctionCache(
         var material = string.Join('|',
             Generation,
             fingerprint.Id,
-            fingerprint.LatestDataEtag ?? string.Empty,
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             fingerprint.EffectiveState ?? string.Empty,
             fingerprint.FlowVersion ?? string.Empty,
             BuildCallerHash(input));
@@ -101,11 +101,61 @@ public sealed class DataFunctionCache(
         var material = string.Join('|',
             Generation,
             fingerprint.Id,
-            fingerprint.LatestDataEtag ?? string.Empty,
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             fingerprint.FlowVersion ?? string.Empty,
             BuildCallerHash(input));
 
         return Hash(material);
+    }
+
+    /// <summary>
+    /// Shape of the instance GET ETag material; bump it when the material's terms change.
+    /// </summary>
+    private const string InstanceEtagShape = "inst-v1";
+
+    /// <inheritdoc />
+    public string ComputeInstanceEtag(GetInstanceInput input, IReadOnlyList<string>? roles, InstanceGetFingerprint fingerprint)
+    {
+        // The unit separator keeps free-text terms (stage, tags, actors) from shifting into one another.
+        var material = string.Join('\u001f',
+            InstanceEtagShape,
+            Generation,
+            input.Domain,
+            input.Workflow,
+            fingerprint.Id,
+            fingerprint.Key ?? string.Empty,
+            fingerprint.Flow,
+            fingerprint.FlowVersion,
+            string.Join('\u001e', fingerprint.Tags),
+            fingerprint.CurrentState ?? string.Empty,
+            fingerprint.EffectiveState ?? string.Empty,
+            fingerprint.Status.Code,
+            fingerprint.EffectiveStatus.Code,
+            fingerprint.Type.Code,
+            Number(fingerprint.EffectiveStateType),
+            Number(fingerprint.EffectiveStateSubType),
+            Number(fingerprint.CurrentStateType),
+            Number(fingerprint.CurrentStateSubType),
+            fingerprint.Stage ?? string.Empty,
+            Ticks(fingerprint.CompletedAt),
+            fingerprint.Duration?.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
+            Ticks(fingerprint.CreatedAt),
+            Ticks(fingerprint.ModifiedAt),
+            fingerprint.CreatedBy ?? string.Empty,
+            fingerprint.CreatedByBehalfOf ?? string.Empty,
+            fingerprint.ModifiedBy ?? string.Empty,
+            fingerprint.ModifiedByBehalfOf ?? string.Empty,
+            fingerprint.HasActiveIncident ? "1" : "0",
+            fingerprint.DataSequence?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
+            CallerScopeHash.Compute(currentUser, role: null, roles, input.Extensions, input.Headers, version: null));
+
+        return Hash(material);
+
+        static string Number<T>(T? value) where T : struct, Enum =>
+            value is { } v ? Convert.ToInt32(v, System.Globalization.CultureInfo.InvariantCulture).ToString(System.Globalization.CultureInfo.InvariantCulture) : string.Empty;
+
+        static string Ticks(DateTime? value) =>
+            value?.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
     }
 
     private static string Hash(string material) =>

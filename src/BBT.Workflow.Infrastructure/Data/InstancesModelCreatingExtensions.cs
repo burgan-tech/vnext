@@ -93,6 +93,14 @@ public static class InstancesModelCreatingExtensions
                 .HasDatabaseName("IX_Instances_LongPollAckToken")
                 .HasFilter("\"LongPollAckToken\" IS NOT NULL");
 
+            // The head data row's version, written only by the InstanceData write service in the statement that inserts
+            // the row taking IsLatest. Ignored after save: no EF update — above all a detached aggregate's whole-row
+            // Set.Update — can write an older head back over a concurrent writer's. No index (read by primary key only).
+            b.Property(p => p.DataMajor).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Ignore);
+            b.Property(p => p.DataMinor).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Ignore);
+            b.Property(p => p.DataPatch).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Ignore);
+            b.Property(p => p.DataSequence).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Ignore);
+
             // Denormalized "has an unresolved incident" flag maintained by the aggregate
             // (AddIncident / ResolveOpenIncidents). Lets every hot-path guard and the state-function
             // fingerprint answer without touching the InstanceIncidents table. Partial index on the
@@ -124,6 +132,8 @@ public static class InstancesModelCreatingExtensions
             b.Ignore(p => p.IsDataPartiallyLoaded);
             b.Ignore(p => p.DataBuffer);
             b.Ignore(p => p.IsDataBuffered);
+            b.Ignore(p => p.TaskJournal);
+            b.Ignore(p => p.StateAtLastDataWrite);
 
             b.HasMany(m => m.DataList)
                 .WithOne()
@@ -353,7 +363,7 @@ public static class InstancesModelCreatingExtensions
                 .IsRequired()
                 .HasMaxLength(WorkflowConstants.MaxVersionLength);
 
-            b.Property(p => p.VersionNo)
+            b.Property(p => p.Sequence)
                 .IsRequired()
                 .HasDefaultValue(0L);
 
@@ -399,13 +409,14 @@ public static class InstancesModelCreatingExtensions
                     .HasDatabaseName("IX_InstancesData_Data_Gin");
             });
 
-            b.HasIndex(p => p.InstanceId);
-
-            // Unique index: line-scoped VersionNo — the ordinal is unique WITHIN one semantic
-            // Version string of an instance (each version line restarts at 1).
-            b.HasIndex(p => new { p.InstanceId, p.Version, p.VersionNo })
+            // Unique index: the per-instance write order. (InstanceId, Sequence) names one row: the write path reads a
+            // moved head by it, a pinned ?version= read narrows by the numeric parts it INCLUDEs, and its leading
+            // InstanceId serves the foreign key, the cascade delete and every per-instance lookup — so there is no
+            // separate plain InstanceId index (20261203162539 drops the one an older migration left behind).
+            b.HasIndex(p => new { p.InstanceId, p.Sequence })
                 .IsUnique()
-                .HasDatabaseName("UX_InstancesData_Instance_Version_VersionNo");
+                .IncludeProperties(p => new { p.Major, p.Minor, p.Patch })
+                .HasDatabaseName("UX_InstancesData_Instance_Sequence");
 
             // Partial unique index: Only one record per instance can have IsLatest = true.
             // INCLUDE adds the meta columns the runtime reads alongside the latest snapshot
@@ -418,7 +429,7 @@ public static class InstancesModelCreatingExtensions
                 .IncludeProperties(p => new
                 {
                     p.Version,
-                    p.VersionNo,
+                    p.Sequence,
                     p.ETag,
                     p.DataHash,
                     p.EnteredAt
@@ -558,10 +569,9 @@ public static class InstancesModelCreatingExtensions
                 .HasForeignKey(p => p.FaultedTaskId)
                 .OnDelete(DeleteBehavior.NoAction);
 
-            // Covering index for the Status-filtered TaskId selection queries
-            // (GetCompletedTaskIdsAsync, GetTaskIdsByStatusAsync, GetSuccessfulTaskIdsAsync).
-            // GetByTransitionIdAsync (no Status filter) can also use this index via the
-            // (TransitionId, ...) leftmost prefix.
+            // Serves the per-transition readers (GetByTransitionIdAsync, DeleteByTransitionIdAsync) through its
+            // (TransitionId, ...) leftmost prefix. The Status column once served the retry's succeeded-task skip,
+            // removed with the single-commit hop; the index is kept as it is (no migration for a comment).
             b.HasIndex(p => new { p.TransitionId, p.Status })
                 .IncludeProperties(p => new { p.TaskId, p.BusinessStatus, p.StartedAt })
                 .HasDatabaseName("IX_InstanceTasks_Transition_Status_Covering");

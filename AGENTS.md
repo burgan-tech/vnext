@@ -82,7 +82,7 @@ When the card, a doc page and the code disagree, the code wins (`LifecycleOrder.
 | Error boundary | Task → State → Global (`CompiledBoundaryChain`); `BoundaryOutcomeHandler` maps the action onto the pipeline | card § Error Boundary |
 | SubFlow / SubProcess | A state starts only an `S` SubFlow; a `P` SubProcess is started by `SubProcessTask`; completion window shows parent transitions | card § SubFlow Lifecycle · [subflow-execution](docs/architecture/subflow-execution.md) |
 | Instance load / includes | Includes are applied at load time (`WithDetailsAsync()`), never inside a step; never carry a tracked instance across a post-commit boundary | card § Instance Repository Include Strategy · [inline-chain-context-reuse](docs/architecture/inline-chain-context-reuse.md) |
-| Locking | The Busy flag is the mutex; one millisecond-scale status lock per hop | card § Locking |
+| Locking | The Busy flag is the mutex; one millisecond-scale status lock per request, at admission | card § Locking |
 
 ### Status / State / Type Semantics
 

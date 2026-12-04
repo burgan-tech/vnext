@@ -147,10 +147,10 @@ public sealed class InstanceCommandAppServiceStartOutputBlockTests : IDisposable
         }, CancellationToken.None);
 
         // The start's own pipeline is a substitute; what matters is the initial data version.
-        await _dataWriteService.Received(1).AppendAsync(
+        await _dataWriteService.Received(1).AppendCreatedAsync(
             Arg.Any<Instance>(),
             Arg.Is<JsonData>(d => d.Json.Replace(" ", "") == """{"application":{"amount":3},"byUser":false}"""),
-            Arg.Any<VersionStrategy?>(), Arg.Any<CancellationToken>(), Arg.Any<Definitions.Workflow?>());
+            Arg.Any<VersionStrategy?>(), Arg.Any<Definitions.Workflow?>(), Arg.Any<CancellationToken>());
         _callerFactory.Received().ForHop(ExecutionActor.User, Arg.Any<IReadOnlyDictionary<string, string?>?>(), Arg.Any<CancellationToken>());
         _ = result;
     }
