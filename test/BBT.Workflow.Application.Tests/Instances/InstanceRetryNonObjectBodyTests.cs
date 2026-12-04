@@ -107,4 +107,33 @@ public class InstanceRetryNonObjectBodyTests
     public void ATransitionTheDefinitionNoLongerResolves_IsLeftToThePipeline()
         => InstanceRetryAppService.RefuseNonObjectRetryBody(FailedOn("gone", "ready", mapped: false), Input("[1, 2, 3]"))
             .IsSuccess.ShouldBeTrue();
+
+    // ── vnext#1233: a JSON Patch updateData is retried without a body ───────
+
+    private static (Instance, WorkflowDefinition, InstanceTransition) FailedJsonPatchUpdate()
+    {
+        var (instance, workflow, record) = FailedOn("update", "ready", mapped: false);
+        workflow.UpdateData!.SetInputFormat(new TransitionInputFormat(TransitionInputFormat.JsonPatchType));
+        return (instance, workflow, record);
+    }
+
+    [Theory]
+    [InlineData("""[ { "op": "remove", "path": "/caseRef" } ]""")] // the patch again: it was already applied
+    [InlineData("""{ "caseRef": "x" }""")] // an object would be merged as data
+    [InlineData("\"text\"")]
+    [InlineData("[]")] // an empty patch is still a patch body, not "no data"
+    public void AnyBody_OnAJsonPatchRetry_IsRefusedBeforeTheUnfault(string attributes)
+    {
+        var result = InstanceRetryAppService.RefuseNonObjectRetryBody(FailedJsonPatchUpdate(), Input(attributes));
+
+        result.IsSuccess.ShouldBeFalse();
+        result.Error.Code.ShouldBe(WorkflowErrorCodes.JsonPatchBodyRequired);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("null")]
+    [InlineData("{}")] // the client SDK's retry always sends the envelope, with empty attributes when it has no data
+    public void AJsonPatchRetry_WithoutABody_Passes(string? attributes)
+        => InstanceRetryAppService.RefuseNonObjectRetryBody(FailedJsonPatchUpdate(), Input(attributes)).IsSuccess.ShouldBeTrue();
 }

@@ -272,6 +272,27 @@ public sealed class InstanceQueryAppServiceHistoryExposureTests : IDisposable
         body.GetProperty("amount").GetInt32().ShouldBe(5);
     }
 
+    /// <summary>
+    /// vnext#1233: a JSON Patch <c>updateData</c> records its operations as sent. Their values sit under <c>value</c>, not
+    /// at the data paths the rules name, so the plan cannot filter them: under rules the body is withheld for every
+    /// caller — the grant holder included — and the row is still served.
+    /// </summary>
+    [Theory]
+    [InlineData(Reader)]
+    [InlineData(Admin)]
+    public async Task ARecordedJsonPatch_IsWithheldUnderRules_WhateverTheCallersGrants(string role)
+    {
+        var instance = GivenAnInstanceWithOneTransition(
+            body: $$"""[ { "op": "replace", "path": "/nationalId", "value": "{{NationalId}}" } ]""",
+            header: "{}");
+        GivenTheMasterSchemaCanBeRead();
+        GivenTheCallerHasRoles(role);
+
+        var row = await ReadTheOnlyHistoryRowAsync(instance);
+
+        row.Body.ShouldBeNull();
+    }
+
     /// <summary>A workflow without a master schema has nothing to protect: the recorded body is served as recorded.</summary>
     [Fact]
     public async Task AWorkflowWithoutAMasterSchema_ServesTheRecordedBody()

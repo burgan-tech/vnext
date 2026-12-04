@@ -77,3 +77,17 @@ public class EncryptionSchemaUnavailableException(string schemaKey) : UserFriend
     message: $"Master schema \"{schemaKey}\" could not be resolved; the instance data write is refused because field encryption is configured")
 {
 }
+
+/// <summary>
+/// The write funnel refused a JSON Patch write (vnext#1233) before persisting anything: an operation does not fit the
+/// head it read under the row lock, or the caller's check of the result (<see cref="Instances.InstanceDataPatch.VerifyResult"/>)
+/// failed. Carries the refusal as the caller answers it; its message names the operation and path, never a value. The
+/// lock transaction (or savepoint) is rolled back. Maps by its code (<c>Instance:100059</c>–<c>100061</c>).
+/// </summary>
+public class InstanceDataPatchRefusedException(BBT.Aether.Results.Error error) : UserFriendlyException(
+    code: error.Code ?? WorkflowErrorCodes.JsonPatchInvalid,
+    message: error.Message ?? "The JSON Patch document was refused")
+{
+    /// <summary>The refusal, as the transition answers it.</summary>
+    public BBT.Aether.Results.Error Error { get; } = error;
+}

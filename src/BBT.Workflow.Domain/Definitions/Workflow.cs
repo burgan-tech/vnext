@@ -512,6 +512,12 @@ public sealed class Workflow : IDomainEntity, IReference, IReferenceSetter, IHas
             || UpdateData?.Key.Equals(key, StringComparison.OrdinalIgnoreCase) == true);
 
     /// <summary>
+    /// True when <paramref name="key"/> names this workflow's updateData transition and that transition takes a JSON
+    /// Patch document (<c>inputFormat.type: json-patch</c>, vnext#1233) — the only transition publish lets declare it.
+    /// </summary>
+    public bool TakesJsonPatch(string? key) => IsUpdateDataKey(key) && UpdateData?.TakesJsonPatch == true;
+
+    /// <summary>
     /// True when the key is this workflow's cancel transition, by reserved alias or by configured key
     /// (OrdinalIgnoreCase). The one key a Faulted instance still admits — see
     /// <c>docs/domain/well-known-transitions.md</c>.

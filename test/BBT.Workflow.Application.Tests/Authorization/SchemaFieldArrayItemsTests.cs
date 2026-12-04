@@ -230,6 +230,50 @@ public sealed class SchemaFieldArrayItemsTests
         plan.ObscuresElementsOf("grid").ShouldBeTrue();
     }
 
+    // ── vnext#1233: the keys a JSON Patch is checked against, and the view its result is checked in ──
+
+    [Fact]
+    public async Task AViewer_IsDeniedEveryRoleGuardedKey_InRuleKeyForm()
+        => (await PlanAsync(Viewer)).HiddenRuleKeys.ShouldBe(
+            ["documents.addedBy", "documents.pages.reviewer", "grid.secret"], ignoreOrder: true);
+
+    [Fact]
+    public async Task AnAuditor_IsDeniedNoKey()
+        => (await PlanAsync(Auditor)).HiddenRuleKeys.ShouldBeEmpty();
+
+    [Fact]
+    public async Task MaskedKeys_AreTheMasksTheCallerIsNotExemptFrom_NeverEncryption()
+    {
+        (await PlanAsync(Viewer)).MaskedRuleKeys.ShouldBe(["documents.iban", "phones", "notes.body"], ignoreOrder: true);
+        (await PlanAsync(Auditor)).MaskedRuleKeys.ShouldBe(["phones"]);
+    }
+
+    [Fact]
+    public async Task PruneHidden_RemovesOnlyWhatTheCallerMayNotSee_AndMasksNothing()
+    {
+        var plan = await PlanAsync(Viewer);
+        using var json = JsonDocument.Parse(Data);
+
+        var view = plan.PruneHidden(json.RootElement.Clone());
+
+        var first = view.GetProperty("documents")[0];
+        first.TryGetProperty("addedBy", out _).ShouldBeFalse();
+        first.GetProperty("iban").GetString().ShouldBe("TR001122334455");
+        first.GetProperty("pages")[0].TryGetProperty("reviewer", out _).ShouldBeFalse();
+        view.GetProperty("grid")[0][0].TryGetProperty("secret", out _).ShouldBeFalse();
+        view.GetProperty("phones")[0].GetString().ShouldBe("5321234567");
+        view.GetProperty("ssns")[0].GetProperty("ssn").GetString().ShouldBe("11111111111");
+    }
+
+    [Fact]
+    public void APlanWithoutRules_HidesAndMasksNothing_AndAnUnreadableOneCannotPrune()
+    {
+        SchemaExposurePlan.WithoutRules.HiddenRuleKeys.ShouldBeEmpty();
+        SchemaExposurePlan.WithoutRules.MaskedRuleKeys.ShouldBeEmpty();
+        using var json = JsonDocument.Parse("{}");
+        Should.Throw<System.InvalidOperationException>(() => SchemaExposurePlan.Unreadable.PruneHidden(json.RootElement));
+    }
+
     private Definitions.Workflow ConfigureWorkflow()
     {
         var reference = new Reference("schema", "bank", "sys-schemas", "1.0.0");

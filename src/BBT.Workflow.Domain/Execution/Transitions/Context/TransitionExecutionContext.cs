@@ -173,6 +173,18 @@ public sealed class TransitionExecutionContext
     public bool TookOverFaultedInstance { get; set; }
 
     /// <summary>
+    /// The request body arrived as the top-level JSON array of the public transition endpoint (vnext#1233) — the one
+    /// shape a JSON Patch document is accepted in. False on every relay, event, envelope, raw-mode body and job re-entry.
+    /// </summary>
+    public bool JsonPatchBody { get; init; }
+
+    /// <summary>
+    /// This hop refused its request and changed nothing (vnext#1233: a JSON Patch the write funnel refused). The pipeline
+    /// returns the refusal to the caller without faulting the instance, as for a <c>ResourceLockRejected</c>.
+    /// </summary>
+    public bool RefusedUnchanged { get; set; }
+
+    /// <summary>
     /// Gets or sets the transition record id this execution RETRIES. Set only by the retry
     /// entry point (<c>RetryInfo.TransitionId</c>): <c>CreateTransitionRecordStep</c> then
     /// reuses the original record instead of creating a fresh one, so the task journal

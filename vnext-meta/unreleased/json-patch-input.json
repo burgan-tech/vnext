@@ -1,0 +1,65 @@
+{
+  "releaseNote": {
+    "summary": "An updateData transition can take an RFC 6902 JSON Patch document (add, remove, replace) instead of a merge body, applied to the stored data under the row lock.",
+    "breaking": false,
+    "docs": []
+  },
+  "features": {
+    "engine": {
+      "jsonPatchUpdateData": {
+        "since": "next",
+        "status": "stable",
+        "description": "A workflow's updateData transition declared inputFormat: { type: json-patch, scope? } takes an RFC 6902 JSON Patch document as the top-level JSON array body of PATCH …/transitions/{key} (Content-Type application/json-patch+json accepted, not required), sync or async. Operations add, remove and replace only (test, move and copy are refused), applied in order and all or nothing to the stored data under the per-instance row lock, with RFC index semantics for arrays; a missing target is 409 Instance:100060. Platform rules: at most JsonPatchMaxOperations operations (default 100, clamped to 1-1000), pointers within 1 KiB and 32 segments, never the root, camelCase segments, every path strictly inside the optional scope. Field security is decided from the operations before any data is read (400 Instance:100061): nothing related to an x-roles field the caller cannot see, no strict ancestor of a field it sees masked, nothing related to x-storage or x-computed; x-encryption fields are writable and sealed or hashed on write; a write touching a masked or encrypted value is never deduplicated. The transition schema validates the result as the caller sees it (hidden fields pruned, the scope subtree when declared), the master schema validates the whole result with its errors filtered through the caller's plan. A refusal at the apply never faults the instance: a sync caller gets it back with nothing written, an async hop is closed as failed with Warning 10294 and the rest of the hop does not run. A retry of a JSON Patch hop takes no body (400 Instance:100064; an empty attributes object counts as none). Publish refuses json-patch on any transition but updateData, beside a mapping or an output block, or with an invalid scope.",
+        "documentation": "docs/domain/json-patch-input.md",
+        "configuration": {
+          "WorkflowExecution:InstanceDataWrite:JsonPatchInput": true,
+          "WorkflowExecution:InstanceDataWrite:JsonPatchMaxOperations": 100
+        }
+      }
+    }
+  },
+  "migrations": [
+    {
+      "id": "json-patch-media-type-means-json-patch",
+      "type": "behavior",
+      "component": "api",
+      "path": "PATCH …/instances/{instance}/transitions/{transitionKey}",
+      "since": "next",
+      "severity": "info",
+      "title": "A request labelled application/json-patch+json is read as a JSON Patch document",
+      "description": "Before this release ASP.NET's JSON input formatter read every application/*+json body as JSON, so a merge body (the { attributes } envelope) sent with Content-Type: application/json-patch+json was merged like any other. That media type now means a JSON Patch document: a transition that reads a merge body answers 415 Instance:100062 to it and changes nothing. Every other media type (application/json, application/merge-patch+json, any other +json) is read exactly as before, and a transition that does not declare inputFormat json-patch merges exactly as before. Not breaking: the label was wrong for such a body; a client that sends it switches to application/json."
+    }
+  ],
+  "knownIssues": [
+    {
+      "id": "json-patch-input-ignored-by-older-runtime",
+      "affectedVersions": "<next",
+      "severity": "high",
+      "component": "transition",
+      "path": "updateData.inputFormat",
+      "title": "A runtime older than the JSON Patch release ignores updateData.inputFormat: a JSON Patch document sent to it is not applied as a patch (a runtime without the non-object-body guard stores the operation array as the whole instance data; one with it refuses the array with 400 Instance:100058).",
+      "workaround": "Publish a flow that declares inputFormat: json-patch only to runtimes that support it, and roll every pod of a domain to that version before clients send JSON Patch documents.",
+      "fixedIn": null
+    },
+    {
+      "id": "json-patch-append-to-array-with-hidden-item-fields",
+      "affectedVersions": ">=next",
+      "severity": "low",
+      "component": "transition",
+      "path": "updateData (inputFormat json-patch)",
+      "title": "A JSON Patch operation on an array whose items hold a field the caller cannot see (x-roles) is refused with 400 Instance:100061, appends (/arr/-) and element removals included, even when the operation would not touch that field: field security is decided before the data is read, so it fails closed.",
+      "workaround": "Send such edits from a caller that holds the item field's grant, or model the collection as an object keyed by id so the hidden field sits at a path the operation does not touch.",
+      "fixedIn": null
+    },
+    {
+      "id": "json-patch-async-apply-refusal-not-reported",
+      "affectedVersions": ">=next",
+      "severity": "medium",
+      "component": "transition",
+      "path": "updateData (inputFormat json-patch, sync=false)",
+      "title": "An asynchronous JSON Patch accepted after its dry run but refused at the apply (the data changed in between, for example an element was removed) is skipped: the data is unchanged, the transition record is closed as failed, Warning 10294 JsonPatchApplySkipped is logged and the rest of the hop (onExecute, auto transitions) does not run. The client is not told; the accept answered 202.",
+      "workaround": "Send JSON Patch updateData with sync=true (or executionType S) when the client must know the outcome, or check the transition history for the failed record.",
+      "fixedIn": null
+    }
+  ]
+}

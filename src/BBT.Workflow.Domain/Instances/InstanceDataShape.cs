@@ -23,6 +23,19 @@ public static class InstanceDataShape
         => element is { } value ? NonObjectKind(value.ValueKind) : null;
 
     /// <summary>
+    /// True when a body carries nothing to write: no value (null, undefined) or an object without members. Clients send
+    /// the envelope with an empty <c>attributes</c> object when they have no data (the client SDK's retry always does),
+    /// so a rule that refuses "a body" refuses only one that carries something.
+    /// </summary>
+    public static bool IsEmpty(JsonElement? element) => element switch
+    {
+        null => true,
+        { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => true,
+        { ValueKind: JsonValueKind.Object } value => !value.EnumerateObject().Any(),
+        _ => false
+    };
+
+    /// <summary>
     /// The non-object kind of an in-memory value such as a mapping script's output, decided by how it is written:
     /// JSON values and dictionaries directly, anything else by serializing it with the options instance data is written
     /// with (an <c>IEnumerable</c> serializes as an array, a <c>Guid</c> as a string, a plain or anonymous object as an

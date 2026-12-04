@@ -367,6 +367,9 @@ Enum values (Instance Status, State Types, State Sub Types, Trigger Types): `AGE
 - Full-merge model: each version = full state + delta. `LatestData` = current; `DataList` = history.
 - Instance data is always a JSON object (`Instance:100058`): intake refuses a non-object body unless the transition maps
   it, and every write path refuses a non-object output. Full guide: `docs/domain/instance-data-merge-concept.md`.
+- JSON Patch (#1233): only `updateData` with `inputFormat: json-patch`, only the top-level array body of the public PATCH;
+  checked at intake (`JsonPatchInputGate`), applied ONLY by `InstanceDataWriteService.AppendPatchAsync` at order 20 under the
+  row lock. An apply refusal never faults (`RefusedUnchanged` sync, failed record + Stop async). Full guide: `docs/domain/json-patch-input.md`.
 - Queryable via filters on instance columns and `attributes.*` JSON paths.
 - `attributes.history: none` (one-shot flow): no `InstanceTransitions`/`InstanceTasks`; data is buffered
   (`InstanceDataBuffer`, outside the EF navigation) and flushed at Finish, SubFlow handoff or fault; a

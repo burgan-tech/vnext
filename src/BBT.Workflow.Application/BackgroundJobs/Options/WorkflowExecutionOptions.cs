@@ -253,6 +253,19 @@ public sealed class InstanceDataWriteOptions
     /// own validation runs under either setting. Default: true.
     /// </summary>
     public bool IntakeMasterSchemaPreview { get; set; } = true;
+
+    /// <summary>
+    /// Kill-switch for JSON Patch input (vnext#1233): true ⇒ an <c>updateData</c> transition declared
+    /// <c>inputFormat: { type: json-patch }</c> takes an RFC 6902 document. false ⇒ such a request is refused with
+    /// <c>Instance:100063</c> (400); it is never read as a merge body instead. Default: true.
+    /// </summary>
+    public bool JsonPatchInput { get; set; } = true;
+
+    /// <summary>
+    /// Most operations one JSON Patch document may carry (vnext#1233); more is refused with <c>Instance:100059</c> (400)
+    /// before any is read. Clamped to 1–1000. Default: 100.
+    /// </summary>
+    public int JsonPatchMaxOperations { get; set; } = 100;
 }
 
 /// <summary>

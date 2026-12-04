@@ -243,6 +243,7 @@ public sealed class TransitionContextFactory(
             RetryOfTransitionRecordId = input.Retry?.TransitionId,
             IsErrorBoundaryTransition = input.IsErrorBoundaryTransition,
             Termination = input.Termination,
+            JsonPatchBody = input.JsonPatchBody,
 
             // Telemetry
             TraceId = traceId,

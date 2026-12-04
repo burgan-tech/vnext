@@ -102,5 +102,21 @@ public sealed class InstanceDataShapeTests
     public void NonObjectKindOf_AnObjectOrNoValue_IsNull(string value)
         => InstanceDataShape.NonObjectKindOf(Values[value]()).ShouldBeNull();
 
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("null", true)]
+    [InlineData("{}", true)]
+    [InlineData("""{ "a": null }""", false)] // a member, even a null one, is data
+    [InlineData("[]", false)] // an empty array is an empty JSON Patch, not "no body"
+    [InlineData("\"\"", false)]
+    [InlineData("0", false)]
+    [InlineData("false", false)]
+    public void IsEmpty_IsTrueOnlyForNoValueOrAnObjectWithoutMembers(string? json, bool expected)
+        => InstanceDataShape.IsEmpty(json is null ? null : JsonSerializer.Deserialize<JsonElement>(json)).ShouldBe(expected);
+
+    [Fact]
+    public void IsEmpty_AnUndefinedElement_IsEmpty()
+        => InstanceDataShape.IsEmpty(default(JsonElement)).ShouldBeTrue();
+
     private sealed record Sample(string Name);
 }

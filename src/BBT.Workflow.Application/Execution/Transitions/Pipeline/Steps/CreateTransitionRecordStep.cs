@@ -8,6 +8,7 @@ using BBT.Workflow.Instances;
 using System.Text.Json;
 using BBT.Aether.Results;
 using BBT.Workflow.Logging;
+using BBT.Workflow.Aspects;
 using Microsoft.Extensions.Logging;
 
 namespace BBT.Workflow.Execution.Pipeline.Steps;
@@ -25,7 +26,8 @@ public sealed class CreateTransitionRecordStep(
     IFileOffloadService fileOffloadService,
     ILogger<CreateTransitionRecordStep> logger,
     Persistence.IBookkeepingWriter? bookkeepingWriter = null,
-    Headers.IHeaderExposureDenyList? headerExposureDenyList = null) : ITransitionStep
+    Headers.IHeaderExposureDenyList? headerExposureDenyList = null,
+    Validation.IJsonPatchInputGate? jsonPatchInputGate = null) : ITransitionStep
 {
     /// <inheritdoc />
     public int Order => LifecycleOrder.CreateTransition;
@@ -63,6 +65,13 @@ public sealed class CreateTransitionRecordStep(
             }
         }
 
+        // vnext#1233: a JSON Patch is applied, not mapped and merged.
+        if (context.TakesJsonPatch())
+        {
+            return await ApplyJsonPatchAsync(
+                context, transition, instanceTransition, isReusedRecord, suppressesHistory, cancellationToken);
+        }
+
         // Railway chain: Map data -> Validate key uniqueness -> Persist data (immediately,
         // through the write service — row identity computed under the per-instance row lock)
         // -> Persist the record. Non-data field changes (tags/stage/key) ride the same
@@ -73,6 +82,109 @@ public sealed class CreateTransitionRecordStep(
                 context.Instance, instanceTransition, isReusedRecord, suppressesHistory, cancellationToken))
             .Tap(_ => UpdateContextItems(context, instanceTransition, isReusedRecord))
             .Map(_ => StepOutcome.Continue());
+    }
+
+    /// <summary>
+    /// The <c>updateData</c> hop of a transition that takes JSON Patch (vnext#1233): the operations are applied to the
+    /// stored data under the row lock — the authoritative apply — and the record keeps them as sent. The apply writes the
+    /// whole result as one row, or nothing.
+    /// </summary>
+    /// <remarks>
+    /// <para>A refusal at the apply changes nothing — no data row, no record, no stamp on the instance — and never faults:</para>
+    /// <list type="bullet">
+    /// <item><b>Sync</b>: the refusal goes back to the caller (<see cref="TransitionExecutionContext.RefusedUnchanged"/>).</item>
+    /// <item><b>Async</b> (the hop re-entered from its job; the request was answered 202 at its accept, where the same
+    /// checks passed against the data of that moment): nobody is waiting for an answer, so the hop is closed instead —
+    /// its record saved as failed, a Warning logged — and nothing else of it runs.</item>
+    /// </list>
+    /// <para>A retry carries no body (refused at the retry endpoint): the patch was applied when the hop ran, and the
+    /// retry continues the hop from there.</para>
+    /// <para>On success the hop's <see cref="TransitionExecutionContext.Data"/> becomes the patched instance data, so the
+    /// steps after this one — tasks, automatic rules — read data, not operations; the operations stay the hop's
+    /// <c>input</c>.</para>
+    /// </remarks>
+    private async Task<Result<StepOutcome>> ApplyJsonPatchAsync(
+        TransitionExecutionContext context,
+        Definitions.Transition? transition,
+        InstanceTransition instanceTransition,
+        bool isReusedRecord,
+        bool suppressesHistory,
+        CancellationToken cancellationToken)
+    {
+        var applied = await ApplyJsonPatchCoreAsync(context, transition, cancellationToken);
+        if (!applied.IsSuccess)
+        {
+            if (!context.IsPreReserved)
+            {
+                context.RefusedUnchanged = true;
+                return Result<StepOutcome>.Fail(applied.Error);
+            }
+
+            instanceTransition.Failed();
+            await PersistTransitionRecordAsync(
+                context.Instance, instanceTransition, isReusedRecord, suppressesHistory, cancellationToken);
+            UpdateContextItems(context, instanceTransition, isReusedRecord);
+            logger.JsonPatchApplySkipped(context.InstanceId, context.TransitionKey, applied.Error.Code);
+            return Result<StepOutcome>.Ok(StepOutcome.Stop());
+        }
+
+        await PersistTransitionRecordAsync(
+            context.Instance, instanceTransition, isReusedRecord, suppressesHistory, cancellationToken);
+        UpdateContextItems(context, instanceTransition, isReusedRecord);
+        return Result<StepOutcome>.Ok(StepOutcome.Continue());
+    }
+
+    private async Task<Result> ApplyJsonPatchCoreAsync(
+        TransitionExecutionContext context,
+        Definitions.Transition? transition,
+        CancellationToken cancellationToken)
+    {
+        if (jsonPatchInputGate is null)
+            return Result.Fail(WorkflowErrors.JsonPatchInputDisabled(context.TransitionKey));
+
+        // Prepared at validation on the sync path (memoized on this context); prepared here again on a job re-entry,
+        // with the headers the job carries — the same caller's rules.
+        var prepared = await jsonPatchInputGate.PrepareAsync(context, cancellationToken);
+        if (!prepared.IsSuccess)
+            return Result.Fail(prepared.Error);
+        if (prepared.Value is not { } patch)
+            return Result.Ok();
+
+        try
+        {
+            // updateData's data row is its modification: it stamps Instances.ModifiedAt (see AppendMappedDataAsync).
+            await instanceDataWriteService.AppendPatchAsync(
+                context.Instance, patch, transition?.VersionStrategy, context.Workflow, touchInstance: true, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return Result.Fail(RefusalOf(exception, context));
+        }
+
+        context.Data = context.Instance.Data;
+        return Result.Ok();
+    }
+
+    /// <summary>
+    /// What the caller is told when the apply throws. The funnel's refusals carry their own code; a master-schema failure
+    /// under the lock is answered without its members (they may name keys the caller cannot see — the early answer at
+    /// validation gave the filtered detail); anything else is not the patch's fault and is answered 503 with the cause
+    /// logged, never sent.
+    /// </summary>
+    private Error RefusalOf(Exception exception, TransitionExecutionContext context)
+    {
+        switch (exception)
+        {
+            case InstanceDataPatchRefusedException refused:
+                return refused.Error;
+            case SchemaValidationException:
+                return WorkflowErrors.JsonPatchResultInvalid(context.TransitionKey, []);
+            case BBT.Aether.UserFriendlyException { Code: { } code } friendly:
+                return Error.Failure(code, friendly.Message);
+            default:
+                logger.JsonPatchApplyFailed(exception, context.InstanceId, context.TransitionKey);
+                return WorkflowErrors.JsonPatchApplyFailed(context.TransitionKey);
+        }
     }
 
     /// <summary>

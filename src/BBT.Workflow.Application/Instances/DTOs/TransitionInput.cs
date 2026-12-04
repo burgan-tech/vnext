@@ -87,6 +87,21 @@ public sealed class TransitionInput(
     public bool TrustedPayload { get; set; }
 
     /// <summary>
+    /// The body is a JSON array sent as the whole request body of the public transition endpoint, read as a standard
+    /// payload (vnext#1233): the one shape a JSON Patch document is accepted in. Set ONLY by that action
+    /// (<c>InstanceController.TransitionAsync</c>); never bound from a request, never carried on a header, never
+    /// persisted. An envelope, a raw-mode body and every runtime relay arrive without it and are refused by a transition
+    /// that takes JSON Patch.
+    /// </summary>
+    public bool JsonPatchBody { get; set; }
+
+    /// <summary>
+    /// The request declared <c>Content-Type: application/json-patch+json</c> (vnext#1233). Accepted, not required, by a
+    /// transition that takes JSON Patch; refused (415) by every other. SERVER-ONLY, set by the public transition action.
+    /// </summary>
+    public bool JsonPatchMedia { get; set; }
+
+    /// <summary>
     /// Creates a WorkflowExecutionContext from this TransitionInput for manual transition execution.
     /// </summary>
     /// <param name="instanceId">The workflow instance identifier</param>

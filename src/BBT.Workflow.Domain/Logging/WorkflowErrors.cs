@@ -455,6 +455,133 @@ public static class WorkflowErrors
             "object that every write is merged into key by key. The mapping must return an object.",
             target: transitionKey);
 
+    /// <summary>
+    /// A JSON Patch document refused before or while applying it (vnext#1233). The message names the operation (index, op
+    /// and path as sent) and why; never a value from the document or the data. Apply conflicts answer 409
+    /// (<see cref="WorkflowErrorCodes.JsonPatchConflict"/>), field-security refusals 400
+    /// (<see cref="WorkflowErrorCodes.JsonPatchProtectedField"/>), everything else 400
+    /// (<see cref="WorkflowErrorCodes.JsonPatchInvalid"/>).
+    /// </summary>
+    public static Error JsonPatchRefused(Shared.Patching.JsonPatchError error)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+
+        var where = error.OperationIndex < 0
+            ? "The JSON Patch document"
+            : $"JSON Patch operation {error.OperationIndex}" +
+              (error.Op is null ? string.Empty : $" ({error.Op}{(error.Path is null ? string.Empty : $" {error.Path}")})");
+        var message = $"{where} was refused: {DescribeJsonPatchError(error.Code)}";
+        var target = error.Path ?? (error.OperationIndex < 0 ? "body" : $"/{error.OperationIndex}");
+
+        if (error.Code == Shared.Patching.JsonPatchErrorCode.ProtectedField)
+            return Error.Validation(WorkflowErrorCodes.JsonPatchProtectedField, message, target);
+        return error.IsApplyConflict
+            ? Error.Conflict(WorkflowErrorCodes.JsonPatchConflict, message, target)
+            : Error.Validation(WorkflowErrorCodes.JsonPatchInvalid, message, target);
+    }
+
+    /// <summary>The request says <c>application/json-patch+json</c> to a transition that reads a merge body (415).</summary>
+    public static Error JsonPatchMediaNotSupported(string transitionKey)
+        => Error.NotSupported(
+            WorkflowErrorCodes.JsonPatchMediaNotSupported,
+            $"Transition \"{transitionKey}\" reads a JSON object merged into the instance data, not a JSON Patch document; " +
+            "send it as application/json.",
+            target: "Content-Type");
+
+    /// <summary>JSON Patch input is switched off in this environment (400); the body is never read as a merge instead.</summary>
+    public static Error JsonPatchInputDisabled(string transitionKey)
+        => Error.Validation(
+            WorkflowErrorCodes.JsonPatchInputDisabled,
+            $"Transition \"{transitionKey}\" takes a JSON Patch document, but JSON Patch input is switched off in this " +
+            "environment.",
+            target: "body");
+
+    /// <summary>
+    /// The transition takes JSON Patch, but the request does not carry a JSON Patch document as the top-level JSON array
+    /// body of the public transition endpoint (400).
+    /// </summary>
+    public static Error JsonPatchBodyRequired(string transitionKey)
+        => Error.Validation(
+            WorkflowErrorCodes.JsonPatchBodyRequired,
+            $"Transition \"{transitionKey}\" takes a JSON Patch document (RFC 6902): send the array of operations itself as " +
+            "the request body of PATCH …/transitions/{transitionKey}, not inside an envelope, with the raw payload header, " +
+            "or through another caller.",
+            target: "body");
+
+    /// <summary>
+    /// A retry of a hop whose transition takes JSON Patch carries a body (400). The patch was applied when the hop first
+    /// ran — a body would be applied a second time — so the retry continues the hop without one.
+    /// </summary>
+    public static Error JsonPatchRetryBodyRefused(string transitionKey)
+        => Error.Validation(
+            WorkflowErrorCodes.JsonPatchBodyRequired,
+            $"Transition \"{transitionKey}\" takes a JSON Patch document, and its patch was applied when the hop ran: " +
+            "retry it without a body.",
+            target: "body");
+
+    /// <summary>
+    /// The workflow declares a master schema that cannot be read now, so the field-security rules a JSON Patch is checked
+    /// against are unknown (503). The patch is refused, never applied unchecked.
+    /// </summary>
+    public static Error JsonPatchSchemaUnavailable(string transitionKey)
+        => Error.Transient(
+            WorkflowErrorCodes.JsonPatchSchemaUnavailable,
+            $"Transition \"{transitionKey}\" takes a JSON Patch document, and the workflow's master schema cannot be read " +
+            "now; retry later.",
+            target: "schema");
+
+    /// <summary>
+    /// The write funnel could not apply a JSON Patch for a reason that is not the patch's (503): nothing was written and
+    /// the instance is not faulted. The cause is logged, never put in the answer.
+    /// </summary>
+    public static Error JsonPatchApplyFailed(string transitionKey)
+        => Error.Transient(
+            WorkflowErrorCodes.JsonPatchApplyFailed,
+            $"Transition \"{transitionKey}\" could not apply its JSON Patch document now; nothing was changed. Retry later.",
+            target: "body");
+
+    /// <summary>
+    /// The patched instance data does not satisfy a schema (400): the transition's schema over what the caller sees of
+    /// the result, or the master schema at the apply. <paramref name="validationErrors"/> name members, never values; the
+    /// caller decides which of them it may see.
+    /// </summary>
+    public static Error JsonPatchResultInvalid(
+        string transitionKey,
+        IList<System.ComponentModel.DataAnnotations.ValidationResult> validationErrors)
+        => Error.Validation(
+            WorkflowErrorCodes.JsonPatchInvalid,
+            $"The JSON Patch document of transition \"{transitionKey}\" was refused: the patched data does not satisfy the schema.",
+            validationErrors,
+            target: "body");
+
+    /// <summary>What a <see cref="Shared.Patching.JsonPatchErrorCode"/> means, in a sentence.</summary>
+    internal static string DescribeJsonPatchError(Shared.Patching.JsonPatchErrorCode code) => code switch
+    {
+        Shared.Patching.JsonPatchErrorCode.NotAnArray => "a JSON Patch document is a JSON array of operations.",
+        Shared.Patching.JsonPatchErrorCode.TooManyOperations => "it carries more operations than this environment allows.",
+        Shared.Patching.JsonPatchErrorCode.OperationNotAnObject => "an operation is a JSON object.",
+        Shared.Patching.JsonPatchErrorCode.DuplicateMember => "a member name is repeated in the operation or inside its value.",
+        Shared.Patching.JsonPatchErrorCode.MissingOp => "the operation has no \"op\".",
+        Shared.Patching.JsonPatchErrorCode.MissingPath => "the operation has no \"path\".",
+        Shared.Patching.JsonPatchErrorCode.MissingValue => "add and replace need a \"value\" (null is a value).",
+        Shared.Patching.JsonPatchErrorCode.InvalidMemberType => "\"op\" and \"path\" are JSON strings.",
+        Shared.Patching.JsonPatchErrorCode.UnknownOperation => "\"op\" is not a JSON Patch operation.",
+        Shared.Patching.JsonPatchErrorCode.UnsupportedOperation => "only add, remove and replace are accepted.",
+        Shared.Patching.JsonPatchErrorCode.InvalidPointer => "\"path\" is not a JSON Pointer (RFC 6901).",
+        Shared.Patching.JsonPatchErrorCode.PointerTooLong => "\"path\" is longer than 1 KiB.",
+        Shared.Patching.JsonPatchErrorCode.PointerTooDeep => "\"path\" has more than 32 segments.",
+        Shared.Patching.JsonPatchErrorCode.RootPointer => "the whole document (\"\") cannot be a target; instance data is always an object.",
+        Shared.Patching.JsonPatchErrorCode.NonCanonicalSegment => "instance data keys are camelCase; write each path segment in that form.",
+        Shared.Patching.JsonPatchErrorCode.CollidingKeys => "two keys of one object in \"value\" are the same once camelCased.",
+        Shared.Patching.JsonPatchErrorCode.OutOfScope => "the path is not inside the transition's declared scope.",
+        Shared.Patching.JsonPatchErrorCode.ProtectedField => "this caller may not write that field through a patch.",
+        Shared.Patching.JsonPatchErrorCode.PathNotFound => "the target, or for add its parent, does not exist.",
+        Shared.Patching.JsonPatchErrorCode.IndexOutOfRange => "the array position is out of range.",
+        Shared.Patching.JsonPatchErrorCode.InvalidArrayIndex => "an array position is a number without leading zeros, or \"-\" for add.",
+        Shared.Patching.JsonPatchErrorCode.NotAContainer => "the path goes through a value that is not an object or an array.",
+        _ => "it is not accepted."
+    };
+
     /// <summary>"array", "string", "number", "boolean", "null" — the JSON name of <paramref name="kind"/>.</summary>
     internal static string DescribeKind(JsonValueKind kind) => kind switch
     {

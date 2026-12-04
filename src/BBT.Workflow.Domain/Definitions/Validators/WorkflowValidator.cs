@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using BBT.Workflow.Definitions.RowSecurity;
 using BBT.Workflow.Scripting.Rules;
+using BBT.Workflow.Shared.Patching;
 
 namespace BBT.Workflow.Definitions.Validators;
 
@@ -55,6 +56,7 @@ public class WorkflowValidator
         // Transition level validations
         ValidateTransitionLabels(workflow, result);
         ValidateTransitionRules(workflow, result);
+        ValidateInputFormats(workflow, result);
 
         // Script slot validations (transition-level slots run inside ValidateSingleTransition)
         ValidateWorkflowScriptCodes(workflow, result);
@@ -1033,6 +1035,111 @@ public class WorkflowValidator
             default:
                 // Every trigger type is handled above; an undefined value has no trigger-specific rules.
                 break;
+        }
+    }
+
+    /// <summary>
+    /// Validates every transition's <c>inputFormat</c> (vnext#1233): <c>type</c> is <c>merge</c> or <c>json-patch</c>;
+    /// <c>json-patch</c> only on the <c>updateData</c> transition and never beside a <c>mapping</c> or <c>output</c> (the
+    /// patch is applied to the instance data as sent); <c>scope</c> only with <c>json-patch</c>, a JSON Pointer naming a
+    /// member path in the stored (camelCase) key form, never the whole document.
+    /// </summary>
+    private static void ValidateInputFormats(Workflow workflow, WorkflowValidationResult result)
+    {
+        foreach (var (transition, transitionPath) in EnumerateTransitions(workflow))
+        {
+            if (transition.InputFormat is not { } format)
+                continue;
+
+            var member = $"{nameof(Workflow)}.{transitionPath}.inputFormat";
+            if (!format.IsMerge && !format.IsJsonPatch)
+            {
+                result.AddError(new ValidationResult(
+                    $"Transition '{transition.Key}' has inputFormat.type '{format.Type}'; it must be " +
+                    $"'{TransitionInputFormat.MergeType}' or '{TransitionInputFormat.JsonPatchType}'.",
+                    [$"{member}.type"]));
+                continue;
+            }
+
+            if (format.IsMerge)
+            {
+                if (format.Scope is not null)
+                {
+                    result.AddError(new ValidationResult(
+                        $"Transition '{transition.Key}' declares inputFormat.scope, which only applies to " +
+                        $"'{TransitionInputFormat.JsonPatchType}'.",
+                        [$"{member}.scope"]));
+                }
+
+                continue;
+            }
+
+            if (!ReferenceEquals(transition, workflow.UpdateData))
+            {
+                result.AddError(new ValidationResult(
+                    $"Transition '{transition.Key}' declares inputFormat '{TransitionInputFormat.JsonPatchType}', which is " +
+                    "only allowed on the updateData transition.",
+                    [$"{member}.type"]));
+                continue;
+            }
+
+            if (transition.Mapping is not null)
+            {
+                result.AddError(new ValidationResult(
+                    $"Transition '{transition.Key}' declares inputFormat '{TransitionInputFormat.JsonPatchType}' and a " +
+                    "mapping; a JSON Patch is applied to the instance data as sent, so it cannot be mapped.",
+                    [$"{nameof(Workflow)}.{transitionPath}.{nameof(Transition.Mapping)}"]));
+            }
+
+            if (transition.Output is not null)
+            {
+                result.AddError(new ValidationResult(
+                    $"Transition '{transition.Key}' declares inputFormat '{TransitionInputFormat.JsonPatchType}' and an " +
+                    "output block; a JSON Patch is applied to the instance data as sent, so it cannot be mapped.",
+                    [$"{nameof(Workflow)}.{transitionPath}.output"]));
+            }
+
+            if (format.Scope is { } scope && DescribeInvalidScope(scope) is { } problem)
+            {
+                result.AddError(new ValidationResult(
+                    $"Transition '{transition.Key}' has inputFormat.scope '{scope}': {problem}",
+                    [$"{member}.scope"]));
+            }
+        }
+    }
+
+    /// <summary>Why <paramref name="scope"/> cannot be a json-patch scope; null when it can.</summary>
+    private static string? DescribeInvalidScope(string scope)
+    {
+        var (pointer, error) = JsonPointer.Parse(scope, JsonPatchLimits.Default);
+        if (error is not null)
+            return "it must be a JSON Pointer (RFC 6901) such as '/documents', within 1 KiB and 32 segments.";
+        if (pointer!.IsRoot)
+            return "it must not be the whole document (''); omit scope to allow the whole instance data.";
+        if (pointer.Segments.Any(segment => segment == "-"))
+            return "'-' names no existing location and cannot be part of a scope.";
+        if (!pointer.Segments.All(JsonPatchConventions.IsCanonicalSegment))
+            return "every segment must be in the stored camelCase key form (for example 'documents', not 'Documents').";
+        return null;
+    }
+
+    /// <summary>Every transition the flow declares, with its validation path.</summary>
+    private static IEnumerable<(Transition Transition, string Path)> EnumerateTransitions(Workflow workflow)
+    {
+        if (workflow.StartTransition is { } start)
+            yield return (start, "StartTransition");
+        if (workflow.Cancel is { } cancel)
+            yield return (cancel, "Cancel");
+        if (workflow.UpdateData is { } updateData)
+            yield return (updateData, "UpdateData");
+        if (workflow.Exit is { } exit)
+            yield return (exit, "Exit");
+        foreach (var shared in workflow.SharedTransitions)
+            yield return (shared, $"SharedTransitions[{shared.Key}]");
+        foreach (var state in workflow.States)
+        {
+            foreach (var transition in state.Transitions)
+                yield return (transition, $"States[{state.Key}].Transitions[{transition.Key}]");
         }
     }
 

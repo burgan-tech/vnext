@@ -828,6 +828,11 @@ public sealed class InstanceCommandAppService(
 
                 workflowDefinition = snapshotWorkflow.Value!;
 
+                // vnext#1233: an array body (or the JSON Patch media type) sent to a transition that reads a merge
+                // body is refused before anything else looks at it — Busy, proxy, admission.
+                if (RefuseJsonPatchRequest(workflowDefinition, transitionKey, input) is { } refusedPatch)
+                    return Result<TransitionOutput>.Fail(refusedPatch);
+
                 // input.ChainReserved exempts the relay: the accept that admitted the request already
                 // reserved this instance's Busy flag as part of its SubFlow chain reserve, so the Busy
                 // it finds here is its own. Server-internal — see TransitionInput.ChainReserved.
@@ -941,6 +946,22 @@ public sealed class InstanceCommandAppService(
 
 
     /// <summary>
+    /// vnext#1233: the public transition endpoint lets a top-level JSON array through only for a transition that takes a
+    /// JSON Patch document. Sent to any other transition, the array is refused as it was before (400,
+    /// <c>Instance:100058</c>: it would replace the instance data), and the JSON Patch media type is refused as such (415).
+    /// The answer now comes after the instance lookup, so an unknown instance answers 404 first.
+    /// </summary>
+    internal static Error? RefuseJsonPatchRequest(Definitions.Workflow workflow, string transitionKey, TransitionInput input)
+    {
+        if ((!input.JsonPatchBody && !input.JsonPatchMedia) || workflow.TakesJsonPatch(transitionKey))
+            return null;
+
+        return input.JsonPatchMedia
+            ? WorkflowErrors.JsonPatchMediaNotSupported(transitionKey)
+            : WorkflowErrors.RequestBodyNotAnObject(JsonValueKind.Array);
+    }
+
+    /// <summary>
     /// Whether a terminal instance refuses the transition: Completed and Passive refuse every key, Faulted
     /// all but the reserved cancel — the one way to close an instance a failed hop left Faulted when retrying
     /// it is not wanted, or cannot succeed (vnext#1252).
@@ -1019,7 +1040,10 @@ public sealed class InstanceCommandAppService(
 
             // Server-only (never bound from a request): a DirectTrigger transition carries a body the
             // flow authored, so its x-storage references are kept as is instead of echo-checked.
-            TrustedPayload = input.TrustedPayload
+            TrustedPayload = input.TrustedPayload,
+
+            // Server-only (vnext#1233): set by the public transition action for a top-level array body only.
+            JsonPatchBody = input.JsonPatchBody
         };
     }
 

@@ -742,12 +742,23 @@ public sealed class InstanceRetryAppService(
     /// A retry body is merged into the instance data like any other hop's (the pipeline validates it, after the
     /// unfault): a body that is not a JSON object, for a transition without a mapping, is refused HERE — before the
     /// unfault commits and resolves the incidents — so the refusal leaves the instance Faulted and retryable instead of
-    /// unfaulted with nothing run (same rule and code as intake, <c>Instance:100058</c>).
+    /// unfaulted with nothing run (same rule and code as intake, <c>Instance:100058</c>). A hop whose transition takes
+    /// JSON Patch is retried without a body (<c>Instance:100064</c>), refused here for the same reason.
     /// </summary>
     internal static Result<(Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition)> RefuseNonObjectRetryBody(
         (Instance Instance, WorkflowDefinition Workflow, InstanceTransition Transition) data,
         RetryInstanceInput input)
     {
+        // vnext#1233: the hop's JSON Patch was applied when it ran (a patch refused at its apply faults nothing, so the
+        // failure being retried came after it): any body would be applied a second time, or merged as data. An empty
+        // object carries nothing and passes — it is what a client sends when it has no data.
+        if (data.Workflow.TakesJsonPatch(data.Transition.TransitionId)
+            && !InstanceDataShape.IsEmpty(input.Data?.Attributes))
+        {
+            return Result<(Instance, WorkflowDefinition, InstanceTransition)>.Fail(
+                WorkflowErrors.JsonPatchRetryBodyRefused(data.Transition.TransitionId));
+        }
+
         // Only a resolved transition WITHOUT a mapping is refused here. One the definition no longer resolves (or a
         // mapped one) is left to the pipeline, which validates the body against the transition it actually runs.
         if (InstanceDataShape.NonObjectKind(input.Data?.Attributes) is not { } kind

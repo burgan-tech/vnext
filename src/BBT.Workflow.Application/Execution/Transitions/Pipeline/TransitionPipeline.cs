@@ -97,8 +97,13 @@ public class TransitionPipeline
     /// already changed it — incidents resolved, the failed hop's record closed — so even a refusal of this kind
     /// faults it again rather than handing back a Busy that would settle Active (vnext#1252).
     /// </summary>
+    /// <remarks>
+    /// A hop that says it refused its request and changed nothing (<see cref="TransitionExecutionContext.RefusedUnchanged"/>:
+    /// a JSON Patch the write funnel refused at the apply, vnext#1233) qualifies whatever the code — the patch's codes are
+    /// client errors (400/409) or a transient 503, none of which may fault the instance.
+    /// </remarks>
     private static bool LeavesTheInstanceUntouched(TransitionExecutionContext context, Error error)
-        => IsNonFaultingError(error) && !context.TookOverFaultedInstance;
+        => (IsNonFaultingError(error) || context.RefusedUnchanged) && !context.TookOverFaultedInstance;
 
     /// <summary>
     /// Pipeline-step failures a workflow may REROUTE through its own <c>errorBoundary</c> instead of

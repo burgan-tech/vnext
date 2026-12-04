@@ -20,6 +20,13 @@ public static class TransitionExecutionContextExtensions
         => ctx.Workflow.IsUpdateDataKey(ctx.Transition?.Key);
 
     /// <summary>
+    /// The hop runs the updateData transition and it takes a JSON Patch document (vnext#1233): its body is a list of
+    /// operations applied to the instance data, not an object merged into it.
+    /// </summary>
+    public static bool TakesJsonPatch(this TransitionExecutionContext ctx)
+        => ctx.Transition?.TakesJsonPatch == true && ctx.IsUpdateDataTransition();
+
+    /// <summary>
     /// Determines whether the current transition is an exit transition.
     /// Matches both the workflow's configured exit key and the well-known reserved key.
     /// </summary>
