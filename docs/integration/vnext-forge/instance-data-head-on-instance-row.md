@@ -9,7 +9,7 @@ status: pending
 ## Context
 
 - vNext PR: not opened yet (branch `claude/single-commit-hop-phase5a-d5cb28`, single-commit hop Phase 5A).
-- Milestone: v1.0.0 (whether it ships under v1.0.0 or 1.0.0 is not decided yet).
+- Milestone: v1.0.0
 
 ## What changed in the runtime
 
