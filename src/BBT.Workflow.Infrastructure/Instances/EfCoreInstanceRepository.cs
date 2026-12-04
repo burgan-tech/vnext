@@ -937,11 +937,13 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// The tracked detailed load when latest-only loading is on — the pipeline's hop-1 load
     /// (<c>GetActiveAsync</c>). Same aggregate shape as the split path (latest data row + open
-    /// child correlations), in two commands instead of three: the latest data row is at most one
-    /// row per instance, so it joins the instance row in a single query with nothing to multiply,
-    /// and the open correlations follow as one explicit collection load keyed on the instance id.
-    /// The correlations are deliberately NOT joined too: an instance with several open
-    /// correlations would repeat the latest data's jsonb once per correlation row.
+    /// child correlations): the latest data row is at most one row per instance, so it joins the
+    /// instance row in a single query with nothing to multiply, and that query also answers
+    /// whether the instance has an open correlation at all. Only then do the open correlations
+    /// follow, as one explicit collection load keyed on the instance id — so an instance with no
+    /// open child (most of them) costs one command, one with a child two. The correlations are
+    /// deliberately NOT joined: an instance with several open correlations would repeat the latest
+    /// data's jsonb once per correlation row.
     /// </summary>
     private async Task<Instance?> FindByIdentifierLatestOnlyAsync(
         string? identifier,
@@ -951,31 +953,62 @@ public sealed class EfCoreInstanceRepository(
 
         using (PipelineStepActivityHelper.StartOperationActivity(QueryExecuteSpan))
         {
-            var instance = Guid.TryParse(identifier, out var instanceId)
-                ? await query.FirstOrDefaultAsync(p => p.Id == instanceId, cancellationToken)
-                : null;
-
-            // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
-            // keeps the fallback deterministic by returning the most recent instance for the key.
-            instance ??= await query
-                .Where(p => p.Key == identifier)
-                .OrderByDescending(p => p.CreatedAt)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            if (instance is null)
+            var root = await FindRootWithOpenCorrelationFlagAsync(query, identifier, cancellationToken);
+            if (root is null)
             {
                 return null;
             }
 
-            var context = await GetDbContextAsync();
-            await context.Entry(instance)
-                .Collection(i => i.ChildCorrelations)
-                .Query()
-                .Where(c => !c.IsCompleted)
-                .LoadAsync(cancellationToken);
+            var instance = root.Instance;
+            var correlations = (await GetDbContextAsync()).Entry(instance).Collection(i => i.ChildCorrelations);
+            if (root.HasOpenCorrelation)
+            {
+                await correlations
+                    .Query()
+                    .Where(c => !c.IsCompleted)
+                    .LoadAsync(cancellationToken);
+            }
+            else
+            {
+                // Nothing open at the moment the row was read: the empty collection IS the filtered
+                // include's answer, so mark it loaded instead of asking again.
+                correlations.IsLoaded = true;
+            }
 
             return MarkIfPartiallyLoaded(instance);
         }
+    }
+
+    /// <summary>
+    /// An instance root read together with whether it had an open child correlation in the same
+    /// statement (an <c>EXISTS</c> beside the row), so the caller loads the correlations only when
+    /// there is one.
+    /// </summary>
+    private sealed record InstanceRootRow(Instance Instance, bool HasOpenCorrelation);
+
+    /// <summary>
+    /// Resolves the identifier (id first, then the most recent row for the key) over
+    /// <paramref name="query"/>, projecting the open-correlation flag with the row. The query's
+    /// includes still apply to the projected entity, and a tracking query still tracks it.
+    /// </summary>
+    private static async Task<InstanceRootRow?> FindRootWithOpenCorrelationFlagAsync(
+        IQueryable<Instance> query,
+        string? identifier,
+        CancellationToken cancellationToken)
+    {
+        var instance = Guid.TryParse(identifier, out var instanceId)
+            ? await Project(query.Where(p => p.Id == instanceId)).FirstOrDefaultAsync(cancellationToken)
+            : null;
+
+        // Key is not unique across terminal/historical rows; OrderByDescending(CreatedAt)
+        // keeps the fallback deterministic by returning the most recent instance for the key.
+        return instance ?? await Project(query
+                .Where(p => p.Key == identifier)
+                .OrderByDescending(p => p.CreatedAt))
+            .FirstOrDefaultAsync(cancellationToken);
+
+        static IQueryable<InstanceRootRow> Project(IQueryable<Instance> source) =>
+            source.Select(i => new InstanceRootRow(i, i.ChildCorrelations.Any(c => !c.IsCompleted)));
     }
 
     /// <summary>
@@ -1074,34 +1107,46 @@ public sealed class EfCoreInstanceRepository(
     /// <summary>
     /// The no-tracking twin of <see cref="FindByIdentifierLatestOnlyAsync"/> — the load behind every
     /// read endpoint (GET instance, data/view/schema/master functions). Same aggregate shape as the
-    /// split path (latest data row + open child correlations) in two commands instead of three: the
-    /// latest data row is at most one row per instance, so it joins the instance row with nothing to
-    /// multiply, and the open correlations follow as one query keyed on the instance id. The
-    /// correlations are not joined too, for the reason the tracked twin gives. The tracked
-    /// collection loader does not apply to a detached aggregate, so the rows are attached through
+    /// split path (latest data row + open child correlations): the instance row, its latest data row
+    /// and whether it has an open correlation in one command; the open correlations, keyed on the
+    /// instance id, in a second one only when there is one. The tracked collection loader does not
+    /// apply to a detached aggregate, so the rows are attached through
     /// <see cref="Instance.AcceptLoadedChildCorrelations"/>.
     /// </summary>
     private async Task<Instance?> FindByIdentifierAsReadOnlyLatestOnlyAsync(
         string identifier,
         CancellationToken cancellationToken)
     {
-        var instance = await FindReadOnlyRootAsync(identifier, cancellationToken);
-        if (instance is null)
+        IQueryable<Instance> query;
+        using (PipelineStepActivityHelper.StartOperationActivity(QueryPrepareSpan))
         {
-            return null;
+            query = (await base.WithDetailsAsync())
+                .AsNoTracking()
+                .Include(i => i.DataList.Where(d => d.IsLatest))
+                .AsSingleQuery();
         }
 
         using (PipelineStepActivityHelper.StartOperationActivity(QueryExecuteSpan))
         {
-            var instanceId = instance.Id;
-            var openCorrelations = await (await GetDbContextAsync()).Set<InstanceCorrelation>()
-                .AsNoTracking()
-                .Where(c => c.ParentInstanceId == instanceId && !c.IsCompleted)
-                .ToListAsync(cancellationToken);
-            instance.AcceptLoadedChildCorrelations(openCorrelations);
-        }
+            var root = await FindRootWithOpenCorrelationFlagAsync(query, identifier, cancellationToken);
+            if (root is null)
+            {
+                return null;
+            }
 
-        return MarkIfPartiallyLoaded(instance);
+            var instance = root.Instance;
+            if (root.HasOpenCorrelation)
+            {
+                var instanceId = instance.Id;
+                var openCorrelations = await (await GetDbContextAsync()).Set<InstanceCorrelation>()
+                    .AsNoTracking()
+                    .Where(c => c.ParentInstanceId == instanceId && !c.IsCompleted)
+                    .ToListAsync(cancellationToken);
+                instance.AcceptLoadedChildCorrelations(openCorrelations);
+            }
+
+            return MarkIfPartiallyLoaded(instance);
+        }
     }
 
     /// <inheritdoc />

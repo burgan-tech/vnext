@@ -107,7 +107,8 @@ The plan is built from `ExcludedStepOrders` alone (`TransitionExecutor.BuildExec
   `GetActiveAsync` → `GetResultAsync` → `FindByIdentifierAsync` → `EfCoreInstanceRepository.WithDetailsAsync()`
   (`DataList` or latest-only under `WorkflowExecution:LatestOnlyInstanceLoading`, plus
   `Include(ChildCorrelations.Where(!IsCompleted))`, split queries; under latest-only the tracked
-  finder joins the ≤1 latest row and loads open correlations explicitly — two commands, no jsonb repeat).
+  finder joins the ≤1 latest row plus an `EXISTS` for an open correlation, and loads the open correlations
+  explicitly only when there is one — one command, two with an open child, no jsonb repeat).
 - `GetResultAsync(includeDetails: false)` is lean; history paths use `AsNoTracking` + filtered includes.
 - Post-commit settlement (`FindForPostCommitSettlementAsync(id, includeLatestData)`) always loads open
   correlations; add a new `LatestData` reader to `PostCommitParentMutationService.NeedsLatestDataForSettle`,

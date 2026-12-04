@@ -161,6 +161,82 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task LatestOnly_hop_load_without_an_open_correlation_is_one_command()
+    {
+        // The row's EXISTS answered "nothing open": no correlation command, the collection is
+        // marked loaded, and a completed correlation does not count.
+        var seeded = await SeedAsync("hop-load-no-open", withCorrelations: false);
+        await AddCompletedCorrelationAsync(seeded.Id);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true);
+
+        var loaded = await repository.FindByIdentifierAsync(seeded.Id.ToString(), CancellationToken.None);
+
+        loaded.ShouldNotBeNull();
+        recorder.Commands.Count.ShouldBe(1);
+        recorder.Commands[0].ShouldContain("EXISTS");
+        loaded!.DataList.ShouldHaveSingleItem().IsLatest.ShouldBeTrue();
+        loaded.IsDataPartiallyLoaded.ShouldBeTrue();
+        loaded.ChildCorrelations.ShouldBeEmpty();
+        loaded.HasActiveSubFlow.ShouldBeFalse();
+        ctx.Entry(loaded).State.ShouldBe(EntityState.Unchanged);
+        ctx.Entry(loaded).Collection(i => i.ChildCorrelations).IsLoaded.ShouldBeTrue();
+        ctx.ChangeTracker.Entries<InstanceCorrelation>().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task LatestOnly_hop_load_without_an_open_correlation_resolves_a_key_identifier()
+    {
+        var seeded = await SeedAsync("hop-load-no-open-key", withCorrelations: false);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindByIdentifierAsync("hop-load-no-open-key", CancellationToken.None);
+
+        loaded!.Id.ShouldBe(seeded.Id);
+        recorder.Commands.Count.ShouldBe(1);
+        loaded.DataList.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task LatestOnly_hop_load_with_only_a_SubProcess_open_still_loads_it()
+    {
+        // The flag is "any open correlation", not "an open SubFlow": a P child is part of the aggregate.
+        var seeded = await SeedAsync("hop-load-open-p", withCorrelations: false);
+        await AddCorrelationAsync(seeded.Id, "P", completed: false);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+
+        var loaded = await CreateRepository(ctx, latestOnly: true)
+            .FindByIdentifierAsync(seeded.Id.ToString(), CancellationToken.None);
+
+        recorder.Commands.Count.ShouldBe(2);
+        loaded!.ChildCorrelations.ShouldHaveSingleItem().SubFlowType.ShouldBe(SubFlowType.SubProcess);
+        loaded.HasActiveSubFlow.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task LatestOnly_read_only_load_without_an_open_correlation_is_one_command()
+    {
+        var seeded = await SeedAsync("read-only-no-open", withCorrelations: false);
+        await AddCompletedCorrelationAsync(seeded.Id);
+        var recorder = new CommandRecorder();
+        await using var ctx = CreateContext(recorder);
+        var repository = CreateRepository(ctx, latestOnly: true);
+
+        var loaded = await repository.FindByIdentifierAsReadOnlyAsync(seeded.Id.ToString(), CancellationToken.None);
+
+        loaded.ShouldNotBeNull();
+        recorder.Commands.Count.ShouldBe(1);
+        loaded!.DataList.ShouldHaveSingleItem().IsLatest.ShouldBeTrue();
+        loaded.IsDataPartiallyLoaded.ShouldBeTrue();
+        loaded.ChildCorrelations.ShouldBeEmpty();
+        ctx.ChangeTracker.Entries().ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task Read_only_load_answers_null_for_an_unknown_identifier()
     {
         await SeedAsync("read-only-known");
@@ -507,6 +583,21 @@ public sealed class InstanceHopLoadShapeTests : IAsyncLifetime
         ctx.Instances.Add(instance);
         await ctx.SaveChangesAsync();
         return instance;
+    }
+
+    private Task AddCompletedCorrelationAsync(Guid instanceId) => AddCorrelationAsync(instanceId, "S", completed: true);
+
+    private async Task AddCorrelationAsync(Guid instanceId, string subFlowType, bool completed)
+    {
+        var correlation = CreateCorrelation(instanceId, subFlowType);
+        if (completed)
+        {
+            correlation.Completed();
+        }
+
+        await using var ctx = CreateContext();
+        ctx.Set<InstanceCorrelation>().Add(correlation);
+        await ctx.SaveChangesAsync();
     }
 
     private async Task MarkBusyInAnotherUnitOfWorkAsync(Guid instanceId)
